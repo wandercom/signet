@@ -42,7 +42,7 @@ fn cli(dir: &Path, args: &[&str], input: &[u8], success: bool) -> Value {
     v
 }
 
-fn bootstrap(dir: &Path, origin: &str) -> Value {
+fn bootstrap(dir: &Path, origin: &str, rp_id: &str) -> Value {
     let args = [
         "owner-bootstrap",
         "--dir",
@@ -50,7 +50,7 @@ fn bootstrap(dir: &Path, origin: &str) -> Value {
         "--origin",
         origin,
         "--rp-id",
-        "localhost",
+        rp_id,
         "--display-name",
         "Test owner",
         "--agent-label",
@@ -67,7 +67,7 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
     let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let endpoint = format!("{origin}/api/agent");
     let tmp = tempfile::tempdir().unwrap();
-    let invitation = bootstrap(tmp.path(), &origin);
+    let invitation = bootstrap(tmp.path(), &origin, "localhost");
     let dir = tmp.path().join("service");
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&dir), 0o700);
@@ -302,4 +302,64 @@ fn agent_seed_requires_exact_modes_and_no_links() {
     assert!(file_signer::load_agent(&link).is_err());
     fs::hard_link(&path, dir.join("hard")).unwrap();
     assert!(file_signer::load_agent(&path).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_origin_host_is_checked_on_both_loopback_agent_commands() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/api/agent", listener.local_addr().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    bootstrap(tmp.path(), "https://owner.example.test", "example.test");
+    let dir = tmp.path().join("service");
+    let config = serde_json::from_slice(&fs::read(dir.join("owner.json")).unwrap()).unwrap();
+    let trust = serde_json::from_slice(&fs::read(dir.join("trust.json")).unwrap()).unwrap();
+    let service = OwnerService::open(
+        Authority::open(&dir.join("authority.sqlite"), trust).unwrap(),
+        file_signer::load(&dir.join("owner.seed")).unwrap(),
+        config,
+    )
+    .unwrap();
+    let server =
+        tokio::spawn(async move { axum::serve(listener, http::router(service)).await.unwrap() });
+    let digest = "a".repeat(64);
+    let common = [
+        "--endpoint",
+        &endpoint,
+        "--trust-config",
+        "trust.json",
+        "--agent-key-file",
+        "agent.seed",
+        "--issuer",
+        "nessus",
+        "--request-digest",
+        &digest,
+    ];
+    let host = ["--host", "owner.example.test"];
+    let propose = [&["agent-propose-external", "--document", "-"][..], &common].concat();
+    let refused = cli(&dir, &propose, b"Review", false);
+    assert_eq!(
+        refused["error"],
+        "authorization rejected: service refused the request host"
+    );
+    let created = cli(&dir, &[&propose[..], &host].concat(), b"Review", true);
+    let pid = created["proposal_id"].as_str().unwrap();
+    let poll = [
+        &["agent-approval-status", "--proposal-id", pid][..],
+        &common,
+    ]
+    .concat();
+    assert_eq!(
+        cli(
+            &dir,
+            &[&poll[..], &["--host", "wrong.test"]].concat(),
+            &[],
+            false
+        ),
+        refused
+    );
+    assert_eq!(
+        cli(&dir, &[&poll[..], &host].concat(), &[], true)["state"],
+        "pending"
+    );
+    server.abort();
 }

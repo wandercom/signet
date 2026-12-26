@@ -33,6 +33,9 @@ pub struct Agent {
     scope: Scope,
     #[arg(long)]
     endpoint: String,
+    /// Send the pinned Host header to a loopback endpoint
+    #[arg(long, value_name = "HOSTNAME[:PORT]")]
+    host: Option<String>,
     #[arg(long)]
     agent_key_file: PathBuf,
 }
@@ -332,7 +335,7 @@ impl Agent {
             ),
         };
         drop(key);
-        let result = post(url, &signed).await?;
+        let result = post(url, self.host.as_deref(), &signed).await?;
         let id = result["proposal_id"]
             .as_str()
             .filter(|s| digest(s))
@@ -361,22 +364,50 @@ impl Agent {
     }
 }
 
-async fn post(url: reqwest::Url, signed: &SignedMessage) -> Result<Value> {
+fn request_host(url: &reqwest::Url, value: &str) -> Result<reqwest::header::HeaderValue> {
+    if !matches!(url.host_str(), Some("127.0.0.1" | "localhost")) {
+        return Err(Rejected("--host requires a loopback endpoint"));
+    }
+    let invalid = Rejected("invalid request host");
+    let hostname = match value.split_once(':') {
+        Some((name, port))
+            if port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|n| n > 0) =>
+        {
+            name
+        }
+        Some(_) => return Err(invalid),
+        None => value,
+    };
+    if hostname.len() > 253
+        || hostname.split('.').any(|label| {
+            !(1..=63).contains(&label.len())
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(invalid);
+    }
+    reqwest::header::HeaderValue::from_str(value).map_err(|_| invalid)
+}
+
+async fn post(url: reqwest::Url, host: Option<&str>, signed: &SignedMessage) -> Result<Value> {
     let failed = |_| Rejected("agent HTTP request failed");
-    let mut response = reqwest::Client::builder()
+    let host = host.map(|h| request_host(&url, h)).transpose()?;
+    let mut request = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(failed)?
-        .post(url)
-        .json(signed)
-        .send()
-        .await
-        .map_err(failed)?;
-    if !response.status().is_success() {
-        return Err(Rejected("agent request rejected by service"));
+        .post(url);
+    if let Some(host) = host {
+        request = request.header(reqwest::header::HOST, host);
     }
+    let mut response = request.json(signed).send().await.map_err(failed)?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(failed)? {
         if bytes.len() + chunk.len() > MAX_MESSAGE {
@@ -384,12 +415,36 @@ async fn post(url: reqwest::Url, signed: &SignedMessage) -> Result<Value> {
         }
         bytes.extend_from_slice(&chunk);
     }
+    if !response.status().is_success() {
+        // Recognize only the exact local service error. Never echo a response body.
+        if response.status() == reqwest::StatusCode::FORBIDDEN
+            && serde_json::from_slice::<Value>(&bytes)
+                .is_ok_and(|v| v["error"] == Rejected("unexpected host").to_string())
+        {
+            return Err(Rejected("service refused the request host"));
+        }
+        return Err(Rejected("agent request rejected by service"));
+    }
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::endpoint;
+    use super::{endpoint, request_host};
+
+    #[test]
+    fn host_header_requires_loopback_and_a_hostname_with_optional_port() {
+        let local = endpoint("http://localhost:4399/api/agent").unwrap();
+        let remote = endpoint("https://owner.example.test/api/agent").unwrap();
+        assert!(request_host(&remote, "localhost").is_err());
+        assert!(request_host(&local, "owner.example.test").is_ok());
+        assert!(request_host(&local, "localhost:4399").is_ok());
+        for host in [
+            "", "a:0", "a:65536", "a:", "a:b", "a..b", "a/b", "x@y", "a\r\nb",
+        ] {
+            assert!(request_host(&local, host).is_err());
+        }
+    }
 
     #[test]
     fn agent_endpoint_is_https_or_explicit_loopback_only() {
