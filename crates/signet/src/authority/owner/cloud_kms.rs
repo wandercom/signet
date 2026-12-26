@@ -101,7 +101,7 @@ impl<T: KmsTransport> Signer for KmsSigner<T> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer as _, SigningKey};
-    use rand::rngs::OsRng;
+    use getrandom::{rand_core::UnwrapErr, SysRng};
     const VERSION: &str = "projects/synthetic-project/locations/us-central1/keyRings/test/cryptoKeys/owner/cryptoKeyVersions/1";
     struct Fake {
         key: SigningKey,
@@ -143,7 +143,7 @@ mod tests {
             "protection",
             "signature",
         ] {
-            let key = SigningKey::generate(&mut OsRng);
+            let key = SigningKey::generate(&mut UnwrapErr(SysRng));
             let public = key.verifying_key().to_bytes();
             let signer = KmsSigner::new(Fake { key, corrupt }, VERSION.into(), public).unwrap();
             let message = crate::authority::signing_bytes(
@@ -155,8 +155,8 @@ mod tests {
     }
     #[test]
     fn pins_public_key_and_rejects_alias_or_url_resource() {
-        let key = SigningKey::generate(&mut OsRng);
-        let other = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let other = SigningKey::generate(&mut UnwrapErr(SysRng));
         let signer = KmsSigner::new(
             Fake {
                 key: key.clone(),

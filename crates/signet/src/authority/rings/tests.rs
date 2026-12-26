@@ -1,6 +1,6 @@
 use super::*;
 use ed25519_dalek::{Signer as _, SigningKey};
-use rand::rngs::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 struct Fixture {
     book: RingAuthority,
     owner: SigningKey,
@@ -23,10 +23,10 @@ fn sign(k: &SigningKey, domain: &str, value: &impl Serialize) -> SignedMessage {
 }
 impl Fixture {
     fn new() -> Self {
-        let owner = SigningKey::generate(&mut OsRng);
-        let planner = SigningKey::generate(&mut OsRng);
-        let replenish = SigningKey::generate(&mut OsRng);
-        let executor = SigningKey::generate(&mut OsRng);
+        let owner = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let planner = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let replenish = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let executor = SigningKey::generate(&mut UnwrapErr(SysRng));
         let config = AuthorityConfig {
             authority_id: id(),
             owner_key: public(&owner),

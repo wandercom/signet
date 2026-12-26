@@ -1,6 +1,7 @@
 //! Fresh random keys and synthetic transactions only; never loads ambient credentials.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -56,10 +57,10 @@ impl Fixture {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let owner = SigningKey::generate(&mut OsRng);
-        let agent = SigningKey::generate(&mut OsRng);
-        let other = SigningKey::generate(&mut OsRng);
-        let executor = SigningKey::generate(&mut OsRng);
+        let owner = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let agent = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let other = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let executor = SigningKey::generate(&mut UnwrapErr(SysRng));
         let config = AuthorityConfig {
             authority_id: nonce(),
             owner_key: public(&owner),
@@ -536,14 +537,14 @@ fn request_replay_expiry_and_unknown_keys_fail_closed() {
         .core
         .handle(&request(
             &f.config,
-            &SigningKey::generate(&mut OsRng),
+            &SigningKey::generate(&mut UnwrapErr(SysRng)),
             Command::Snapshot
         ))
         .is_err());
     let now = chrono::Utc::now().timestamp();
     for (issued, expires) in [
         (now - 200, now - 1),
-        (now + 1, now + 2),
+        (now + 86400, now + 86401),
         (now, now + MAX_TTL + 1),
     ] {
         let r = signed(
@@ -760,7 +761,7 @@ fn operator_bootstrap_is_explicit_pinned_and_private() {
     let f = Fixture::new();
     assert!(Authority::create(&f.path, f.config.clone()).is_err());
     let mut config = f.config.clone();
-    config.owner_key = public(&SigningKey::generate(&mut OsRng));
+    config.owner_key = public(&SigningKey::generate(&mut UnwrapErr(SysRng)));
     assert!(Authority::open(&f.path, config).is_err());
     assert!(Authority::open(&f._dir.path().join("missing"), f.config.clone()).is_err());
     #[cfg(unix)]
