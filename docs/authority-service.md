@@ -41,7 +41,7 @@ pins its complete trust configuration in the database. Agent/executor enrollment
 The separate owner app exposes passkey enrollment and revocation, with no generic signing operation.
 
 The [passkey owner approval app](owner-approval.md) now authenticates the person
-with `webauthn-rs`, displays the exact purchase or rule change, and invokes the
+with `webauthn-rs`, displays the exact purchase, rule change or external request, and invokes the
 isolated owner signer only after a fresh verified assertion. It supports one-time
 bootstrap, authenticated backup enrollment and revocation. WebAuthn does not itself
 produce arbitrary Ed25519 signatures; the app bridges that verified assertion to
@@ -58,7 +58,9 @@ remote access, merchant registration or transactions were provisioned.
 
 ## Operator bootstrap and adapters
 
-After external provisioning, the operator supplies a JSON trust configuration:
+For a new SQLite service, [owner-bootstrap](owner-approval.md#bootstrap-a-new-sqlite-owner)
+generates the keys and pinned files. An operator can also provision keys
+separately and supply a JSON trust configuration.
 
 ```json
 {
@@ -144,6 +146,96 @@ Successful request nonces are persisted. For a lost response, use a new signed
 snapshot request to inspect committed state; never turn a timeout into a fresh
 purchase intent. Failed transactions roll back their nonce and all effects.
 
+## External decisions
+
+The SQLite `propose_approval` command accepts a third action kind. The example
+uses placeholders for lowercase hex digests.
+
+```json
+{
+  "method": "propose_approval",
+  "action": {
+    "kind": "external",
+    "issuer": "nessus",
+    "request_digest": "<64 hex characters>",
+    "document": "<64 hex characters>"
+  },
+  "documents": {"<same document digest>": "Approve this exact external request."}
+}
+```
+
+An issuer has 1–64 ASCII lowercase letters, digits or hyphens. It is an
+agent-supplied claim. The issuer defines the request digest. The document
+digest is SHA-256 of the supplied UTF-8 bytes, including any final newline.
+The referenced document must contain 1–8192 bytes. LF is the only allowed
+control character. Existing readable-term checks also reject whitespace-only
+text and bidirectional embedding, override and isolate controls. Other terms
+retain their 4096-byte limit and single-line requirement.
+
+The existing proposal challenge binds the client, action, review, expiry and
+policy revision. Only the proposing agent can poll `approval_status`. The raw
+states for this kind are `pending`, `rejected`, `expired` (including a superseded
+pending revision) and `approved`. After fresh user verification, approval spends
+one owner nonce and stores one signed envelope in `external_approvals`, keyed
+by proposal ID in the same SQLite transaction. Normal credential counters and
+audit records still apply. No grant or execution is created. The raw
+`submit_approval` grant path rejects this kind even with a fresh owner signature.
+
+Every subsequent approved status returns the original `approval`, even after
+restart or signature expiry. The signed lifetime ends at the earlier of the
+proposal expiry and 120 seconds after signing. Polling cannot extend it.
+An expired signature fails verification even if the stored outcome is approved.
+
+### Agent and offline commands
+
+After provisioning, run from the agent's own private directory. Set
+`REQUEST_DIGEST` to the issuer's digest of a unique request, including its
+identity and exact intended effect. Set `PROPOSAL_ID` from the first JSON
+result. The endpoint must match the owner service's configured Host.
+
+```sh
+signet agent-propose-external --endpoint http://localhost:4322/api/agent \
+  --trust-config trust.json --agent-key-file agent.seed --issuer nessus \
+  --request-digest "$REQUEST_DIGEST" --document @review.txt
+
+signet agent-approval-status --endpoint http://localhost:4322/api/agent \
+  --trust-config trust.json --agent-key-file agent.seed --issuer nessus \
+  --request-digest "$REQUEST_DIGEST" --proposal-id "$PROPOSAL_ID"
+
+# Save only the approval object (payload and signature) to approval.json.
+signet external-verify --trust-config trust.json --approval @approval.json \
+  --issuer nessus --request-digest "$REQUEST_DIGEST"
+```
+
+Use `-` for stdin in place of either `@FILE`. The HTTP commands use a fresh
+signed client request each time. The agent seed must be a 32-byte regular
+file, mode 0600 in a 0700 directory, without symbolic or hard links. The
+client accepts HTTPS or HTTP with an explicit port on localhost or 127.0.0.1
+and requires the exact `/api/agent` path. It disables proxies and redirects.
+
+Commands print one JSON object. Success gives `ok: true` and exit 0. Failure
+gives `ok: false` with an error and exit 1. Proposing returns `proposal_id`.
+Polling returns `state` and, only after successful verification of an approved
+response, `approval` and `verified`. The offline command opens no database
+or signer. Pass `--client-key HEX` to select a registered agent. It is required
+when the trusted configuration names multiple agents.
+
+The library function
+`signet::authority::verify_external_approval(&signed, owner_key, authority_id, client_key, issuer, request_digest, now)`
+uses the owner domain and original payload bytes above. It checks the exact
+external kind, scope, nonce format and lifetime, returning `nonce`, `issued_at`,
+`expires_at`, `policy_revision` and the `document` digest. Time is Unix seconds.
+A purchase or rule approval cannot verify as external.
+
+**The consuming system must enforce one-time use.** Compare the returned
+document digest with the bytes intended for review. Require an outstanding
+request with the expected issuer, audience and digest. Atomically record the
+nonce and reserve that request once before performing any effect. A stateless
+offline check cannot see later revocations, policy changes or prior use. The
+proposal ID and status string are transport metadata. Only the signed facts
+authorize an external action. No Nessus execution or consumption ledger is
+implemented here.
+
 ## Exact grants and rule lifecycle
 
 `prepare_purchase` accepts an executor-signed quote. It reads only stored rules,
@@ -151,7 +243,7 @@ never caller-supplied policy. It returns an opaque grant identifier when the
 quote fits, or `requires_owner_approval`. The opaque grant is a stateful
 capability, **not** a new `signet.cap.v1` token or a portable offline proof.
 
-`submit_approval` verifies an owner-signed `OwnerApproval`, client/audience/time,
+For purchases and rule mutations, `submit_approval` verifies an owner-signed `OwnerApproval`, client/audience/time,
 global policy revision, exact mutation or quote, and a never-used approval nonce.
 It issues a grant with at most the remaining owner/quote lifetime. The owner nonce
 is spent at issuance, so the same approval cannot manufacture replacement grants.
