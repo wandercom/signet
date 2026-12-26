@@ -1,5 +1,7 @@
 //! Durable, authenticated authority boundary; deliberately separate from legacy MCP dispatch.
 //! Deploy in a process/account whose database, config and owner signer agents cannot modify.
+mod external;
+pub use external::{verify_external_approval, ExternalApprovalFacts};
 mod mcp;
 pub mod object_store;
 pub mod owner;
@@ -683,6 +685,13 @@ fn needs_approval(tx: &Transaction<'_>, p: &Purchase) -> Result<Option<&'static 
     })
 }
 
+fn spend_owner_nonce(tx: &Transaction<'_>, nonce: &str) -> Result<()> {
+    if tx.execute("INSERT OR IGNORE INTO owner_nonces VALUES (?1)", [nonce])? != 1 {
+        return reject("owner approval replay");
+    }
+    Ok(())
+}
+
 fn submit_owner_grant(
     tx: &Transaction<'_>,
     c: &AuthorityConfig,
@@ -701,6 +710,7 @@ fn submit_owner_grant(
         return reject("owner approval scope or revision");
     }
     let expires = match &a.action {
+        ApprovedAction::External { .. } => return reject("external approval cannot issue grants"),
         ApprovedAction::Purchase { quote: signed } => {
             quote(c, signed, client, now)?.expires_at.min(a.expires_at)
         }
@@ -709,9 +719,7 @@ fn submit_owner_grant(
             a.expires_at
         }
     };
-    if tx.execute("INSERT OR IGNORE INTO owner_nonces VALUES (?1)", [&a.nonce])? != 1 {
-        return reject("owner approval replay");
-    }
+    spend_owner_nonce(tx, &a.nonce)?;
     let result = issue(
         tx,
         StoredGrant {

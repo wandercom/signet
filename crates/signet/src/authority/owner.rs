@@ -680,30 +680,58 @@ impl OwnerService {
                         payload: URL_SAFE_NO_PAD.encode(&bytes),
                         signature: hex::encode(signature),
                     };
-                    let grant = submit_owner_grant(
-                        &tx,
-                        &self.authority.config,
-                        client,
-                        &approval,
-                        rev,
-                        now(),
-                    )?;
-                    let grant_id = grant["grant_id"]
-                        .as_str()
-                        .ok_or(AuthorityError::Rejected("grant unavailable"))?;
-                    let value = if mutation {
-                        commit_rule_grant(&tx, client, grant_id, rev, now())?
+                    let value = if let ApprovedAction::External {
+                        issuer,
+                        request_digest,
+                        ..
+                    } = &claims.action
+                    {
+                        let facts = verify_external_approval(
+                            &approval,
+                            &self.authority.config.owner_key,
+                            &self.authority.config.authority_id,
+                            client,
+                            issuer,
+                            request_digest,
+                            now(),
+                        )?;
+                        spend_owner_nonce(&tx, &facts.nonce)?;
+                        tx.execute(
+                            "INSERT INTO external_approvals(proposal_id,signed) VALUES (?1,?2)",
+                            params![proposal_id, serde_json::to_string(&approval)?],
+                        )?;
+                        tx.execute(
+                            "UPDATE owner_proposals SET state='approved' WHERE id=?1",
+                            [proposal_id],
+                        )?;
+                        json!({"state":"approved","kind":"external","executed":false})
                     } else {
-                        json!({"state":"approved","executed":false})
+                        let grant = submit_owner_grant(
+                            &tx,
+                            &self.authority.config,
+                            client,
+                            &approval,
+                            rev,
+                            now(),
+                        )?;
+                        let grant_id = grant["grant_id"]
+                            .as_str()
+                            .ok_or(AuthorityError::Rejected("grant unavailable"))?;
+                        let value = if mutation {
+                            commit_rule_grant(&tx, client, grant_id, rev, now())?
+                        } else {
+                            json!({"state":"approved","executed":false})
+                        };
+                        tx.execute(
+                            "UPDATE owner_proposals SET state=?1,grant_id=?2 WHERE id=?3",
+                            params![
+                                if mutation { "committed" } else { "approved" },
+                                grant_id,
+                                proposal_id
+                            ],
+                        )?;
+                        value
                     };
-                    tx.execute(
-                        "UPDATE owner_proposals SET state=?1,grant_id=?2 WHERE id=?3",
-                        params![
-                            if mutation { "committed" } else { "approved" },
-                            grant_id,
-                            proposal_id
-                        ],
-                    )?;
                     audit(
                         &tx,
                         "passkey_owner_approval",

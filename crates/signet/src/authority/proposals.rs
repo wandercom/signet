@@ -9,6 +9,8 @@ pub(crate) fn schema(connection: &Connection) -> Result<()> {
         id TEXT PRIMARY KEY, client TEXT NOT NULL, revision INTEGER NOT NULL,
         expires INTEGER NOT NULL, action TEXT NOT NULL, review TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'pending', grant_id TEXT);
+        CREATE TABLE IF NOT EXISTS external_approvals (
+            proposal_id TEXT PRIMARY KEY REFERENCES owner_proposals(id), signed TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS owner_documents(digest TEXT PRIMARY KEY,body TEXT NOT NULL);",
     )?;
     Ok(())
@@ -25,10 +27,12 @@ pub(crate) fn review(
         return reject("too many review documents");
     }
     for (hash, body) in documents {
+        let external_text =
+            matches!(action, ApprovedAction::External { document, .. } if document == hash);
         if body.trim().is_empty()
-            || body.len() > 4096
+            || body.len() > if external_text { 8192 } else { 4096 }
             || body.chars().any(|c| {
-                c.is_control()
+                (c.is_control() && !(external_text && c == '\n'))
                     || ('\u{202a}'..='\u{202e}').contains(&c)
                     || ('\u{2066}'..='\u{2069}').contains(&c)
             })
@@ -38,6 +42,19 @@ pub(crate) fn review(
         }
     }
     match action {
+        ApprovedAction::External {
+            issuer,
+            request_digest,
+            document: hash,
+        } => {
+            external::validate(issuer, request_digest, hash)?;
+            let body = document(documents, hash)?;
+            Ok(json!({
+                "kind":"external", "title":"Approve an external action?",
+                "issuer":issuer, "request_digest":request_digest, "document":body,
+                "effect":"Signet will send your signed approval to this agent. The external system handles the action. Your Signet rules stay the same."
+            }))
+        }
         ApprovedAction::Purchase { quote: signed } => {
             let q = quote(config, signed, client, now)?;
             Ok(
@@ -71,6 +88,7 @@ pub(crate) fn review(
                         })?;
                     let grant: StoredGrant = serde_json::from_str(&body)?;
                     let target = match &grant.action {
+                        ApprovedAction::External { .. } => return reject("invalid grant action"),
                         ApprovedAction::Purchase { quote: signed } => {
                             let (q, _): (Quote, _) = decode(signed)?;
                             purchase_review(&q.purchase, documents)?
@@ -146,11 +164,14 @@ pub(crate) fn create(
         return reject("pending proposal limit");
     }
     let review = review(tx, c, client, action, documents, now)?;
-    for (hash, body) in documents {
-        tx.execute(
-            "INSERT OR IGNORE INTO owner_documents(digest,body) VALUES (?1,?2)",
-            params![hash, body],
-        )?;
+    // External text lives only with its immutable review, never in the rule terms cache.
+    if !matches!(action, ApprovedAction::External { .. }) {
+        for (hash, body) in documents {
+            tx.execute(
+                "INSERT OR IGNORE INTO owner_documents(digest,body) VALUES (?1,?2)",
+                params![hash, body],
+            )?;
+        }
     }
     let expires = review
         .get("expires_at")
@@ -184,7 +205,16 @@ pub(crate) fn status(
     } else {
         &state
     };
-    Ok(json!({"proposal_id":id,"state":state,"grant_id":grant,"expires_at":expires}))
+    let mut result = json!({"proposal_id":id,"state":state,"grant_id":grant,"expires_at":expires});
+    if state == "approved" && grant.is_none() {
+        let signed: String = tx.query_row(
+            "SELECT signed FROM external_approvals WHERE proposal_id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        result["approval"] = serde_json::from_str(&signed)?;
+    }
+    Ok(result)
 }
 
 pub(crate) fn saved_documents(

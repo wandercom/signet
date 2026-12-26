@@ -96,8 +96,17 @@ pub enum Mutation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApprovedAction {
-    Purchase { quote: SignedMessage },
-    RuleMutation { mutation: Mutation },
+    External {
+        issuer: String,
+        request_digest: String,
+        document: String,
+    },
+    Purchase {
+        quote: SignedMessage,
+    },
+    RuleMutation {
+        mutation: Mutation,
+    },
 }
 
 /// A trusted owner surface signs this only after authenticating the owner and
