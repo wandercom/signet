@@ -2,8 +2,35 @@
 set -euo pipefail
 umask 077
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
-cd /
 fail() { printf 'Uninstall stopped: %s\n' "$*" >&2; exit 1; }
+validate_tree() {
+    (( EUID != 0 )) || [[ $data == /usr/local/var/signet-owner ]] || fail "Unexpected data path"
+    # Validate the entire layout before unlinking any service data.
+    shopt -s nullglob dotglob
+    service=$data/service
+    entries=("$data"/*)
+    [[ ${#entries[@]} == 1 &&
+       -d $service && ! -L $service && $(stat -f %d "$service") == "$(stat -f %d "$data")" ]] || fail "Unexpected service layout"
+    for file in "$service"/*; do
+        [[ -f $file && ! -L $file ]] || fail "Unexpected entry in service directory"
+        case "${file##*/}" in
+            owner.seed|executor.seed|agent.seed|trust.json|owner.json|authority.sqlite|authority.sqlite-wal|authority.sqlite-shm|authority.sqlite-journal) ;;
+            *) fail "Unrecognized file in service directory" ;;
+        esac
+    done
+}
+
+delete_tree() {
+    validate_tree
+    for file in "$service"/*; do rm "$file"; done
+    rmdir "$service" "$data"
+}
+# Only an unprivileged caller can source the functions for tests.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+    (( EUID != 0 )) || exit 1
+    return
+fi
+cd /
 [[ $EUID == 0 && $(uname -s) == Darwin ]] || fail "Run with sudo on macOS"
 delete=0
 if (( $# )); then
@@ -40,6 +67,7 @@ done
 [[ -n $host && $role =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,30}$ && $number =~ ^4[0-9][0-9]$ ]] || fail "Invalid receipt"
 if (( delete )); then
     [[ $2 == "$host" ]] || fail "Hostname does not match"
+    validate_tree
     printf 'Permanently removing the owner signer, passkeys and database for %s\n' "$host"
 fi
 [[ -d $data && ! -L $data && $(stat -f %d "$data") == "$(stat -f %d /usr/local/var)" ]] || fail "Unexpected data path"
@@ -81,21 +109,7 @@ else
 fi
 
 if (( delete )); then
-    # Validate the entire layout before unlinking any service data.
-    shopt -s nullglob dotglob
-    service=$data/service
-    entries=("$data"/*)
-    [[ $data == /usr/local/var/signet-owner && ${{#entries[@]} == 1 &&
-       -d $service && ! -L $service && $(stat -f %d "$service") == "$(stat -f %d "$data")" ]] || fail "Unexpected service layout"
-    for file in "$service"/*; do
-        [[ -f $file && ! -L $file ]] || fail "Unexpected entry in service directory"
-        case "${{file##*/}" in
-            owner.seed|executor.seed|agent.seed|trust.json|owner.json|authority.sqlite|authority.sqlite-wal|authority.sqlite-shm|authority.sqlite-journal) ;;
-            *) fail "Unrecognized file in service directory" ;;
-        esac
-    done
-    for file in "$service"/*; do rm "$file"; done
-    rmdir "$service" "$data"
+    delete_tree
     rm "$receipt" "$code/retained"
     rmdir "$code"
 else

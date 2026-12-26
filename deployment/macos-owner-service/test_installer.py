@@ -1,5 +1,7 @@
 """Exercise only the unprivileged plan and static checks."""
 
+import os
+import tempfile
 import json
 from pathlib import Path
 import plistlib
@@ -80,6 +82,30 @@ class InstallerTest(unittest.TestCase):
               ("--service-user", "alice"), ("--agent-user", "x\nz")]:
             with self.subTest(flag=flag, value=value):
                 self.assertNotEqual(plan(flag, value).returncode, 0)
+
+    @unittest.skipIf(os.geteuid() == 0, "temporary tree tests must run unprivileged")
+    def test_delete_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            service = data / "service"
+            service.mkdir(parents=True)
+            for name in ("owner.seed", "agent.seed", "executor.seed", "trust.json",
+                         "owner.json", "authority.sqlite", "authority.sqlite-wal",
+                         "authority.sqlite-shm", "authority.sqlite-journal"):
+                (service / name).touch()
+            cmd = ["/bin/bash", "-p", "-c", 'source "$1"; data=$2; delete_tree',
+                   "test", SCRIPTS[1], data]
+            for extra in (data / ".unexpected", service / "extra"):
+                extra.touch()
+                self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+                self.assertTrue((service / "owner.seed").is_file())
+                extra.unlink()
+            (service / "agent.seed").unlink()
+            (service / "agent.seed").mkdir()
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            (service / "agent.seed").rmdir()
+            subprocess.run(cmd, check=True)
+            self.assertFalse(data.exists())
 
     def test_syntax(self):
         for script in SCRIPTS:
