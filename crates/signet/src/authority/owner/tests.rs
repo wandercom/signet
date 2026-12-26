@@ -1,7 +1,7 @@
 //! Synthetic WebAuthn credentials only. SoftPasskey's simulated UV is test-only.
 use super::*;
 use ed25519_dalek::{Signer as EdSigner, SigningKey};
-use rand::rngs::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
 type Authenticator = WebauthnAuthenticator<SoftPasskey>;
 struct TestSigner(SigningKey);
@@ -43,9 +43,9 @@ impl Fixture {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let owner = SigningKey::generate(&mut OsRng);
-        let agent = SigningKey::generate(&mut OsRng);
-        let executor = SigningKey::generate(&mut OsRng);
+        let owner = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let agent = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let executor = SigningKey::generate(&mut UnwrapErr(SysRng));
         let trust = AuthorityConfig {
             authority_id: id(),
             owner_key: public(&owner),
@@ -538,7 +538,7 @@ fn readable_terms_are_hash_bound_and_signer_failures_do_not_commit() {
         BTreeMap::from([(hash("Real conditions"), "Real conditions".into())]),
     );
     // A signer mismatch/failure must roll back passkey counter, grant and rule state.
-    f.service.signer = Box::new(TestSigner(SigningKey::generate(&mut OsRng)));
+    f.service.signer = Box::new(TestSigner(SigningKey::generate(&mut UnwrapErr(SysRng))));
     let begin = f.begin(OwnerIntent::Approve {
         proposal_id: p["proposal_id"].as_str().unwrap().into(),
     });
@@ -693,7 +693,7 @@ fn file_signer_requires_private_regular_files_and_matches_provisioned_identity()
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("synthetic.seed");
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     fs::write(&path, key.to_bytes()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(file_signer::load(&path).is_err());

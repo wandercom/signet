@@ -2,6 +2,7 @@
 //! All four private keys are random, temporary, in-memory test identities.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -78,9 +79,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
     }
-    let owner = SigningKey::generate(&mut OsRng);
-    let agent = SigningKey::generate(&mut OsRng);
-    let executor = SigningKey::generate(&mut OsRng);
+    let owner = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let agent = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let executor = SigningKey::generate(&mut UnwrapErr(SysRng));
     let config = AuthorityConfig {
         authority_id: nonce(),
         owner_key: public(&owner),
