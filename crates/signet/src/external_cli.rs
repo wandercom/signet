@@ -1,0 +1,380 @@
+//! SQLite owner tools. No legacy configuration, vault or owner key for verification.
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use clap::{Args, Subcommand};
+use rand::{rngs::OsRng, RngCore};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use signet::authority::{
+    owner::{file_signer, OwnerConfig, OwnerService},
+    *,
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Debug, Args)]
+pub struct Scope {
+    #[arg(long)]
+    trust_config: PathBuf,
+    #[arg(long)]
+    issuer: String,
+    #[arg(long)]
+    request_digest: String,
+}
+
+#[derive(Debug, Args)]
+pub struct Agent {
+    #[command(flatten)]
+    scope: Scope,
+    #[arg(long)]
+    endpoint: String,
+    #[arg(long)]
+    agent_key_file: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExternalCommand {
+    /// Verify a signed external approval offline against independent expectations
+    ExternalVerify {
+        #[command(flatten)]
+        scope: Scope,
+        #[arg(long)]
+        approval: String,
+        /// Required if more than one agent is registered
+        #[arg(long)]
+        client_key: Option<String>,
+    },
+    /// Propose a readable action outside Signet with a registered agent key
+    AgentProposeExternal {
+        #[command(flatten)]
+        agent: Agent,
+        #[arg(long)]
+        document: String,
+    },
+    /// Poll the requesting agent's proposal and verify any approval
+    AgentApprovalStatus {
+        #[command(flatten)]
+        agent: Agent,
+        #[arg(long)]
+        proposal_id: String,
+    },
+    /// Create a private SQLite owner directory and print a single enrollment invitation
+    OwnerBootstrap {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        rp_id: String,
+        #[arg(long)]
+        origin: String,
+        #[arg(long)]
+        display_name: String,
+        #[arg(long)]
+        agent_label: String,
+    },
+}
+
+use AuthorityError::Rejected;
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn random_id() -> String {
+    let mut bytes = [0; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn read(mut source: impl Read, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    source
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Rejected("input exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
+fn input(arg: &str, limit: usize) -> Result<Vec<u8>> {
+    if arg == "-" {
+        read(io::stdin().lock(), limit)
+    } else {
+        let path = arg
+            .strip_prefix('@')
+            .ok_or(Rejected("expected @FILE or -"))?;
+        read(fs::File::open(path)?, limit)
+    }
+}
+
+impl Scope {
+    fn trust(&self) -> Result<AuthorityConfig> {
+        let trust: AuthorityConfig =
+            serde_json::from_slice(&read(fs::File::open(&self.trust_config)?, MAX_MESSAGE)?)?;
+        trust.validate()?;
+        Ok(trust)
+    }
+
+    fn verify(
+        &self,
+        trust: &AuthorityConfig,
+        client: &str,
+        approval: &SignedMessage,
+    ) -> Result<ExternalApprovalFacts> {
+        if !trust.agent_keys.iter().any(|k| k == client) {
+            return Err(Rejected("unregistered client"));
+        }
+        verify_external_approval(
+            approval,
+            &trust.owner_key,
+            &trust.authority_id,
+            client,
+            &self.issuer,
+            &self.request_digest,
+            now(),
+        )
+    }
+}
+
+impl ExternalCommand {
+    pub async fn run(self) -> Result<Value> {
+        match self {
+            Self::OwnerBootstrap {
+                dir,
+                rp_id,
+                origin,
+                display_name,
+                agent_label,
+            } => bootstrap(&dir, rp_id, origin, display_name, agent_label),
+            Self::ExternalVerify {
+                scope,
+                approval,
+                client_key,
+            } => {
+                let trust = scope.trust()?;
+                let client = match (client_key.as_deref(), trust.agent_keys.as_slice()) {
+                    (Some(key), _) => key,
+                    (None, [key]) => key,
+                    _ => return Err(Rejected("specify --client-key for multiple agents")),
+                };
+                let signed = serde_json::from_slice(&input(&approval, MAX_MESSAGE)?)?;
+                let mut facts = serde_json::to_value(scope.verify(&trust, client, &signed)?)?;
+                facts["ok"] = json!(true);
+                Ok(facts)
+            }
+            Self::AgentProposeExternal { agent, document } => {
+                let body = String::from_utf8(input(&document, 8192)?)
+                    .map_err(|_| Rejected("document must be UTF-8"))?;
+                let document = hex::encode(Sha256::digest(body.as_bytes()));
+                let action = ApprovedAction::External {
+                    issuer: agent.scope.issuer.clone(),
+                    request_digest: agent.scope.request_digest.clone(),
+                    document: document.clone(),
+                };
+                let command = Command::ProposeApproval {
+                    action,
+                    documents: BTreeMap::from([(document, body)]),
+                };
+                agent.send(command).await
+            }
+            Self::AgentApprovalStatus { agent, proposal_id } => {
+                agent.send(Command::ApprovalStatus { proposal_id }).await
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn bootstrap(
+    dir: &Path,
+    rp_id: String,
+    origin: String,
+    display_name: String,
+    agent_label: String,
+) -> Result<Value> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    fn write(path: &Path, data: &[u8]) -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    fn seed(path: &Path) -> Result<String> {
+        let mut bytes = Zeroizing::new([0_u8; 32]);
+        OsRng.fill_bytes(&mut *bytes);
+        write(path, &*bytes)?;
+        Ok(hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&bytes)
+                .verifying_key()
+                .to_bytes(),
+        ))
+    }
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+    let owner = dir.join("owner.seed");
+    let agent = seed(&dir.join("agent.seed"))?;
+    let trust = AuthorityConfig {
+        authority_id: random_id(),
+        owner_key: seed(&owner)?,
+        executor_key: seed(&dir.join("executor.seed"))?,
+        agent_keys: vec![agent.clone()],
+    };
+    let invitation = Zeroizing::new(random_id());
+    let config = OwnerConfig {
+        rp_id,
+        origin,
+        display_name,
+        user_id: uuid::Uuid::new_v4(),
+        agent_labels: BTreeMap::from([(agent, agent_label)]),
+        enrollment_token_hash: hex::encode(Sha256::digest(invitation.as_bytes())),
+        enrollment_expires_at: now() + 900,
+    };
+    let authority = Authority::create(&dir.join("authority.sqlite"), trust.clone())?;
+    OwnerService::open(authority, file_signer::load(&owner)?, config.clone())?;
+    write(&dir.join("trust.json"), &serde_json::to_vec_pretty(&trust)?)?;
+    write(
+        &dir.join("owner.json"),
+        &serde_json::to_vec_pretty(&config)?,
+    )?;
+    Ok(
+        json!({"ok":true,"invitation":invitation.as_str(),"expires_at":config.enrollment_expires_at}),
+    )
+}
+
+#[cfg(not(unix))]
+fn bootstrap(_: &Path, _: String, _: String, _: String, _: String) -> Result<Value> {
+    Err(Rejected("private file backend unavailable"))
+}
+
+fn endpoint(value: &str) -> Result<reqwest::Url> {
+    let invalid = || Rejected("expected HTTPS or explicit loopback HTTP /api/agent endpoint");
+    let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/api/agent"
+        || value.contains(['\\', '@'])
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(invalid());
+    }
+    if url.scheme() == "https" && value.starts_with("https://") && url.host().is_some() {
+        return Ok(url);
+    }
+    for host in ["localhost", "127.0.0.1"] {
+        if let Some(port) = value
+            .strip_prefix(&format!("http://{host}:"))
+            .and_then(|s| s.strip_suffix("/api/agent"))
+        {
+            if port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|n| n > 0)
+            {
+                return Ok(url);
+            }
+        }
+    }
+    Err(invalid())
+}
+
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Agent {
+    async fn send(&self, command: Command) -> Result<Value> {
+        let url = endpoint(&self.endpoint)?;
+        let trust = self.scope.trust()?;
+        let key = file_signer::load_agent(&self.agent_key_file)?;
+        let client = hex::encode(key.public_key_ed25519());
+        if !trust.agent_keys.contains(&client) {
+            return Err(Rejected("unregistered agent key"));
+        }
+        let expected = match &command {
+            Command::ApprovalStatus { proposal_id } if digest(proposal_id) => {
+                Some(proposal_id.clone())
+            }
+            Command::ProposeApproval { .. } => None,
+            _ => return Err(Rejected("invalid proposal ID")),
+        };
+        let issued_at = now();
+        let bytes = serde_json::to_vec(&Request {
+            authority_id: trust.authority_id.clone(),
+            client_key: client.clone(),
+            nonce: random_id(),
+            issued_at,
+            expires_at: issued_at + 120,
+            command,
+        })?;
+        let signed = SignedMessage {
+            payload: URL_SAFE_NO_PAD.encode(&bytes),
+            signature: hex::encode(
+                key.sign_ed25519(&signing_bytes(CLIENT_DOMAIN, &bytes))
+                    .map_err(|_| Rejected("agent signing failed"))?,
+            ),
+        };
+        drop(key);
+        let result = post(url, &signed).await?;
+        let id = result["proposal_id"]
+            .as_str()
+            .filter(|s| digest(s))
+            .ok_or(Rejected("missing proposal ID"))?;
+        let state = result["state"]
+            .as_str()
+            .ok_or(Rejected("missing proposal state"))?;
+        let Some(expected) = expected else {
+            if state != "pending" {
+                return Err(Rejected("expected pending proposal"));
+            }
+            return Ok(json!({"ok":true,"proposal_id":id}));
+        };
+        if id != expected {
+            return Err(Rejected("wrong proposal ID"));
+        }
+        match state {
+            "approved" => {
+                let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
+                let verified = self.scope.verify(&trust, &client, &approval)?;
+                Ok(json!({"ok":true,"state":state,"approval":approval,"verified":verified}))
+            }
+            "pending" | "expired" | "rejected" => Ok(json!({"ok":true,"state":state})),
+            _ => Err(Rejected("unexpected proposal state")),
+        }
+    }
+}
+
+async fn post(url: reqwest::Url, signed: &SignedMessage) -> Result<Value> {
+    let failed = |_| Rejected("agent HTTP request failed");
+    let mut response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(failed)?
+        .post(url)
+        .json(signed)
+        .send()
+        .await
+        .map_err(failed)?;
+    if !response.status().is_success() {
+        return Err(Rejected("agent request rejected by service"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        if bytes.len() + chunk.len() > MAX_MESSAGE {
+            return Err(Rejected("agent response too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}

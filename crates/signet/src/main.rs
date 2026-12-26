@@ -1,3 +1,4 @@
+mod external_cli;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing::{error, info};
@@ -28,6 +29,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    #[command(flatten)]
+    External(external_cli::ExternalCommand),
     /// Read-only MCP product preview; no vault, credentials, rule mutations, or purchases
     PreviewServe,
     /// Static fictional owner-app preview; no credentials, signer, or authority endpoints
@@ -272,7 +275,28 @@ fn load_config(path: Option<&PathBuf>) -> Result<RootConfig, RootError> {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr()
+            && std::env::args_os().skip(1).any(|arg| {
+                matches!(
+                    arg.to_str(),
+                    Some(
+                        "external-verify"
+                            | "agent-propose-external"
+                            | "agent-approval-status"
+                            | "owner-bootstrap"
+                    )
+                )
+            })
+        {
+            println!(
+                "{}",
+                serde_json::json!({"ok":false,"error":"invalid command arguments"})
+            );
+            std::process::exit(1);
+        }
+        error.exit()
+    });
     init_tracing(cli.verbose);
 
     let result = run(cli).await;
@@ -284,6 +308,19 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<(), RootError> {
     match cli.command {
+        Commands::External(command) => {
+            match command.run().await {
+                Ok(value) => println!("{value}"),
+                Err(error) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok":false,"error":error.to_string()})
+                    );
+                    std::process::exit(1);
+                }
+            }
+            Ok(())
+        }
         Commands::PreviewServe => cmd_preview_serve().await,
         Commands::OwnerPreview { port } => {
             serve_owner_router(signet::authority::owner::http::preview_router(), port).await

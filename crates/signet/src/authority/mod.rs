@@ -211,6 +211,12 @@ fn approval_results_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+impl AuthorityConfig {
+    /// Validate the same pinned identities for offline and online clients.
+    pub fn validate(&self) -> Result<()> {
+        validate_config(self)
+    }
+}
 fn validate_config(c: &AuthorityConfig) -> Result<()> {
     if !text(&c.authority_id) || c.agent_keys.is_empty() || c.agent_keys.len() > 64 {
         return reject("configuration");
