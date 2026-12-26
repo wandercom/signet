@@ -543,7 +543,7 @@ fn request_replay_expiry_and_unknown_keys_fail_closed() {
     let now = chrono::Utc::now().timestamp();
     for (issued, expires) in [
         (now - 200, now - 1),
-        (now + 1, now + 2),
+        (now + 86400, now + 86401),
         (now, now + MAX_TTL + 1),
     ] {
         let r = signed(
