@@ -70,7 +70,12 @@ loaded() { launchctl print "system/$job" >/dev/null 2>&1; }
 stop_job() {
     local attempt
     if loaded; then
-        [[ -f $plist ]] && launchctl print "system/$job" | awk -v p="$plist" '$1=="path" && $2=="=" && $3==p {ok=1} END {exit !ok}' || fail "Unrecognized loaded daemon"
+        if ! present "$plist"; then
+            grep -Eq '^plist [0-9]+:[0-9]+$' "$receipt" || fail "No record of a daemon"
+        fi
+        launchctl print "system/$job" | awk -v p="$plist" '
+            $1=="path" && $2=="=" && $3==p {ok=1}
+            END {exit !ok}' || fail "Unrecognized loaded daemon"
         printf 'Stopping %s\n' "$job"
         launchctl bootout "system/$job"
     else
@@ -144,7 +149,7 @@ remove_file() {
 }
 
 uninstall() {
-    local delete=0 user group dir
+    local delete=0 user group dir service_log
     if (( $# )); then
         [[ $# == 2 && $1 == --delete-data ]] || fail "Usage: $0 [--delete-data HOST]"
         delete=1
@@ -173,15 +178,19 @@ uninstall() {
         missing "$data"
     fi
     if present "$code/retained"; then
-        trusted_dir "$data"
+        if present "$data"; then trusted_dir "$data"; fi
         if present "$plist" || present "$code/signet" || loaded; then fail "Unexpected active installation"; fi
     else
         user=$(check_record Users "$user_guid")
         group=$(check_record Groups "$group_guid")
         check_file "$plist" "$EUID" plist
         check_file "$code/signet" "$EUID" binary
-        check_file "$log" "$number" log
-        check_file "$code/owner.log" "$number" legacy
+        if grep -Fxq 'version 2' "$receipt"; then
+            service_log=$log
+        else
+            service_log=$code/owner.log
+        fi
+        check_file "$service_log" "$number" log
         agent_files check
         stop_job
         if present "$data"; then
@@ -191,8 +200,7 @@ uninstall() {
         fi
         remove_file "$plist"
         remove_file "$code/signet"
-        remove_file "$log"
-        remove_file "$code/owner.log"
+        remove_file "$service_log"
         if present "$code/agent"; then agent_files remove; rm "$code/agent"; fi
         if [[ $user == yes ]]; then dscl . -delete "/Users/$role"; fi
         if [[ $group == yes ]]; then dscl . -delete "/Groups/$role"; fi

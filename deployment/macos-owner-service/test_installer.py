@@ -78,6 +78,13 @@ class InstallerTest(unittest.TestCase):
             ],
         })
 
+    def test_help_and_missing_values(self):
+        self.assertIn("Usage", plan("--help").stdout)
+        for args in [("--unknown",), ("--port",), ("--display-name", "  ")]:
+            self.assertNotEqual(plan(*args).returncode, 0)
+        missing = subprocess.run([SCRIPTS[0], "--dry-run"], capture_output=True)
+        self.assertNotEqual(missing.returncode, 0)
+
     def test_reject_bad_arguments(self):
         for flag, value in [("--hostname", name) for name in (
             "https://example.com", "example.com:4322", "a..example", "-x.example", "127.0.0.1",
@@ -163,7 +170,7 @@ class Lifecycle(unittest.TestCase):
         for stop in ["/Groups/_signetowner/GeneratedUID", "/Groups/_signetowner/PrimaryGroupID",
                      "/Users/_signetowner/GeneratedUID", "/Users/_signetowner/IsHidden",
                      "/Users/_signetowner/UniqueID", "binary", "data", "bootstrap", "state",
-                     "trust.json", "agent.seed", "log", "plist", "load", "isolation", "listener", "complete"]:
+                     "trust.json", "agent.seed", "log", "plist", "load", "timeout", "isolation", "listener", "complete"]:
             with self.subTest(stop=stop):
                 root = self.tree()
                 result = self.run_fixture(root, "install", stop, success=stop == "complete")
@@ -175,6 +182,22 @@ class Lifecycle(unittest.TestCase):
                     self.assertFalse((root / "usr/local/var/signet-owner/service/agent.seed").exists())
                 self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
                 self.assert_removed(root)
+
+    def test_missing_files_and_busy_account(self):
+        root = self.tree()
+        self.run_fixture(root, "install", "complete")
+        for name in ("Library/LaunchDaemons/tools.signet.owner.plist",
+                     "private/var/log/tools.signet.owner.log", "usr/local/libexec/signet-owner/signet"):
+            (root / name).unlink()
+        for marker in ("busy", "unknown"):
+            (root / marker).touch()
+            self.run_fixture(root, "uninstall", success=False)
+            self.assertTrue((root / "Users/_signetowner").exists())
+            (root / marker).unlink()
+        self.assertFalse((root / "loaded").exists())
+        result = self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
+        self.assertIn("Absent, skipping", result.stdout)
+        self.assert_removed(root)
 
     def test_pre_receipt_rollback(self):
         root = self.tree()

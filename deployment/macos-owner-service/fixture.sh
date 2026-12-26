@@ -29,9 +29,14 @@ chmod() {
     if [[ ${stop:-} == plist && $2 == "$plist" ]]; then exit 12; fi
     command chmod "$@"
 }
-pgrep() { return 1; }
+sleep() { :; }
+pgrep() {
+    if [[ -f $root/busy ]]; then return 0; fi
+    if [[ -f $root/unknown ]]; then return 2; fi
+    return 1
+}
 curl() {
-    if [[ $operation != route ]]; then return 0; fi
+    if [[ $operation != route ]]; then [[ $stop != timeout ]]; return; fi
     [[ $1 == -q && ${!#} == "https://approve.example.com/" && "$*" == *"--max-redirs 0"* &&
        "$*" != *"--location"* && "$*" != *"-L"* && "$*" != *"$invitation"* ]] || return 9
     case $stop in
