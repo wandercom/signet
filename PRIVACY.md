@@ -59,5 +59,5 @@ If Signet ever adds cloud features or data collection, this policy will be updat
 ## Contact
 
 - Email: jmc@cageandmirror.com
-- Source: [github.com/jmcentire/signet](https://github.com/jmcentire/signet)
+- Source: [github.com/wandercom/signet](https://github.com/wandercom/signet)
 - Web: [signet.tools/privacy](https://signet.tools/privacy)
