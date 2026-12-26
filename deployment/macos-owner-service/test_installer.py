@@ -1,4 +1,4 @@
-"""Exercise only the unprivileged plan and static checks."""
+"""Unprivileged plans, static checks, and installation in disposable trees."""
 
 import os
 import tempfile
@@ -42,7 +42,7 @@ class InstallerTest(unittest.TestCase):
             "--origin https://approve.example.com --display-name Phone approvals --agent-label nessus",
             f"{identity} (alice 0700), move agent.seed and copy trust.json (alice 0600 each)",
             "can PROPOSE", "/Library/LaunchDaemons/tools.signet.owner.plist (root:wheel 0644)",
-            f"{code}/owner.log (_signetowner 0600)", "launchctl bootstrap system",
+            "/private/var/log/tools.signet.owner.log (_signetowner 0600)", "launchctl bootstrap system",
             f"alice cannot open {data}/service/owner.seed, {data}/service/authority.sqlite or {data}",
             "only the daemon listens on 127.0.0.1:4322", "Cloudflare Access", "Tunnel",
             "on your phone", "backup passkey",
@@ -67,7 +67,7 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(job, {
             "Label": "tools.signet.owner", "UserName": "_custom", "GroupName": "_custom",
             "KeepAlive": True, "Umask": 0o077,
-            "StandardOutPath": f"{code}/owner.log", "StandardErrorPath": f"{code}/owner.log",
+            "StandardOutPath": "/private/var/log/tools.signet.owner.log", "StandardErrorPath": "/private/var/log/tools.signet.owner.log",
             "ProgramArguments": [
                 f"{code}/signet", "owner-serve", "--database", f"{service}/authority.sqlite",
                 "--trust-config", f"{service}/trust.json", "--owner-config", f"{service}/owner.json",
@@ -114,6 +114,80 @@ class InstallerTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck unavailable")
     def test_shellcheck(self):
         subprocess.run(["shellcheck", *SCRIPTS], check=True)
+
+
+@unittest.skipIf(os.geteuid() == 0, "fixtures must run unprivileged")
+class Lifecycle(unittest.TestCase):
+    def run_fixture(self, root, *args, success=True):
+        result = subprocess.run(["/bin/bash", "-p", HERE / "fixture.sh", root, *args],
+                                capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        self.assertNotIn("0" * 64, result.stdout + result.stderr)
+        return result
+
+    def tree(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / ".fixture").touch()
+        return root
+
+    def assert_removed(self, root):
+        for path in ("usr/local/libexec/signet-owner", "usr/local/var/signet-owner",
+                     "home/.config/signet-agent", "Users/_signetowner", "Groups/_signetowner",
+                     "Library/LaunchDaemons/tools.signet.owner.plist",
+                     "private/var/log/tools.signet.owner.log", "loaded"):
+            self.assertFalse((root / path).exists(), path)
+
+    def test_prefixes(self):
+        for stop in ["/Groups/_signetowner/GeneratedUID", "/Groups/_signetowner/PrimaryGroupID",
+                     "/Users/_signetowner/GeneratedUID", "/Users/_signetowner/IsHidden",
+                     "/Users/_signetowner/UniqueID", "binary", "data", "bootstrap", "state",
+                     "trust.json", "agent.seed", "log", "plist", "load", "isolation", "listener", "complete"]:
+            with self.subTest(stop=stop):
+                root = self.tree()
+                result = self.run_fixture(root, "install", stop, success=stop == "complete")
+                if stop != "complete":
+                    self.assertIn("Created " + str(root / "usr/local/libexec/signet-owner"), result.stderr)
+                    self.assertIn("uninstall.sh --delete-data approve.example.com", result.stderr)
+                else:
+                    self.assertEqual((root / "home/.config/signet-agent/agent.seed").stat().st_size, 32)
+                    self.assertFalse((root / "usr/local/var/signet-owner/service/agent.seed").exists())
+                self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
+                self.assert_removed(root)
+
+    def test_pre_receipt_rollback(self):
+        root = self.tree()
+        result = self.run_fixture(root, "install", "receipt", success=False)
+        self.assertIn("Rolled back", result.stderr)
+        self.assert_removed(root)
+        self.run_fixture(root, "uninstall")
+
+    def test_refusal_and_retention(self):
+        root = self.tree()
+        self.run_fixture(root, "install", "complete")
+        delete = ["uninstall", "--delete-data", "approve.example.com"]
+        self.run_fixture(root, "uninstall", "--delete-data", "other.example.com", success=False)
+        for path in ["Users/_signetowner", "Groups/_signetowner", "usr/local/libexec/signet-owner/installation"]:
+            record = root / path
+            saved = record.read_text()
+            record.write_text("invalid")
+            self.run_fixture(root, *delete, success=False)
+            record.write_text(saved)
+            self.assertTrue((root / "loaded").exists())
+        for name in ("Library/LaunchDaemons/tools.signet.owner.plist",
+                     "private/var/log/tools.signet.owner.log", "usr/local/libexec/signet-owner/signet"):
+            path = root / name
+            backup = path.rename(root / "original")
+            path.touch()
+            self.run_fixture(root, *delete, success=False)
+            self.assertTrue((root / "loaded").exists())
+            backup.replace(path)
+        self.run_fixture(root, "uninstall")
+        self.assertFalse((root / "loaded").exists())
+        self.assertTrue((root / "usr/local/var/signet-owner/service/owner.seed").exists())
+        self.run_fixture(root, *delete)
+        self.assert_removed(root)
 
 
 if __name__ == "__main__":
