@@ -67,6 +67,9 @@ Check the operator's agent label and registered key fingerprint first. The issue
 name (for example, `nessus`) and readable text are claims made by that agent.
 Signet displays the document as plain text, preserving spaces and line breaks.
 Expand **Request digest** to compare the full value with the requesting system.
+The inbox shows the actual expiry. The agent can set an external request's
+wait with `--valid-for SECONDS`, from one minute to one day, with five minutes
+as the default. The signed decision still lasts at most two minutes.
 Check the expiry before choosing **Approve with passkey** or **Decline**. Both
 choices need a new verified assertion. If the proposal expires, its revision
 changes or a credential is added or revoked, the pending review cannot finish.
@@ -107,6 +110,10 @@ An operator privately delivers a high-entropy one-time invitation. Only its SHA-
 hash is stored in `OwnerConfig`; it expires within 15 minutes of first setup. The
 first registration needs that invitation and WebAuthn user verification. The
 initialized flag is durable, so removing every credential cannot reopen bootstrap.
+
+After first enrollment the SQLite page warns that losing access to your only
+passkey will lock you out permanently. Choose **Add a backup passkey** to open
+the Passkeys tab. Use a different device or a separate security key.
 
 Add a backup by first verifying an existing passkey, then completing a separate,
 bound registration ceremony. Up to eight active passkeys are supported. Revoking

@@ -154,6 +154,7 @@ uses placeholders for lowercase hex digests.
 ```json
 {
   "method": "propose_approval",
+  "valid_for": 3600,
   "action": {
     "kind": "external",
     "issuer": "nessus",
@@ -171,6 +172,14 @@ The referenced document must contain 1–8192 bytes. LF is the only allowed
 control character. Existing readable-term checks also reject whitespace-only
 text and bidirectional embedding, override and isolate controls. Other terms
 retain their 4096-byte limit and single-line requirement.
+
+The optional `valid_for` field on the signed proposal command sets the inbox
+wait in seconds from acceptance by the service. For external actions the
+range is 60–86400 inclusive and the default is 300. Purchases and rule
+changes ignore this field and retain their existing expiry limits. The
+agent CLI signs a 120-second transport request regardless of the inbox wait.
+The owner challenge and signed decision each retain their 120-second limit
+and cannot outlive the proposal.
 
 The existing proposal challenge binds the client, action, review, expiry and
 policy revision. Only the proposing agent can poll `approval_status`. The raw
@@ -191,12 +200,12 @@ An expired signature fails verification even if the stored outcome is approved.
 After provisioning, run from the agent's own private directory. Set
 `REQUEST_DIGEST` to the issuer's digest of a unique request, including its
 identity and exact intended effect. Set `PROPOSAL_ID` from the first JSON
-result. The endpoint must match the owner service's configured Host.
+result. The request Host must match the owner service's pinned origin.
 
 ```sh
 signet agent-propose-external --endpoint http://localhost:4322/api/agent \
   --trust-config trust.json --agent-key-file agent.seed --issuer nessus \
-  --request-digest "$REQUEST_DIGEST" --document @review.txt
+  --request-digest "$REQUEST_DIGEST" --document @review.txt --valid-for 3600
 
 signet agent-approval-status --endpoint http://localhost:4322/api/agent \
   --trust-config trust.json --agent-key-file agent.seed --issuer nessus \
@@ -213,12 +222,27 @@ file, mode 0600 in a 0700 directory, without symbolic or hard links. The
 client accepts HTTPS or HTTP with an explicit port on localhost or 127.0.0.1
 and requires the exact `/api/agent` path. It disables proxies and redirects.
 
+If the service is pinned to `https://owner.example.test` but listens locally,
+use `--endpoint http://127.0.0.1:4399/api/agent --host owner.example.test`
+on both agent commands. Include the port in `--host` if it appears in the
+pinned origin, for example `--host localhost:4399` for
+`http://localhost:4399`. The override is restricted to loopback endpoints.
+Only the HTTP Host header changes. The endpoint still determines the
+connection destination. A Host mismatch produces `service refused the request
+host` without exposing the service response.
+
 Commands print one JSON object. Success gives `ok: true` and exit 0. Failure
 gives `ok: false` with an error and exit 1. Proposing returns `proposal_id`.
 Polling returns `state` and, only after successful verification of an approved
 response, `approval` and `verified`. The offline command opens no database
 or signer. Pass `--client-key HEX` to select a registered agent. It is required
 when the trusted configuration names multiple agents.
+
+For an audit, add `--at UNIX_SECONDS` to `external-verify` with the independently
+recorded time of use. The check requires `issued_at <= at < expires_at` and
+still enforces the maximum signed lifetime. Omitting the flag checks the
+current time. Agent status always uses the current time. Historical validity
+does not prove when the issuer received or acted on the approval.
 
 The library function
 `signet::authority::verify_external_approval(&signed, owner_key, authority_id, client_key, issuer, request_digest, now)`
