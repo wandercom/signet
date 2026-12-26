@@ -146,6 +146,15 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
     let propose = [&["agent-propose-external", "--document", "-"][..], &common].concat();
     cli(&dir, &propose, &[0xff], false);
     cli(&dir, &propose, b"two\nlines\twith tab", false);
+    for seconds in ["59", "86401"] {
+        cli(
+            &dir,
+            &[&propose[..], &["--valid-for", seconds]].concat(),
+            &[],
+            false,
+        );
+    }
+    let propose = [&propose[..], &["--valid-for", "86400"]].concat();
     let mut signed = Value::Null;
     for purpose in ["reject", "approve"] {
         let proposal = cli(&dir, &propose, body.as_bytes(), true);
@@ -165,6 +174,8 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
             .await
             .unwrap();
         let review = &dashboard["requests"][0];
+        let remaining = review["expires_at"].as_i64().unwrap() - chrono::Utc::now().timestamp();
+        assert!((86_390..=86_400).contains(&remaining));
         assert_eq!(review["agent_label"], "Local agent");
         assert_eq!(review["review"]["kind"], "external");
         assert_eq!(review["review"]["document"], body);
@@ -203,6 +214,10 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
             assert!(result.get("approval").is_none());
         } else {
             assert_eq!(result["state"], "approved");
+            let facts = &result["verified"];
+            assert!((1..=120).contains(
+                &(facts["expires_at"].as_i64().unwrap() - facts["issued_at"].as_i64().unwrap())
+            ));
             assert_eq!(cli(&dir, &args, &[], true), result);
             assert_eq!(
                 result["verified"]["document"],

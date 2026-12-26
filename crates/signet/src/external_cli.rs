@@ -55,6 +55,9 @@ pub enum ExternalCommand {
         agent: Agent,
         #[arg(long)]
         document: String,
+        /// Time in the inbox, from 60 to 86400 seconds
+        #[arg(long, value_name="SECONDS", default_value_t=300, value_parser=clap::value_parser!(i64).range(60..=86_400))]
+        valid_for: i64,
     },
     /// Poll the requesting agent's proposal and verify any approval
     AgentApprovalStatus {
@@ -168,7 +171,11 @@ impl ExternalCommand {
                 facts["ok"] = json!(true);
                 Ok(facts)
             }
-            Self::AgentProposeExternal { agent, document } => {
+            Self::AgentProposeExternal {
+                agent,
+                document,
+                valid_for,
+            } => {
                 let body = String::from_utf8(input(&document, 8192)?)
                     .map_err(|_| Rejected("document must be UTF-8"))?;
                 let document = hex::encode(Sha256::digest(body.as_bytes()));
@@ -178,6 +185,7 @@ impl ExternalCommand {
                     document: document.clone(),
                 };
                 let command = Command::ProposeApproval {
+                    valid_for: Some(valid_for),
                     action,
                     documents: BTreeMap::from([(document, body)]),
                 };

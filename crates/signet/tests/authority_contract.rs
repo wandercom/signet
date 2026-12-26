@@ -985,6 +985,7 @@ fn external(issuer: &str, request: &str, body: &str) -> Command {
     use sha2::{Digest, Sha256};
     let document = hex::encode(Sha256::digest(body.as_bytes()));
     Command::ProposeApproval {
+        valid_for: None,
         action: ApprovedAction::External {
             issuer: issuer.into(),
             request_digest: request.into(),
@@ -1171,4 +1172,63 @@ fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
             owner_nonce: facts.nonce
         })
         .is_err());
+}
+
+#[test]
+fn external_wait_is_bounded_by_the_service_and_defaults_to_five_minutes() {
+    let mut f = Fixture::new();
+    for ttl in [None, Some(59), Some(60), Some(86400), Some(86401)] {
+        let mut cmd = external("nessus", &nonce(), "Read this");
+        if let Command::ProposeApproval { valid_for, .. } = &mut cmd {
+            *valid_for = ttl;
+        }
+        let start = chrono::Utc::now().timestamp();
+        let result = f.agent(cmd);
+        let seconds = ttl.unwrap_or(300);
+        if (60..=86400).contains(&seconds) {
+            let expires = result.unwrap()["expires_at"].as_i64().unwrap();
+            assert!((start..=chrono::Utc::now().timestamp()).contains(&(expires - seconds)));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+fn purchase_and_rule_ignore_external_wait() {
+    use sha2::{Digest, Sha256};
+    let mut f = Fixture::new();
+    let hash = hex::encode(Sha256::digest("terms"));
+    let p = Purchase {
+        requirements_digest: hash.clone(),
+        terms_digest: hash.clone(),
+        fulfillment_digest: hash.clone(),
+        ..purchase(100)
+    };
+    let quote = f.quote(p);
+    let claims: Quote =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&quote.payload).unwrap()).unwrap();
+    let result = f
+        .agent(Command::ProposeApproval {
+            action: ApprovedAction::Purchase { quote },
+            documents: [(hash, "terms".into())].into(),
+            valid_for: Some(60),
+        })
+        .unwrap();
+    assert_eq!(result["expires_at"], claims.expires_at);
+    let start = chrono::Utc::now().timestamp();
+    let rule = f
+        .agent(Command::ProposeApproval {
+            action: ApprovedAction::RuleMutation {
+                mutation: Mutation::Add {
+                    rule_id: nonce(),
+                    rule: Rule::RequireConfirmation { category: None },
+                },
+            },
+            documents: Default::default(),
+            valid_for: Some(86400),
+        })
+        .unwrap();
+    assert!((start..=chrono::Utc::now().timestamp())
+        .contains(&(rule["expires_at"].as_i64().unwrap() - MAX_TTL)));
 }

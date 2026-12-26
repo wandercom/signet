@@ -363,9 +363,7 @@ fn dispatch(
     now: i64,
 ) -> Result<Value> {
     match &r.command {
-        Command::ProposeApproval { action, documents } if !executor => {
-            proposals::create(tx, c, &r.client_key, rev, action, documents, now)
-        }
+        Command::ProposeApproval { .. } if !executor => proposals::create(tx, c, r, rev, now),
         Command::ApprovalStatus { proposal_id } if !executor => {
             proposals::status(tx, proposal_id, &r.client_key, rev, now)
         }

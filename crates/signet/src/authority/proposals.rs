@@ -149,12 +149,28 @@ fn current_rule(tx: &Transaction<'_>, id: &str, docs: &BTreeMap<String, String>)
 pub(crate) fn create(
     tx: &Transaction<'_>,
     c: &AuthorityConfig,
-    client: &str,
+    request: &Request,
     rev: u64,
-    action: &ApprovedAction,
-    documents: &BTreeMap<String, String>,
     now: i64,
 ) -> Result<Value> {
+    let Command::ProposeApproval {
+        action,
+        documents,
+        valid_for,
+    } = &request.command
+    else {
+        return reject("expected proposal");
+    };
+    let client = &request.client_key;
+    let wait = if matches!(action, ApprovedAction::External { .. }) {
+        let seconds = valid_for.unwrap_or(300);
+        if !(60..=86_400).contains(&seconds) {
+            return reject("external proposal lifetime must be 60 to 86400 seconds");
+        }
+        seconds
+    } else {
+        MAX_TTL
+    };
     let count: u64 = tx.query_row(
         "SELECT COUNT(*) FROM owner_proposals WHERE client=?1 AND state='pending' AND expires>?2",
         params![client, now],
@@ -176,8 +192,8 @@ pub(crate) fn create(
     let expires = review
         .get("expires_at")
         .and_then(Value::as_i64)
-        .unwrap_or(now + MAX_TTL)
-        .min(now + MAX_TTL);
+        .unwrap_or(now + wait)
+        .min(now + wait);
     let id = id();
     tx.execute("INSERT INTO owner_proposals(id,client,revision,expires,action,review) VALUES (?1,?2,?3,?4,?5,?6)",params![id,client,rev,expires,serde_json::to_string(action)?,serde_json::to_string(&review)?])?;
     Ok(

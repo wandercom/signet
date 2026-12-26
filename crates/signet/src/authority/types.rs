@@ -129,6 +129,9 @@ pub enum Command {
     ProposeApproval {
         action: ApprovedAction,
         documents: std::collections::BTreeMap<String, String>,
+        /// Seconds in the external inbox only. Never extends a signed message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valid_for: Option<i64>,
     },
     ApprovalStatus {
         proposal_id: String,

@@ -147,7 +147,11 @@ impl Fixture {
         self.service.agent_request(&signed).unwrap()
     }
     fn propose(&mut self, action: ApprovedAction, documents: BTreeMap<String, String>) -> Value {
-        self.call(Command::ProposeApproval { action, documents })
+        self.call(Command::ProposeApproval {
+            action,
+            documents,
+            valid_for: None,
+        })
     }
     fn rule(&mut self) -> Value {
         self.propose(
@@ -536,11 +540,13 @@ fn readable_terms_are_hash_bound_and_signer_failures_do_not_commit() {
         },
     };
     let signed = f.agent_message(Command::ProposeApproval {
+        valid_for: None,
         action: action.clone(),
         documents: BTreeMap::from([(hash("Real conditions"), "Misleading conditions".into())]),
     });
     assert!(f.service.agent_request(&signed).is_err());
     let signed = f.agent_message(Command::ProposeApproval {
+        valid_for: None,
         action: action.clone(),
         documents: BTreeMap::new(),
     });
@@ -862,6 +868,7 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
             issued_at: now(),
             expires_at: now() + 120,
             command: Command::ProposeApproval {
+                valid_for: None,
                 action: ApprovedAction::RuleMutation {
                     mutation: Mutation::Add {
                         rule_id: "electronics".into(),
