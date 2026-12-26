@@ -21,7 +21,7 @@ preserved source in this repository.
 
 The publication checkpoint passed **1,119 Rust tests, 7 Python tests**, workspace
 build/lint/format checks, the credential scan and dependency audit. All **6 Node
-R2/KMS mock tests** passed. Product CI now uses the declared Rust 1.88 minimum
+R2/KMS mock tests** passed. Product CI now uses the declared Rust 1.89 minimum
 alongside stable, and includes the bridge tests after its credential gate.
 
 The website build and **177 local link checks** passed. Chrome checks covered

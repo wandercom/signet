@@ -101,7 +101,7 @@ and [security policy](SECURITY.md) before using sensitive workloads.
 
 ## Start here
 
-Requires Rust 1.88+ and Git. Install the vault CLI from this repository:
+Requires Rust 1.89+ and Git. Install the vault CLI from this repository:
 
 ```sh
 cargo install --locked --git https://github.com/wandercom/signet.git signet

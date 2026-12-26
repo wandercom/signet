@@ -1,7 +1,7 @@
 # Multi-stage Rust build for Signet
 # Supports both self-hosted and multi-tenant modes
 
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.89-bookworm AS builder
 
 WORKDIR /app
 

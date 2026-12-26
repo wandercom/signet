@@ -27,3 +27,4 @@ zeroize = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
+getrandom = { version = "0.4", features = ["sys_rng"] }

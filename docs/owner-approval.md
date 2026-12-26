@@ -18,7 +18,7 @@ migrated. See [prototype status](prototype-status.md). Further build is paused.
 
 ## See the experience without credentials
 
-From this checkout (Rust 1.88+):
+From this checkout (Rust 1.89+):
 
 ```sh
 cargo build --locked -p signet

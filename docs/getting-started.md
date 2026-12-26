@@ -10,7 +10,7 @@ JSON-RPC methods are not a claim of complete standard MCP client interoperabilit
 
 ## Install
 
-Use Rust 1.88+ and Git:
+Use Rust 1.89+ and Git:
 
 ```sh
 cargo install --locked --git https://github.com/wandercom/signet.git signet
