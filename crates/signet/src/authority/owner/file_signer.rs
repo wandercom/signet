@@ -21,7 +21,7 @@ pub fn load(path: &Path) -> Result<Box<dyn Signer>> {
 
 /// Agent CLI keys require the exact operator modes in addition to the signer checks.
 pub fn load_agent(path: &Path) -> Result<Box<dyn Signer>> {
-    load_seed(path, true)
+    load_seed(&Path::new(".").join(path), true)
 }
 
 fn load_seed(path: &Path, exact: bool) -> Result<Box<dyn Signer>> {

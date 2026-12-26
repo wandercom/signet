@@ -378,3 +378,30 @@ async fn post(url: reqwest::Url, signed: &SignedMessage) -> Result<Value> {
     }
     Ok(serde_json::from_slice(&bytes)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::endpoint;
+
+    #[test]
+    fn agent_endpoint_is_https_or_explicit_loopback_only() {
+        for url in [
+            "http://localhost:4322/api/agent",
+            "http://127.0.0.1:4322/api/agent",
+            "https://owner.example.test/api/agent",
+        ] {
+            assert!(endpoint(url).is_ok());
+        }
+        for url in [
+            "http://localhost/api/agent",
+            "http://localhost.example.test:4322/api/agent",
+            "http://127.1:4322/api/agent",
+            "http://127.0.0.1:4322@other.test/api/agent",
+            "http://localhost:4322/api/agent?x=1",
+            "https://owner.example.test/api/session",
+            "file:///api/agent",
+        ] {
+            assert!(endpoint(url).is_err());
+        }
+    }
+}
