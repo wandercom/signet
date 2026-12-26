@@ -9,3 +9,4 @@
 @media(max-width:680px){.ring-intro{display:block}.ring-intro h2{font-size:2rem}.ring-intro>button{margin-top:10px}.rings-grid,.ring-records{grid-template-columns:1fr}.ring-card{padding:22px;gap:16px}.ring-symbol{width:45px;height:45px;font-size:1.25rem}.ring-card h3{font-size:1.25rem}.ring-records{gap:16px}.assignment{grid-template-columns:1fr;gap:8px}.assignment>button{justify-self:start}.nav .refresh{margin-left:0}}
 
 .exact-record { white-space:pre-wrap; overflow-wrap:anywhere; font-size:.86rem; line-height:1.5; padding:1rem; background:#eeedf9; border-radius:12px; }
+.facts .external-text { white-space:break-spaces; padding:1rem; background:var(--paper); border-radius:12px; }
