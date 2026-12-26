@@ -980,3 +980,195 @@ fn lost_approval_response_is_recoverable_without_reissuing_or_cross_client_discl
         })
         .is_err());
 }
+
+fn external(issuer: &str, request: &str, body: &str) -> Command {
+    use sha2::{Digest, Sha256};
+    let document = hex::encode(Sha256::digest(body.as_bytes()));
+    Command::ProposeApproval {
+        action: ApprovedAction::External {
+            issuer: issuer.into(),
+            request_digest: request.into(),
+            document: document.clone(),
+        },
+        documents: [(document, body.into())].into(),
+    }
+}
+
+#[test]
+fn external_text_and_scope_are_checked_before_proposing() {
+    let mut f = Fixture::new();
+    let digest = nonce();
+    for body in [
+        "",
+        " ",
+        "a\rb",
+        "a\tb",
+        "x\u{0080}",
+        "a\u{202e}b",
+        &"é".repeat(4097),
+    ] {
+        assert!(f.agent(external("nessus", &digest, body)).is_err());
+    }
+    for issuer in ["", "Nessus", "a_b", "ü", &"a".repeat(65)] {
+        assert!(f.agent(external(issuer, &digest, "terms")).is_err());
+    }
+    for invalid in ["xx", &"A".repeat(64), &"x".repeat(64)] {
+        assert!(f.agent(external("nessus", invalid, "terms")).is_err());
+    }
+    let mut proposal = external("nessus", &digest, "original");
+    if let Command::ProposeApproval { documents, .. } = &mut proposal {
+        *documents.values_mut().next().unwrap() = "replaced".into();
+    }
+    assert!(f.agent(proposal.clone()).is_err());
+    if let Command::ProposeApproval { documents, .. } = &mut proposal {
+        documents.clear();
+    }
+    assert!(f.agent(proposal).is_err());
+    let body = "é\nx".repeat(2048);
+    let request = request(
+        &f.config,
+        &f.agent,
+        external(&"a".repeat(64), &digest, &body),
+    );
+    let created = f.core.handle(&request).unwrap();
+    assert_eq!(created["review"]["document"], body);
+    assert!(f.core.handle(&request).is_err());
+    let status = Command::ApprovalStatus {
+        proposal_id: created["proposal_id"].as_str().unwrap().into(),
+    };
+    assert!(f
+        .core
+        .handle(&self::request(&f.config, &f.other, status.clone()))
+        .is_err());
+    assert!(f.executor(status.clone()).is_err());
+    f.limit();
+    assert_eq!(f.agent(status).unwrap()["state"], "expired");
+}
+
+#[test]
+fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
+    let mut f = Fixture::new();
+    let c = f.config.clone();
+    let client = public(&f.agent);
+    let digest = nonce();
+    let document = nonce();
+    let now = chrono::Utc::now().timestamp();
+    let approval = f.approval(ApprovedAction::External {
+        issuer: "nessus".into(),
+        request_digest: digest.clone(),
+        document: document.clone(),
+    });
+    let check =
+        |a: &SignedMessage,
+         key: &str,
+         aid: &str,
+         agent: &str,
+         issuer: &str,
+         request: &str,
+         time: i64| { verify_external_approval(a, key, aid, agent, issuer, request, time) };
+    let verify = |a: &SignedMessage| {
+        check(
+            a,
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "nessus",
+            &digest,
+            now + 1,
+        )
+    };
+    let facts = verify(&approval).unwrap();
+    assert_eq!(facts.document, document);
+    assert_eq!(facts.policy_revision, 0);
+    assert_eq!(facts.nonce.len(), 64);
+    for (key, aid, agent, issuer, request, time) in [
+        (
+            &client,
+            &c.authority_id,
+            &client,
+            "nessus",
+            &digest,
+            now + 1,
+        ),
+        (&c.owner_key, &nonce(), &client, "nessus", &digest, now + 1),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &public(&f.other),
+            "nessus",
+            &digest,
+            now + 1,
+        ),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "someone",
+            &digest,
+            now + 1,
+        ),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "nessus",
+            &nonce(),
+            now + 1,
+        ),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "nessus",
+            &digest,
+            facts.expires_at,
+        ),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "nessus",
+            &digest,
+            facts.issued_at - 1,
+        ),
+    ] {
+        assert!(check(&approval, key, aid, agent, issuer, request, time).is_err());
+    }
+    let mut claims: OwnerApproval =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&approval.payload).unwrap()).unwrap();
+    let formatted = serde_json::to_vec_pretty(&claims).unwrap();
+    let mut alternate = SignedMessage {
+        payload: URL_SAFE_NO_PAD.encode(&formatted),
+        signature: approval.signature.clone(),
+    };
+    assert!(verify(&alternate).is_err());
+    alternate.signature = hex::encode(
+        f.owner
+            .sign(&signing_bytes(OWNER_DOMAIN, &formatted))
+            .to_bytes(),
+    );
+    assert_eq!(verify(&alternate).unwrap(), facts);
+    assert!(verify(&signed(&f.owner, CLIENT_DOMAIN, &claims)).is_err());
+    claims.expires_at = claims.issued_at + MAX_TTL + 1;
+    assert!(verify(&signed(&f.owner, OWNER_DOMAIN, &claims)).is_err());
+    for action in [
+        ApprovedAction::Purchase {
+            quote: f.quote(purchase(42)),
+        },
+        ApprovedAction::RuleMutation {
+            mutation: Mutation::Add {
+                rule_id: "one".into(),
+                rule: Rule::RequireConfirmation { category: None },
+            },
+        },
+    ] {
+        assert!(verify(&f.approval(action)).is_err());
+    }
+    // Even a fresh owner signature whose nonce has never been seen cannot mint a grant.
+    assert!(f.agent(Command::SubmitApproval { approval }).is_err());
+    assert!(f
+        .agent(Command::SubmittedApprovalStatus {
+            owner_nonce: facts.nonce
+        })
+        .is_err());
+}

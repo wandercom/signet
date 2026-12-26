@@ -461,9 +461,21 @@ fn backup_enrollment_and_revocation_require_fresh_proof_and_invalidate_old_chall
         )
         .unwrap();
     assert!(f.finish(&old, &old_response).is_err());
+    let external = f.external();
+    let challenge = f.begin(OwnerIntent::Approve {
+        proposal_id: external.clone(),
+    });
+    let assertion = f.response(&mut first, &challenge);
     let result = f.authenticate(
         &mut backup,
         OwnerIntent::RevokePasskey { credential_id: cid },
+    );
+    assert!(f.finish(&challenge, &assertion).is_err());
+    assert_eq!(
+        f.call(Command::ApprovalStatus {
+            proposal_id: external
+        })["state"],
+        "expired"
     );
     assert_eq!(result["state"], "revoked");
     assert_eq!(
@@ -1030,4 +1042,146 @@ fn backup_registration_cannot_adopt_epoch_after_authorizing_key_revocation() {
         .query_row("SELECT COUNT(*) FROM owner_credentials", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 1, "revoked proof must not create a new credential");
+}
+
+impl Fixture {
+    fn external(&mut self) -> String {
+        let body = "Review this action\n<literal> & terms";
+        let proposal = self.propose(
+            ApprovedAction::External {
+                issuer: "nessus".into(),
+                request_digest: hash("exact action"),
+                document: hash(body),
+            },
+            BTreeMap::from([(hash(body), body.into())]),
+        );
+        proposal["proposal_id"].as_str().unwrap().into()
+    }
+}
+
+#[test]
+fn external_assertions_require_uv_for_both_decisions_and_expire() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    let proposal_id = f.external();
+    let status = Command::ApprovalStatus {
+        proposal_id: proposal_id.clone(),
+    };
+    let approve = OwnerIntent::Approve {
+        proposal_id: proposal_id.clone(),
+    };
+    let decline = OwnerIntent::Reject { proposal_id };
+    for intent in [approve.clone(), decline.clone()] {
+        let start = f.begin(intent);
+        let mut options: RequestChallengeResponse =
+            serde_json::from_value(start["options"].clone()).unwrap();
+        options.public_key.user_verification =
+            serde_json::from_value(json!("discouraged")).unwrap();
+        let response = auth.do_authentication(f.origin(), options).unwrap();
+        assert!(f.finish(&start, &response).is_err());
+        assert_eq!(f.call(status.clone())["state"], "pending");
+    }
+    let pending = f.begin(approve);
+    f.authenticate(&mut auth, decline);
+    let response = f.response(&mut auth, &pending);
+    assert!(f.finish(&pending, &response).is_err());
+    let outcome = f.call(status);
+    assert_eq!(outcome["state"], "rejected");
+    assert!(outcome.get("approval").is_none());
+    let proposal_id = f.external();
+    let begin = f.begin(OwnerIntent::Approve {
+        proposal_id: proposal_id.clone(),
+    });
+    f.service
+        .authority
+        .connection
+        .execute(
+            "UPDATE owner_proposals SET expires=?1 WHERE id=?2",
+            params![now() - 1, proposal_id],
+        )
+        .unwrap();
+    let response = f.response(&mut auth, &begin);
+    assert!(f.finish(&begin, &response).is_err());
+    assert_eq!(
+        f.call(Command::ApprovalStatus { proposal_id })["state"],
+        "expired"
+    );
+}
+
+#[test]
+fn external_decision_is_atomic_and_recoverable_after_restart() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    let proposal_id = f.external();
+    let intent = OwnerIntent::Approve {
+        proposal_id: proposal_id.clone(),
+    };
+    let status = Command::ApprovalStatus { proposal_id };
+    let snapshot = f.call(Command::Snapshot);
+    let first = f.begin(intent.clone());
+    f.service.authority.connection.execute_batch("CREATE TRIGGER fail_proof BEFORE INSERT ON external_approvals BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+    let response = f.response(&mut auth, &first);
+    assert!(f.finish(&first, &response).is_err());
+    f.service
+        .authority
+        .connection
+        .execute_batch("DROP TRIGGER fail_proof")
+        .unwrap();
+    assert_eq!(f.call(status.clone())["state"], "pending");
+    let race = f.begin(intent.clone());
+    let start = f.begin(intent);
+    let response = f.response(&mut auth, &start);
+    let outcome = f.finish(&start, &response).unwrap();
+    assert_eq!(outcome["kind"], "external");
+    assert!(f.finish(&start, &response).is_err());
+    let other = f.response(&mut auth, &race);
+    assert!(f.finish(&race, &other).is_err());
+    assert_eq!(snapshot, f.call(Command::Snapshot));
+    let db = &f.service.authority.connection;
+    let counts:(i64,i64,i64)=db.query_row("SELECT (SELECT count(*) FROM owner_nonces),(SELECT count(*) FROM grants),(SELECT count(*) FROM approval_results)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(counts, (1, 0, 0));
+    let trust = f.service.authority.config.clone();
+    let path = f._dir.path().join("authority.sqlite");
+    drop(f.service);
+    let mut reopened = Authority::open(&path, trust.clone()).unwrap();
+    let mut poll = |command| {
+        reopened.handle(&sign(
+            &f.agent,
+            CLIENT_DOMAIN,
+            &Request {
+                authority_id: trust.authority_id.clone(),
+                client_key: public(&f.agent),
+                nonce: id(),
+                issued_at: now(),
+                expires_at: now() + 120,
+                command,
+            },
+        ))
+    };
+    let value = poll(status.clone()).unwrap();
+    assert_eq!(value, poll(status).unwrap());
+    assert_eq!(value["state"], "approved");
+    assert!(value["grant_id"].is_null());
+    let approval = serde_json::from_value(value["approval"].clone()).unwrap();
+    let facts = verify_external_approval(
+        &approval,
+        &trust.owner_key,
+        &trust.authority_id,
+        &public(&f.agent),
+        "nessus",
+        &hash("exact action"),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        facts.policy_revision,
+        snapshot["policy_revision"].as_u64().unwrap()
+    );
+    assert_eq!(
+        facts.document,
+        hash("Review this action\n<literal> & terms")
+    );
+    assert!(poll(Command::SubmitApproval { approval }).is_err());
 }
