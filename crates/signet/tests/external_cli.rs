@@ -251,6 +251,28 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
     fs::write(offline.join("proof.json"), bytes).unwrap();
     verify[8] = "@proof.json";
     assert_eq!(cli(&offline, &verify, &[], true), verified);
+    let issued = verified["issued_at"].as_i64().unwrap();
+    let expires = verified["expires_at"].as_i64().unwrap();
+    for (at, ok) in [
+        (issued - 1, false),
+        (issued, true),
+        (issued + 1, true),
+        (expires - 1, true),
+        (expires, false),
+        (expires + 1, false),
+    ] {
+        let result = cli(
+            &offline,
+            &[&verify[..], &["--at", &at.to_string()]].concat(),
+            &[],
+            ok,
+        );
+        if ok {
+            assert_eq!(result, verified);
+        } else {
+            assert!(result["error"].as_str().unwrap().contains("lifetime"));
+        }
+    }
     let mut trust: Value =
         serde_json::from_slice(&fs::read(offline.join("trust.json")).unwrap()).unwrap();
     let key = trust["agent_keys"][0].as_str().unwrap().to_owned();

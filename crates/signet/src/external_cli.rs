@@ -51,6 +51,9 @@ pub enum ExternalCommand {
         /// Required if more than one agent is registered
         #[arg(long)]
         client_key: Option<String>,
+        /// Check a recorded decision at this Unix timestamp (defaults to now)
+        #[arg(long, value_name = "UNIX_SECONDS")]
+        at: Option<i64>,
     },
     /// Propose a readable action outside Signet with a registered agent key
     AgentProposeExternal {
@@ -132,6 +135,7 @@ impl Scope {
         trust: &AuthorityConfig,
         client: &str,
         approval: &SignedMessage,
+        at: i64,
     ) -> Result<ExternalApprovalFacts> {
         if !trust.agent_keys.iter().any(|k| k == client) {
             return Err(Rejected("unregistered client"));
@@ -143,7 +147,7 @@ impl Scope {
             client,
             &self.issuer,
             &self.request_digest,
-            now(),
+            at,
         )
     }
 }
@@ -162,6 +166,7 @@ impl ExternalCommand {
                 scope,
                 approval,
                 client_key,
+                at,
             } => {
                 let trust = scope.trust()?;
                 let client = match (client_key.as_deref(), trust.agent_keys.as_slice()) {
@@ -170,7 +175,12 @@ impl ExternalCommand {
                     _ => return Err(Rejected("specify --client-key for multiple agents")),
                 };
                 let signed = serde_json::from_slice(&input(&approval, MAX_MESSAGE)?)?;
-                let mut facts = serde_json::to_value(scope.verify(&trust, client, &signed)?)?;
+                let mut facts = serde_json::to_value(scope.verify(
+                    &trust,
+                    client,
+                    &signed,
+                    at.unwrap_or_else(now),
+                )?)?;
                 facts["ok"] = json!(true);
                 Ok(facts)
             }
@@ -355,7 +365,7 @@ impl Agent {
         match state {
             "approved" => {
                 let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
-                let verified = self.scope.verify(&trust, &client, &approval)?;
+                let verified = self.scope.verify(&trust, &client, &approval, now())?;
                 Ok(json!({"ok":true,"state":state,"approval":approval,"verified":verified}))
             }
             "pending" | "expired" | "rejected" => Ok(json!({"ok":true,"state":state})),
