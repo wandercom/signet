@@ -54,10 +54,10 @@ async function authenticate(intent) {
   if(result.ceremony==='registration') return registerPasskey(result);
   return result;
 }
-async function refresh() {
+async function refresh({firstEnrollment=false}={}) {
   if(!previewMode) {session=await api('/api/session');if(session.authenticated) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}}
   if(!data.requests?.some(p=>p.proposal_id===selected)) selected=data.requests?.[0]?.proposal_id || null;
-  render();
+  render(firstEnrollment);
 }
 function summary(rule) {
   if(!rule) return '<p class="rule-title">No rule</p><p class="rule-text">No standing permission is added.</p>';
@@ -103,13 +103,23 @@ function authenticationScreen() {
   const enrolled=session.enrolled;
   return `<div class="auth-layout"><div class="auth-story"><p class="eyebrow">Personal authority, simply</p><h1>Your AI.<br>Your call.</h1><p>A purchase worth making. A rule worth changing. Give the exact yes you mean, with your passkey.</p></div><section class="auth-panel"><div class="auth-seal" aria-hidden="true">S</div><h2>${enrolled?'Welcome back.':'Make this Signet yours.'}</h2><p>${enrolled?'Your passkey opens your private approval space. Signing in does not approve any requests.':'Use your private, one-time setup invitation to enroll your first passkey. Your agent cannot enroll it for you.'}</p>${enrolled?'<button type="button" class="primary" data-action="login">Continue with passkey ↗</button>':'<form id="enroll" class="form"><label for="invite">Private setup invitation</label><input id="invite" name="token" type="password" autocomplete="off" required><label for="first-label">Name this passkey</label><input id="first-label" name="label" maxlength="60" placeholder="For example, my phone" required><button type="submit" class="primary">Create my passkey ↗</button></form>'}<p class="passkey-note">Your device may use biometrics, a PIN, or another authenticator. No password is shared with your agent.</p><details class="auth-recovery"><summary>Having trouble with your passkey?</summary><p>Try another enrolled passkey. If none is available, approvals remain locked; your agent cannot bypass this step. Do not reset or restore the authority ledger without a reviewed recovery process.</p></details></section></div>`;
 }
-function render() {
+function render(firstEnrollment=false) {
   app.setAttribute('aria-busy','false');
   document.getElementById('sign-out').hidden=!session.authenticated || previewMode;
   document.getElementById('account-name').textContent=session.authenticated?'Your Signet':'Your private approval space';
   if(!session.authenticated){app.innerHTML=authenticationScreen();return;}
-  app.innerHTML=`<section class="intro"><div><p class="eyebrow">Your personal approval space</p><h1>Your call.</h1><p>Your agent can suggest. You decide what happens next.</p></div><div class="trust-note"><span class="trust-icon" aria-hidden="true">⌁</span><span>Every yes is specific.<br>Your passkey keeps it yours.</span></div></section><nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you <span class="count">${data.requests.length}</span></button>${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():passkeys()}`;
+  const needsBackup=firstEnrollment && !data.native_rings && data.passkeys?.length===1;
+  const intro=needsBackup
+    ? `<section class="intro"><div>
+        <p class="eyebrow">First passkey enrolled</p>
+        <h1 id="backup-warning" tabindex="-1">Protect your access.</h1>
+        <p>If you lose access to your only passkey, you’ll be locked out permanently. There’s no reset. Add a backup on a different device or security key now.</p>
+        <div class="actions"><button class="primary" data-action="view" data-view="passkeys">Add a backup passkey</button></div>
+      </div></section>`
+    : `<section class="intro"><div><p class="eyebrow">Your personal approval space</p><h1>Your call.</h1><p>Your agent can suggest. You decide what happens next.</p></div><div class="trust-note"><span class="trust-icon" aria-hidden="true">⌁</span><span>Every yes is specific.<br>Your passkey keeps it yours.</span></div></section>`;
+  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you <span class="count">${data.requests.length}</span></button>${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():passkeys()}`;
   tick();
+  if(needsBackup)document.getElementById('backup-warning')?.focus();
 }
 function tick(){if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=data.requests?.find(p=>p.proposal_id===selected);const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(Date.now()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"]'))button.disabled=remaining<=0||busy;}
 function resetPreview(){
@@ -155,7 +165,7 @@ app.addEventListener('submit',event=>{event.preventDefault();const form=event.ta
   if(form.id.startsWith('native-')){await nativeForm(form.id,values);return;}
   if(form.id.startsWith('ring-')){saveRingPreview(form.id,values);render();return;}
   if(form.id==='add-passkey')await perform({purpose:'add_passkey',label:String(values.get('label'))});
-  if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await registerPasskey(challenge);toast('Your passkey is enrolled. Add a backup when you’re ready.');await refresh();}
+  if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await registerPasskey(challenge);await refresh({firstEnrollment:true});if(data.native_rings)toast('Your passkey is enrolled. Add a backup when you’re ready.');}
 });});
 document.getElementById('sign-out').addEventListener('click',()=>run(async()=>{await api('/api/logout',{});session={};data={};await refresh();}));
 document.getElementById('reset-preview').addEventListener('click',resetPreview);
