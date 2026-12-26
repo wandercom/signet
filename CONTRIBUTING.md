@@ -11,7 +11,7 @@ Thank you for your interest in contributing to Signet.
 ## Building
 
 ```bash
-git clone https://github.com/jmcentire/signet.git
+git clone https://github.com/wandercom/signet.git
 cd signet
 cargo build --workspace
 ```

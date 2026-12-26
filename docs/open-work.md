@@ -48,7 +48,7 @@ No implementation should resume merely because an item appears here.
 8. **Operations:** validate Docker, finish infrastructure plan, choose region and
    cost envelope, configure narrowly scoped runtime grants only after approval.
    CI and the manifest now target Rust 1.89 minimum. Do not deploy the legacy custody path.
-9. **Publication:** public prototype source and docs in `jmcentire/signet`, website
+9. **Publication:** public prototype source and docs in `wandercom/signet`, website
    source in `jmcentire/Signet-Tools`, and the existing `signet.tools` Fly website
    are approved destinations. This does not authorize deployment of the authority
    app, new cloud resources, billing or IAM. Source attribution and dated history
