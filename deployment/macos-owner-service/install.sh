@@ -1,0 +1,284 @@
+#!/bin/bash -p
+# macOS /bin/bash 3.2. Never trace bootstrap output.
+set +x
+set -euo pipefail
+umask 077
+ulimit -c 0
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+unset CDPATH bootstrap_json invitation
+
+fail() { printf 'Installation failed: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+usage() {
+    say "Usage: $0 --hostname HOST --display-name NAME --binary PATH [--agent-label LABEL] [--agent-user USER] [--port N] [--service-user NAME] [--dry-run]"
+}
+
+host='' display='' binary='' label=nessus agent=${SUDO_USER:-} port=4322 role=_signetowner dry=0
+while (( $# )); do
+    case "$1" in
+        --dry-run) dry=1; shift; continue ;;
+        --help) usage; exit 0 ;;
+        --hostname|--display-name|--binary|--agent-label|--agent-user|--port|--service-user)
+            (( $# >= 2 )) && [[ -n $2 && $2 != --* && $2 != *[[:cntrl:]]* ]] || fail "Missing or invalid value for $1"
+            case "$1" in
+                --hostname) host=$2 ;;
+                --display-name) display=$2 ;;
+                --binary) binary=$2 ;;
+                --agent-label) label=$2 ;;
+                --agent-user) agent=$2 ;;
+                --port) port=$2 ;;
+                --service-user) role=$2 ;;
+            esac ;;
+        *) usage >&2; fail "Unknown argument" ;;
+    esac
+    shift 2
+done
+[[ -n $host && -n $display && -n $binary ]] || { usage >&2; exit 1; }
+if (( ! dry && EUID != 0 )); then fail "Run with sudo or use --dry-run"; fi
+if (( dry )) && [[ -z $agent ]]; then agent=$(id -un); fi
+dns_label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+dns_pattern="^($dns_label[.])+$dns_label$"
+[[ $host =~ $dns_pattern && ${#host} -le 253 && ${host##*.} =~ [a-zA-Z] ]] || fail "Expected a DNS hostname without scheme or port"
+host=$(printf '%s' "$host" | tr 'A-Z' 'a-z')
+[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail "Invalid TCP port"
+for name in "$agent" "$role"; do
+    [[ $name =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,30}$ ]] || fail "Invalid account name or missing --agent-user"
+done
+[[ $agent != "$role" && $role != root ]] || fail "Choose distinct agent and service accounts"
+for name in "$display" "$label"; do
+    [[ ${#name} -le 60 && $name =~ [^[:space:]] && $name != -* ]] || fail "Names must be nonblank and at most 60 UTF-8 bytes"
+done
+
+code=/usr/local/libexec/signet-owner
+bin=$code/signet
+data=/usr/local/var/signet-owner
+service=$data/service
+job=tools.signet.owner
+plist=/Library/LaunchDaemons/$job.plist
+log=$code/owner.log
+url=http://127.0.0.1:$port
+agent_home="~$agent"
+
+trusted_dir() {
+    local path=$1 mode acl
+    [[ -d $path && ! -L $path && $(stat -f %u "$path") == 0 ]] || fail "Expected a root-owned directory at $path"
+    mode=$(stat -f %Lp "$path")
+    acl=$(ls -lde "$path")
+    (( (8#$mode & 022) == 0 )) && [[ $acl != *" allow "* ]] || fail "Unsafe permissions or ACL on $path"
+}
+absent() { [[ ! -e $1 && ! -L $1 ]] || fail "Refusing existing path $1"; }
+as_user() {
+    local account=$1
+    shift
+    /usr/bin/sudo -n -u "$account" -- /usr/bin/env -i PATH="$PATH" HOME=/var/empty "$@"
+}
+
+preflight() {
+    [[ $(uname -s) == Darwin && -t 1 && -w /dev/tty ]] || fail "Use a private macOS terminal"
+    [[ $binary == /* ]] || binary=$PWD/$binary
+    [[ -f $binary && -x $binary && ! -L $binary ]] || fail "Supply a regular executable"
+    cd /
+    : > /dev/tty
+    local parent login_id
+    for parent in /usr /usr/local /Library /Library/LaunchDaemons; do trusted_dir "$parent"; done
+    for parent in /usr/local/libexec /usr/local/var; do
+        if [[ -e $parent || -L $parent ]]; then trusted_dir "$parent"; fi
+    done
+    absent "$code"
+    absent "$data"
+    absent "$plist"
+    if launchctl print "system/$job" >/dev/null 2>&1; then fail "Daemon already loaded"; fi
+    if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null; then fail "Port $port in use"; fi
+    login_id=$(id -u "$agent") || fail "Unknown agent user"
+    (( login_id >= 500 )) || fail "A login user is required"
+    agent_home=$(dscl . -read "/Users/$agent" NFSHomeDirectory)
+    agent_home=${agent_home#NFSHomeDirectory: }
+    [[ $agent_home == /* && $agent_home != / && $agent_home != *[[:cntrl:]]* && $agent_home != *'"'* && $agent_home != *'\'* ]] || fail "Unsupported login home path"
+    # shellcheck disable=SC2016 # Expanded in the login user shell.
+    as_user "$agent" /bin/bash -p -c '
+        [[ -d $1 && ! -L $1 && -O $1 && ! -L $1/.config &&
+           ! -e $1/.config/signet-agent && ! -L $1/.config/signet-agent ]]
+    ' check "$agent_home" || fail "Unsafe home or existing agent identity"
+    if id "$role" >/dev/null 2>&1 || dscl . -read "/Groups/$role" >/dev/null 2>&1; then
+        fail "Service account or group already exists"
+    fi
+}
+
+create_account() {
+    local users groups primary candidate guid group_guid parent
+    users=$(dscl /Search -list /Users UniqueID)
+    groups=$(dscl /Search -list /Groups PrimaryGroupID)
+    primary=$(dscl /Search -list /Users PrimaryGroupID)
+    [[ -n $users && -n $groups && -n $primary ]] || fail "Cannot enumerate directory IDs"
+    # Exclude UIDs, GIDs and users' primary groups, even without a group record.
+    candidate=$(printf '%s\n' "$users" "$groups" "$primary" | awk -v role="$role" '
+        tolower($1)==tolower(role) { collision=1 }
+        { used[$NF]=1 }
+        END { if (!collision) for (i=499; i>=400; i--) if (!(i in used)) {print i; break} }')
+    [[ $candidate =~ ^4[0-9][0-9]$ ]] || fail "Name collision or no free UID/GID in 400..499"
+    for parent in /usr/local/libexec /usr/local/var; do
+        if [[ ! -d $parent ]]; then mkdir -m 0755 "$parent"; fi
+        trusted_dir "$parent"
+    done
+    # Exclusive creation also serializes competing installations.
+    mkdir -m 0755 "$code"
+    chown root:wheel "$code"
+    trusted_dir "$code"
+    guid=$(uuidgen)
+    group_guid=$(uuidgen)
+    printf '%s\n' "$host" "$role" "$candidate" "$guid" "$group_guid" > "$code/installation"
+    say "Creating $role with UID and GID $candidate using dscl"
+    dscl . -create "/Groups/$role" GeneratedUID "$group_guid"
+    dscl . -create "/Groups/$role" PrimaryGroupID "$candidate"
+    dscl . -create "/Groups/$role" Password '*'
+    dscl . -create "/Users/$role" GeneratedUID "$guid"
+    dscl . -create "/Users/$role" IsHidden 1
+    dscl . -create "/Users/$role" UserShell /usr/bin/false
+    dscl . -create "/Users/$role" NFSHomeDirectory /var/empty
+    dscl . -create "/Users/$role" Password '*'
+    dscl . -create "/Users/$role" PrimaryGroupID "$candidate"
+    dscl . -create "/Users/$role" UniqueID "$candidate"
+    [[ $(id -u "$role") == "$candidate" && $(id -g "$role") == "$candidate" ]] || fail "Unexpected service identity"
+}
+
+bootstrap() {
+    bootstrap_json=$(as_user "$role" "$bin" owner-bootstrap --dir "$service" --rp-id "$host" \
+        --origin "https://$host" --display-name "$display" --agent-label "$label") || fail "Bootstrap failed"
+    invitation=$(printf '%s' "$bootstrap_json" | plutil -extract invitation raw -o - - 2>/dev/null)
+    expires=$(printf '%s' "$bootstrap_json" | plutil -extract expires_at raw -o - - 2>/dev/null)
+    unset bootstrap_json
+    [[ $invitation =~ ^[a-f0-9]{64}$ && $expires =~ ^[0-9]+$ ]] || fail "Invalid bootstrap response"
+    expiry_local=$(date -r "$expires" '+%Y-%m-%d %H:%M:%S %Z')
+}
+
+handoff() {
+    # All writes under the login home run as the login user, including creation.
+    # shellcheck disable=SC2016
+    as_user "$agent" /bin/bash -peu -c '
+        umask 077
+        if [[ ! -d $1/.config ]]; then mkdir -m 0700 "$1/.config"; fi
+        [[ ! -L $1/.config && -O $1/.config ]]
+        mkdir -m 0700 "$1/.config/signet-agent"
+        chmod -N "$1/.config/signet-agent"
+    ' prepare "$agent_home"
+    local file
+    for file in trust.json agent.seed; do
+        # shellcheck disable=SC2016
+        as_user "$role" /bin/cat "$service/$file" |
+            as_user "$agent" /bin/bash -peu -c '
+                umask 077
+                set -C
+                cd "$1"
+                [[ -O . && $(stat -f %Lp .) == 700 ]]
+                cat > "$2"
+                chmod -N "$2"
+                [[ -f $2 && ! -L $2 && -O $2 && $(stat -f %Lp "$2") == 600 ]]
+                if [[ $2 == agent.seed ]]; then [[ $(stat -f %z "$2") == 32 ]]; fi
+            ' receive "$identity" "$file"
+    done
+    as_user "$role" /bin/rm "$service/agent.seed"
+}
+
+write_plist() {
+    cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$job</string>
+  <key>UserName</key><string>$role</string>
+  <key>GroupName</key><string>$role</string>
+  <key>ProgramArguments</key><array>
+    <string>$bin</string><string>owner-serve</string>
+    <string>--database</string><string>$service/authority.sqlite</string>
+    <string>--trust-config</string><string>$service/trust.json</string>
+    <string>--owner-config</string><string>$service/owner.json</string>
+    <string>--owner-key-file</string><string>$service/owner.seed</string>
+    <string>--port</string><string>$port</string>
+  </array>
+  <key>KeepAlive</key><true/>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict></plist>
+PLIST
+}
+
+start_daemon() {
+    install -o "$role" -g "$role" -m 0600 /dev/null "$log"
+    (set -C; write_plist > "$plist")
+    chown root:wheel "$plist"
+    chmod 0644 "$plist"
+    plutil -lint -s "$plist"
+    launchctl bootstrap system "$plist"
+    local attempt
+    for ((attempt=0; attempt<30; attempt++)); do
+        if curl -q --noproxy '*' --fail --silent --max-time 1 --output /dev/null \
+            --header "Host: $host" "$url/"; then return; fi
+        sleep 1
+    done
+    fail "No healthy listener on $url. Check $log"
+}
+
+verify_isolation() {
+    # Positive controls ensure missing files or failed user switches cannot pass.
+    # shellcheck disable=SC2016
+    as_user "$role" /bin/bash -p -c '
+        [[ -r $1/owner.seed && -r $1/authority.sqlite && -x $1 ]]
+    ' check "$service" || fail "Service files unavailable"
+    # shellcheck disable=SC2016
+    as_user "$agent" /bin/bash -p -c '
+        [[ -r $1 && -x $1 ]] || exit 1
+        for path in "$2/owner.seed" "$2/authority.sqlite" "$3"; do
+            if (exec 3< "$path") 2>/dev/null; then exit 1; fi
+        done
+        [[ ! -x $3 ]]
+    ' verify "$bin" "$service" "$data" || fail "Agent access checks failed"
+    say "PASS: agent cannot open the owner seed, database or data directory"
+    local pid listeners
+    pid=$(launchctl print "system/$job" | awk '!seen && $1=="pid" && $2=="=" {print $3; seen=1}')
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || fail "No daemon PID"
+    listeners=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fpn | grep '^[pn]') || fail "Cannot inspect listener"
+    [[ $listeners == "$(printf 'p%s\nn127.0.0.1:%s' "$pid" "$port")" ]] || fail "Expected only the launchd service on 127.0.0.1:$port"
+    say "PASS: only the launchd service listens on 127.0.0.1:$port"
+}
+
+if (( dry )); then
+    say "DRY RUN: plan only, no changes or credentials generated"
+else
+    say "Checking macOS, private terminal, trusted paths, accounts, existing installation and port"
+    preflight
+fi
+identity=$agent_home/.config/signet-agent
+say "a. Create hidden account and group $role with dscl, free UID/GID 400..499, /usr/bin/false, /var/empty"
+if (( ! dry )); then create_account; fi
+say "b. Install $binary at $bin in $code (root:wheel 0755 for both) and print SHA-256"
+if (( ! dry )); then
+    install -o root -g wheel -m 0755 "$binary" "$bin"
+    /usr/bin/openssl dgst -sha256 "$bin"
+fi
+say "c. Create $data ($role:$role 0700)"
+if (( ! dry )); then
+    mkdir -m 0700 "$data"
+    chown "$role:$role" "$data"
+fi
+say "d. As $role run $bin owner-bootstrap --dir $service --rp-id $host --origin https://$host --display-name $display --agent-label $label"
+if (( ! dry )); then bootstrap; fi
+say "e. Create $identity ($agent 0700), move agent.seed and copy trust.json ($agent 0600 each)"
+if (( ! dry )); then handoff; fi
+say "Anything running as $agent can PROPOSE with this key and nothing more. Approval requires the owner."
+say "f. Install $plist (root:wheel 0644), KeepAlive as $role, log $log ($role 0600), launchctl bootstrap system $plist and wait for $url"
+if (( dry )); then write_plist; else start_daemon; fi
+say "g. Verify $agent cannot open $service/owner.seed, $service/authority.sqlite or $data and only the daemon listens on 127.0.0.1:$port"
+if (( ! dry )); then verify_isolation; fi
+say "h. Owner steps"
+say "1. Restrict $host with Cloudflare Access, then publish a Tunnel to $url with Host $host. No other route."
+say "2. Open https://$host/ on your phone and enroll before the invitation expires."
+say "3. Add a backup passkey now. Losing the only passkey locks you out permanently."
+say "4. Add this signet block to the Nessus owner configuration"
+printf '  "signet": {\n    "bin": "%s",\n    "endpoint": "%s/api/agent",\n    "host": "%s",\n    "trust_config": "%s/trust.json",\n    "agent_key_file": "%s/agent.seed",\n    "issuer": "nessus",\n    "inbox_url": "https://%s/"\n  }\n' \
+    "$bin" "$url" "$host" "$identity" "$identity" "$host"
+if (( ! dry )); then
+    (( expires > $(date +%s) )) || fail "Enrollment invitation already expired"
+    printf 'Private enrollment invitation (expires %s): %s\n' "$expiry_local" "$invitation" > /dev/tty
+    unset invitation
+fi
