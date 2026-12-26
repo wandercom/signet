@@ -4,12 +4,27 @@ The Mac hosts the inbox. The phone authorizes decisions with a passkey. The
 installer sets up the local service only. You manage Cloudflare, enroll the
 phone, and add the printed configuration to Nessus.
 
-## Before you start
+## 1. Configure Cloudflare first
 
 Choose a stable public hostname you control, such as `approve.example.com`.
 Signet pins the hostname and HTTPS origin for passkeys. Prepare Cloudflare
 Access and the Tunnel connector in advance. **The invitation lasts 15 minutes
 from bootstrap** and appears once at the end, with a local expiry time.
+
+In Cloudflare Zero Trust, create a [self-hosted Access application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/)
+covering the entire hostname. Allow only your identity and require MFA.
+Remove any bypass rules. Run the Tunnel connector on the Mac and publish
+that hostname to `http://127.0.0.1:4322`. Preserve the public Host header.
+If an override is needed, set [HTTP Host Header](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/)
+to `approve.example.com`. Signet rejects other hosts. Provide no other
+route to this port, including LAN proxies or router forwarding. Exclude
+the hostname from caching and request-body logging. Check in a signed-out
+browser that Access gates the page before Signet appears.
+The Tunnel origin will show as down until the daemon starts. Check that
+Access requires a login before installing. Protect the connector and keep
+the Mac awake during enrollment.
+
+## 2. Install on the Mac
 
 Use a trusted Mac and a private, unrecorded terminal. Keep agents stopped
 during setup. Verify the scripts and release binary from a trusted source
@@ -39,6 +54,36 @@ Defaults are `--agent-user` from `SUDO_USER`, `--agent-label nessus`,
 `--service-user _signetowner` and `--port 4322`. Use the same hostname and
 port throughout. Compare the printed SHA-256 with your trusted build.
 
+Type the public hostname when prompted. Use `--yes` only if you have already
+checked Access and the Tunnel. The dry run skips the prompt automatically.
+After the local checks the installer requests the public HTTPS page without
+credentials or redirects. An Access login redirect is expected. It confirms
+the gate, while phone sign-in tests the origin. If the owner page appears
+directly, check your Access rules before entering the invitation. For DNS,
+connection or other HTTP failures, fix the route before the printed deadline.
+The clock starts at bootstrap, so use the printed local time even if startup
+was slow.
+
+## 3. Enroll on the phone and add a backup
+
+1. On the phone, open `https://approve.example.com/`, authenticate through
+   Access and enter the invitation directly before expiry. Enroll a passkey.
+2. **Add a backup passkey immediately** on an independent device or security
+   key. Losing the only passkey permanently locks you out of this authority.
+   There is no recovery procedure.
+3. Copy the printed `signet` block into the Nessus owner configuration.
+   Use the real install output for absolute paths. Nessus calls the local
+   `/api/agent` endpoint with the public Host header and issuer `nessus`.
+   The inbox URL opens the public HTTPS page.
+
+If every passkey is lost, the page still says **Welcome back** and offers
+**Continue with passkey**. Your device cannot supply an enrolled credential.
+You may see “The passkey check was cancelled or unavailable. Nothing was
+approved.” Even an open session needs a passkey for approvals. There is no
+email reset or agent override. The only way forward is a new authority.
+Reconcile outstanding actions, retire the old authority and follow the
+rotation procedure below.
+
 ## What changes
 
 * The installer uses `dscl` to create a hidden local user and group with a
@@ -54,7 +99,7 @@ port throughout. Compare the printed SHA-256 with your trusted build.
   Signet running under the service identity. The installer checks the HTTP
   response, matches the loopback listener to the job PID and attempts to
   open the owner seed, database and data directory as the login user.
-  Require both PASS lines before publishing the route.
+  Require both PASS lines before enrolling.
 
 Every process running as the login user can propose actions and check
 their status. The agent key grants no approval authority. This separation
@@ -67,30 +112,13 @@ review each action on the phone.
 Existing accounts, installation paths, agent identities and unsafe parent
 permissions cause refusal. Keep root-owned parents protected even if a
 package manager normally manages them. A failure can leave partial state.
-Keep the route closed, inspect the last announced step and have an
-administrator review that state before retrying. There is no automatic
-rollback or invitation reprint.
-
-## Publish and enroll
-
-1. In Cloudflare Zero Trust, create a [self-hosted Access application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/)
-   covering the entire hostname. Allow only your identity and require MFA.
-   Remove any bypass rules. Run the Tunnel connector on the Mac and publish
-   that hostname to `http://127.0.0.1:4322`. Preserve the public Host header.
-   If an override is needed, set [HTTP Host Header](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/)
-   to `approve.example.com`. Signet rejects other hosts. Provide no other
-   route to this port, including LAN proxies or router forwarding. Exclude
-   the hostname from caching and request-body logging. Check in a signed-out
-   browser that Access gates the page before Signet appears.
-2. On the phone, open `https://approve.example.com/`, authenticate through
-   Access and enter the invitation directly before expiry. Enroll a passkey.
-3. **Add a backup passkey immediately** on an independent device or security
-   key. Losing the only passkey permanently locks you out of this authority.
-   There is no recovery procedure.
-4. Copy the printed `signet` block into the Nessus owner configuration.
-   Use the real install output for absolute paths. Nessus calls the local
-   `/api/agent` endpoint with the public Host header and issuer `nessus`.
-   The inbox URL opens the public HTTPS page.
+Disable the route and review the installer’s list of created items.
+Before a receipt exists it rolls back its empty directories. Afterward it
+prints one cleanup command with the hostname. That command destroys the
+new signer and database. Use it only to discard the failed installation.
+Missing components are skipped. A changed identity or unexpected file needs
+manual review. Restore the protected route before starting over. There is no
+invitation reprint.
 
 ## Check operation
 
@@ -100,7 +128,7 @@ The service log is mode 0600. Keep its contents private.
 ```sh
 sudo launchctl print system/tools.signet.owner
 sudo lsof -nP -iTCP:4322 -sTCP:LISTEN
-sudo tail -n 30 /usr/local/libexec/signet-owner/owner.log
+sudo tail -n 30 /private/var/log/tools.signet.owner.log
 ```
 
 As the login user, send a status query for a made-up proposal.
@@ -123,7 +151,9 @@ pinned host and log if real proposals fail.
 Close the Tunnel route first. Run `sudo deployment/macos-owner-service/uninstall.sh`
 to stop the job and remove its plist, executable, log, user and group.
 The data stays behind a root-only directory. Keep the root-owned installation
-receipt for later removal. The login user's agent directory stays in place.
+receipt for later removal. Cleanup removes the recorded agent files and
+directory as the login user after checking the login identity, directory
+device and inode, and allowed filenames. Shared parent directories remain.
 
 **Permanent deletion destroys the owner signer, enrolled credential records
 and database.** Only if you intend to abandon this authority, run
@@ -131,15 +161,17 @@ and database.** Only if you intend to abandon this authority, run
 with the exact lowercase hostname. This also works after a preserving
 uninstall. Unexpected directory contents halt deletion for manual review.
 
-To rotate, retire the old authority and remove its data as above. As the
-login user, move the old agent directory to protected storage or retire it
-securely. Perform a fresh installation, enroll both passkeys again, replace
+To rotate, retire the old authority and remove its data as above. Reestablish
+the Access policy and Tunnel first. Perform a fresh installation, enroll both
+passkeys again, replace
 the Nessus configuration and verify the new identity. The same fresh start
 is required if the invitation expires before first enrollment.
 
 ## Local tests
 
 Run `python3 -B deployment/macos-owner-service/test_installer.py -v` from
-the repository root. It exercises the preview, parses the plist and config,
-checks both scripts' syntax and runs ShellCheck when available. It never
-loads a job or runs the uninstaller.
+the repository root. Run as a regular user. The tests parse the preview, plist and
+Nessus configuration and check Bash syntax. A temporary tree exercises
+installation failures and cleanup with simulated account, launchd, network
+and privilege operations. The tests call the deletion functions on fixture
+files only. ShellCheck runs when available.
