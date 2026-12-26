@@ -8,7 +8,7 @@ operation=$2
 shift 2
 [[ $root == /* && $root != / && -d $root && -O $root && -f $root/.fixture ]] || exit 1
 source "$here/install.sh"
-parse_args --dry-run --hostname approve.example.com --binary /usr/bin/true \
+parse_args --dry-run --yes --hostname approve.example.com --binary /usr/bin/true \
     --display-name Example --agent-user alice
 dry=0
 paths
@@ -30,7 +30,19 @@ chmod() {
     command chmod "$@"
 }
 pgrep() { return 1; }
-curl() { return 0; }
+curl() {
+    if [[ $operation != route ]]; then return 0; fi
+    [[ $1 == -q && ${!#} == "https://approve.example.com/" && "$*" == *"--max-redirs 0"* &&
+       "$*" != *"--location"* && "$*" != *"-L"* && "$*" != *"$invitation"* ]] || return 9
+    case $stop in
+        page) cat "$here/../../crates/signet/src/authority/owner/assets/index.html"; echo '200|' ;;
+        access) echo '302|https://team.cloudflareaccess.com/cdn-cgi/access/login/approve.example.com' ;;
+        other) echo '302|https://outside.invalid/' ;;
+        broken) echo '502|' ;;
+        dns) return 6 ;;
+        connect) return 7 ;;
+    esac
+}
 id() {
     if [[ ${2:-} == alice ]]; then echo 501
     elif [[ -f $root/Users/$role ]]; then echo 497
@@ -94,6 +106,13 @@ as_user() {
 }
 if [[ $operation == uninstall ]]; then
     uninstall "$@"
+elif [[ $operation == route ]]; then
+    stop=$1
+    invitation=private-sentinel
+    expiry_local=deadline
+    check_route
+elif [[ $operation == confirm ]]; then
+    confirm_host <<< "$1"
 else
     stop=$1
     mkdir -p "$root"/{private/var/log,Library/LaunchDaemons,usr/local,Users,Groups,home}

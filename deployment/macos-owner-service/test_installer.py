@@ -29,7 +29,10 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         output = result.stdout
-        self.assertEqual(re.findall(r"^([a-h1-4])\. ", output, re.M), list("abcdefgh1234"))
+        self.assertEqual(re.findall(r"^([a-h1-4])\. ", output, re.M), list("abcdefgh123"))
+        self.assertIn("Cloudflare Access", output.splitlines()[0])
+        self.assertIn("15 minutes", output.splitlines()[1])
+        self.assertIn("without following redirects", output)
         self.assertNotRegex(output, r"(?i)[a-f0-9]{64}|[a-z0-9+/]{43}=|private enrollment invitation|(?:seed|invitation)\s*[:=]")
         code = "/usr/local/libexec/signet-owner"
         data = "/usr/local/var/signet-owner"
@@ -138,6 +141,23 @@ class Lifecycle(unittest.TestCase):
                      "Library/LaunchDaemons/tools.signet.owner.plist",
                      "private/var/log/tools.signet.owner.log", "loaded"):
             self.assertFalse((root / path).exists(), path)
+
+    def test_confirmation_and_public_route(self):
+        root = self.tree()
+        self.run_fixture(root, "confirm", "approve.example.com")
+        self.run_fixture(root, "confirm", "wrong.example.com", success=False)
+        for case, expected in [("page", "Reached the Signet owner page"),
+                               ("access", "login redirect (expected)"),
+                               ("other", "HTTP 302"), ("broken", "HTTP 502"),
+                               ("dns", "Could not resolve"), ("connect", "Could not connect")]:
+            with self.subTest(case=case):
+                out = self.run_fixture(root, "route", case).stdout
+                self.assertIn(expected, out)
+                self.assertNotIn("private-sentinel", out)
+                self.assertNotIn("outside.invalid", out)
+                if case not in ("page", "access"):
+                    self.assertIn("Enrollment cannot work", out)
+                    self.assertIn("deadline", out)
 
     def test_prefixes(self):
         for stop in ["/Groups/_signetowner/GeneratedUID", "/Groups/_signetowner/PrimaryGroupID",

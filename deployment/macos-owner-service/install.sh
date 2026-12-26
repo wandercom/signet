@@ -10,13 +10,14 @@ unset CDPATH bootstrap_json invitation
 fail() { printf 'Installation failed: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 usage() {
-    say "Usage: $0 --hostname HOST --display-name NAME --binary PATH [--agent-label LABEL] [--agent-user USER] [--port N] [--service-user NAME] [--dry-run]"
+    say "Usage: $0 --hostname HOST --display-name NAME --binary PATH [--agent-label LABEL] [--agent-user USER] [--port N] [--service-user NAME] [--yes] [--dry-run]"
 }
 
 parse_args() {
-    host='' display='' binary='' label=nessus agent=${SUDO_USER:-} port=4322 role=_signetowner dry=0
+    host='' display='' binary='' label=nessus agent=${SUDO_USER:-} port=4322 role=_signetowner dry=0 yes=0
     while (( $# )); do
         case "$1" in
+            --yes) yes=1; shift; continue ;;
             --dry-run) dry=1; shift; continue ;;
             --help) usage; exit 0 ;;
             --hostname|--display-name|--binary|--agent-label|--agent-user|--port|--service-user)
@@ -306,16 +307,53 @@ verify_isolation() {
     say "PASS: only the launchd service listens on 127.0.0.1:$port"
 }
 
+confirm_host() {
+    local answer
+    printf 'Type %s to continue: ' "$host" >&2
+    IFS= read -r answer && [[ $answer == "$host" ]] || fail "Hostname not confirmed"
+}
+
+check_route() {
+    # curl resolves the public name itself (exit 6 means DNS failure).
+    # Disable curlrc, proxies and redirects. Never print remote content or URLs.
+    local response info status location reason
+    local login='^https://[a-zA-Z0-9.-]+[.]cloudflareaccess[.]com/cdn-cgi/access/login/'
+    if response=$(curl -q --noproxy '*' --silent --max-time 10 --max-filesize 524288 \
+        --max-redirs 0 --write-out '\n%{http_code}|%{redirect_url}' "https://$host/"); then
+        info=${response##*$'\n'}
+        status=${info%%|*}
+        location=${info#*|}
+        if [[ $status == 200 && $response == *'<title>Your Signet '* &&
+              $response == *'<body data-preview="false">'* ]]; then
+            say "Reached the Signet owner page at https://$host/. Check why Access allowed an anonymous request before enrolling."
+            return
+        fi
+        if [[ $status == 30[12378] && ( $location =~ $login || $location == "https://$host/cdn-cgi/access/login/"* ) ]]; then
+            say "Cloudflare Access stopped the request at its login redirect (expected). Sign in on the phone to check the origin."
+            return
+        fi
+        reason="The public route did not return the owner page or Access login (HTTP $status)."
+    elif [[ $? == 6 ]]; then
+        reason="Could not resolve $host."
+    else
+        reason="Could not connect securely to https://$host/."
+    fi
+    say "$reason Enrollment cannot work until the route is ready. The invitation remains valid until $expiry_local."
+}
+
 show_invitation() {
     printf 'Private enrollment invitation (expires %s): %s\n' "$expiry_local" "$invitation" > /dev/tty
 }
 
 install_steps() {
+    say "The Cloudflare Tunnel to $url (Host $host) and Cloudflare Access policy for $host must already exist."
+    say "Complete enrollment within 15 minutes of this command finishing. The printed expiry is the exact deadline."
     if (( dry )); then
         say "DRY RUN: plan only, no changes or credentials generated"
     else
         say "Checking macOS, private terminal, trusted paths, accounts, existing installation and port"
         preflight
+        if (( ! yes )); then confirm_host < /dev/tty; fi
     fi
     identity=$agent_home/.config/signet-agent
     say "a. Create hidden account and group $role with dscl, free UID/GID 400..499, /usr/bin/false, /var/empty"
@@ -341,11 +379,11 @@ install_steps() {
     if (( dry )); then write_plist; else start_daemon; fi
     say "g. Verify $agent cannot open $service/owner.seed, $service/authority.sqlite or $data and only the daemon listens on 127.0.0.1:$port"
     if (( ! dry )); then verify_isolation; fi
-    say "h. Owner steps"
-    say "1. Restrict $host with Cloudflare Access, then publish a Tunnel to $url with Host $host. No other route."
-    say "2. Open https://$host/ on your phone and enroll before the invitation expires."
-    say "3. Add a backup passkey now. Losing the only passkey locks you out permanently."
-    say "4. Add this signet block to the Nessus owner configuration"
+    say "h. Resolve $host and check https://$host/ without following redirects"
+    if (( ! dry )); then check_route; fi
+    say "1. Open https://$host/ on your phone and enroll before the invitation expires."
+    say "2. Add a backup passkey now. Losing the only passkey locks you out permanently."
+    say "3. Add this signet block to the Nessus owner configuration"
     printf '  "signet": {\n    "bin": "%s",\n    "endpoint": "%s/api/agent",\n    "host": "%s",\n    "trust_config": "%s/trust.json",\n    "agent_key_file": "%s/agent.seed",\n    "issuer": "nessus",\n    "inbox_url": "https://%s/"\n  }\n' \
         "$bin" "$url" "$host" "$identity" "$identity" "$host"
     if (( ! dry )); then
