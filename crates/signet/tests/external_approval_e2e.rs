@@ -16,8 +16,12 @@
 // claims user verification instead of performing it, which is exactly the
 // part a real device would do with a fingerprint, face or PIN.
 
+// The fixture sets Unix file modes on the directories and seeds it creates.
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -133,12 +137,13 @@ struct Deployment {
 /// Bootstraps a new owner directory and serves it on a free loopback port.
 ///
 /// The port is chosen by the operating system and released just before the
-/// service binds it, because the origin must be pinned at bootstrap. If
-/// another process takes the port in between, the service exits before it is
-/// ready and a fresh directory and port are tried; a service that starts but
-/// never answers fails the test.
+/// service binds it, because the origin must be pinned at bootstrap. A fresh
+/// directory and port are tried only when the service exits early and this
+/// process then finds the port held by someone else (address in use). Any
+/// other early exit, and a service that starts but never answers, fails the
+/// test at once with the service's error output.
 fn deploy(root: &Path) -> Deployment {
-    let mut failures = Vec::new();
+    let mut collisions = Vec::new();
     for attempt in 0..3 {
         let port = TcpListener::bind(("127.0.0.1", 0))
             .and_then(|listener| listener.local_addr())
@@ -192,13 +197,18 @@ fn deploy(root: &Path) -> Deployment {
                     agent_seed: dir.join("agent.seed"),
                 }
             }
-            Err(Startup::Exited(detail)) => failures.push(detail),
+            Err(Startup::Exited(detail)) => match TcpListener::bind(("127.0.0.1", port)) {
+                Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                    collisions.push(format!("port {port} was taken: {detail}"));
+                }
+                _ => panic!("owner-serve exited before becoming ready on a free port: {detail}"),
+            },
             Err(Startup::TimedOut) => {
                 panic!("owner-serve did not answer on port {port} within {READY_TIMEOUT:?}")
             }
         }
     }
-    panic!("owner-serve exited before becoming ready: {failures:#?}");
+    panic!("every chosen port was taken by another process: {collisions:#?}");
 }
 
 enum Startup {
@@ -819,18 +829,30 @@ fn owner_approves_and_declines_external_requests_with_a_software_passkey() {
     );
     let inside = Some(issued_at);
 
-    // The decision names the issuer, the request and the exact text the
-    // owner read (by SHA-256 of its bytes), and nothing of the other request.
+    // The decision's signed action names the issuer, the request and the
+    // exact text the owner read (by SHA-256 of its bytes), each in its own
+    // documented field, and nothing of the other request appears anywhere.
     // Falsifier: a decision that is not bound to what was reviewed.
-    let payload_text = String::from_utf8(payload_bytes).expect("the payload is UTF-8");
-    let reviewed = hex::encode(Sha256::digest(freight.text.as_bytes()));
-    assert!(
-        payload_text.contains(&reviewed),
-        "the decision binds the reviewed text"
+    let action = external_action(&payload)
+        .unwrap_or_else(|| panic!("the decision carries its external action: {payload}"));
+    assert_eq!(action["issuer"], json!(freight.issuer));
+    assert_eq!(action["request_digest"], json!(freight.digest));
+    assert_eq!(
+        action["document"],
+        json!(hex::encode(Sha256::digest(freight.text.as_bytes()))),
+        "the decision binds the exact text that was reviewed"
     );
-    assert!(payload_text.contains(&freight.digest));
-    assert!(payload_text.contains(freight.issuer));
-    assert!(!payload_text.contains(&ledger.digest) && !payload_text.contains(ledger.issuer));
+    let payload_text = String::from_utf8(payload_bytes).expect("the payload is UTF-8");
+    for foreign in [
+        ledger.issuer.to_owned(),
+        ledger.digest.clone(),
+        hex::encode(Sha256::digest(ledger.text.as_bytes())),
+    ] {
+        assert!(
+            !payload_text.contains(&foreign),
+            "the first decision carries nothing of the second request"
+        );
+    }
 
     succeeded(&verifier.verify(&approval, freight.issuer, &freight.digest, inside));
     succeeded(&verifier.verify(
@@ -914,6 +936,17 @@ fn owner_approves_and_declines_external_requests_with_a_software_passkey() {
         &verifier.verify(&forged, freight.issuer, &ledger.digest, inside),
         "a decision rewritten for the second request",
     );
+}
+
+/// The documented external action (`kind`, `issuer`, `request_digest`,
+/// `document`) wherever the signed content places it.
+fn external_action(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Object(map) if map.get("kind") == Some(&json!("external")) => Some(value),
+        Value::Object(map) => map.values().find_map(external_action),
+        Value::Array(items) => items.iter().find_map(external_action),
+        _ => None,
+    }
 }
 
 /// The server's options with the allowed credential replaced by the
