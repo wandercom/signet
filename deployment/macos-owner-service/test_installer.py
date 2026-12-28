@@ -42,7 +42,7 @@ class InstallerTest(unittest.TestCase):
             f"{code}/signet in {code} (root:wheel 0755", "SHA-256",
             f"{data} (_signetowner:_signetowner 0700)",
             f"owner-bootstrap --dir {data}/service --rp-id approve.example.com "
-            "--origin https://approve.example.com --display-name Phone approvals --agent-label nessus",
+            "--origin https://approve.example.com --display-name Phone approvals --agent-label Local agent",
             f"{identity} (alice 0700), move agent.seed and copy trust.json (alice 0600 each)",
             "can PROPOSE", "/Library/LaunchDaemons/tools.signet.owner.plist (root:wheel 0644)",
             "/private/var/log/tools.signet.owner.log (_signetowner 0600)", "launchctl bootstrap system",
@@ -51,11 +51,11 @@ class InstallerTest(unittest.TestCase):
             "on your phone", "backup passkey",
         ]:
             self.assertIn(value, output)
-        config = json.loads("{" + output.split("owner configuration\n")[1] + "}")
+        config = json.loads("{" + output.split("the agent that will request approvals.\n")[1] + "}")
         self.assertEqual(config["signet"], {
             "bin": f"{code}/signet", "endpoint": "http://127.0.0.1:4322/api/agent",
             "host": "approve.example.com", "trust_config": f"{identity}/trust.json",
-            "agent_key_file": f"{identity}/agent.seed", "issuer": "nessus",
+            "agent_key_file": f"{identity}/agent.seed", "issuer": "local-agent",
             "inbox_url": "https://approve.example.com/",
         })
 

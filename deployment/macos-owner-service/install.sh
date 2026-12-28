@@ -10,23 +10,26 @@ unset CDPATH bootstrap_json invitation
 fail() { printf 'Installation failed: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 usage() {
-    say "Usage: $0 --hostname HOST --display-name NAME --binary PATH [--agent-label LABEL] [--agent-user USER] [--port N] [--service-user NAME] [--yes] [--dry-run]"
+    say "Usage: $0 --hostname HOST --display-name NAME --binary PATH [--agent-label LABEL] [--issuer NAME] [--agent-user USER] [--port N] [--service-user NAME] [--yes] [--dry-run]"
 }
 
 parse_args() {
-    host='' display='' binary='' label=nessus agent=${SUDO_USER:-} port=4322 role=_signetowner dry=0 yes=0
+    host='' display='' binary='' label='Local agent' issuer=local-agent agent=${SUDO_USER:-} port=4322 role=_signetowner dry=0 yes=0
     while (( $# )); do
         case "$1" in
             --yes) yes=1; shift; continue ;;
             --dry-run) dry=1; shift; continue ;;
             --help) usage; exit 0 ;;
-            --hostname|--display-name|--binary|--agent-label|--agent-user|--port|--service-user)
+            --hostname|--display-name|--binary|--agent-label|--issuer|--agent-user|--port|--service-user)
                 (( $# >= 2 )) && [[ -n $2 && $2 != --* && $2 != *[[:cntrl:]]* ]] || fail "Missing or invalid value for $1"
                 case "$1" in
                     --hostname) host=$2 ;;
                     --display-name) display=$2 ;;
                     --binary) binary=$2 ;;
                     --agent-label) label=$2 ;;
+                    --issuer)
+                        [[ $2 =~ ^[a-z0-9-]{1,64}$ ]] || fail "Expected --issuer to contain 1 to 64 lowercase ASCII letters, digits or hyphens"
+                        issuer=$2 ;;
                     --agent-user) agent=$2 ;;
                     --port) port=$2 ;;
                     --service-user) role=$2 ;;
@@ -383,9 +386,9 @@ install_steps() {
     if (( ! dry )); then check_route; fi
     say "1. Open https://$host/ on your phone and enroll before the invitation expires."
     say "2. Add a backup passkey now. Losing the only passkey locks you out permanently."
-    say "3. Add this signet block to the Nessus owner configuration"
-    printf '  "signet": {\n    "bin": "%s",\n    "endpoint": "%s/api/agent",\n    "host": "%s",\n    "trust_config": "%s/trust.json",\n    "agent_key_file": "%s/agent.seed",\n    "issuer": "nessus",\n    "inbox_url": "https://%s/"\n  }\n' \
-        "$bin" "$url" "$host" "$identity" "$identity" "$host"
+    say "3. Add this signet block to the configuration of the agent that will request approvals."
+    printf '  "signet": {\n    "bin": "%s",\n    "endpoint": "%s/api/agent",\n    "host": "%s",\n    "trust_config": "%s/trust.json",\n    "agent_key_file": "%s/agent.seed",\n    "issuer": "%s",\n    "inbox_url": "https://%s/"\n  }\n' \
+        "$bin" "$url" "$host" "$identity" "$identity" "$issuer" "$host"
     if (( ! dry )); then
         (( expires > $(date +%s) )) || fail "Enrollment invitation already expired"
         show_invitation
