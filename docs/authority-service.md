@@ -259,8 +259,9 @@ request with the expected issuer, audience and digest. Atomically record the
 nonce and reserve that request once before performing any effect. A stateless
 offline check cannot see later revocations, policy changes or prior use. The
 proposal ID and status string are transport metadata. Only the signed facts
-authorize an external action. The requesting system executes the action
-and maintains its own consumption ledger.
+authorize an external action. Signet neither executes external actions
+nor maintains a consumption ledger for external decisions. The requesting
+system must execute the action and maintain its own consumption ledger.
 
 ## Exact grants and rule lifecycle
 

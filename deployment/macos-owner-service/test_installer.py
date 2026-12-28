@@ -51,7 +51,7 @@ class InstallerTest(unittest.TestCase):
             "on your phone", "backup passkey",
         ]:
             self.assertIn(value, output)
-        config = json.loads("{" + output.split("the agent that will request approvals.\n")[1] + "}")
+        config = json.loads("{" + output[output.index('"signet": {'):] + "}")
         self.assertEqual(config["signet"], {
             "bin": f"{code}/signet", "endpoint": "http://127.0.0.1:4322/api/agent",
             "host": "approve.example.com", "trust_config": f"{identity}/trust.json",
