@@ -149,7 +149,9 @@ purchase intent. Failed transactions roll back their nonce and all effects.
 ## External decisions
 
 The SQLite `propose_approval` command accepts a third action kind. The example
-uses placeholders for lowercase hex digests.
+uses placeholders for lowercase hex digests. The macOS installer defaults to
+`--agent-label "Local agent"` and `--issuer local-agent`. If you set `--issuer NAME`,
+use that name throughout the examples below.
 
 ```json
 {
@@ -157,7 +159,7 @@ uses placeholders for lowercase hex digests.
   "valid_for": 3600,
   "action": {
     "kind": "external",
-    "issuer": "nessus",
+    "issuer": "local-agent",
     "request_digest": "<64 hex characters>",
     "document": "<64 hex characters>"
   },
@@ -204,16 +206,16 @@ result. The request Host must match the owner service's pinned origin.
 
 ```sh
 signet agent-propose-external --endpoint http://localhost:4322/api/agent \
-  --trust-config trust.json --agent-key-file agent.seed --issuer nessus \
+  --trust-config trust.json --agent-key-file agent.seed --issuer local-agent \
   --request-digest "$REQUEST_DIGEST" --document @review.txt --valid-for 3600
 
 signet agent-approval-status --endpoint http://localhost:4322/api/agent \
-  --trust-config trust.json --agent-key-file agent.seed --issuer nessus \
+  --trust-config trust.json --agent-key-file agent.seed --issuer local-agent \
   --request-digest "$REQUEST_DIGEST" --proposal-id "$PROPOSAL_ID"
 
 # Save only the approval object (payload and signature) to approval.json.
 signet external-verify --trust-config trust.json --approval @approval.json \
-  --issuer nessus --request-digest "$REQUEST_DIGEST"
+  --issuer local-agent --request-digest "$REQUEST_DIGEST"
 ```
 
 Use `-` for stdin in place of either `@FILE`. The HTTP commands use a fresh
@@ -251,14 +253,14 @@ external kind, scope, nonce format and lifetime, returning `nonce`, `issued_at`,
 `expires_at`, `policy_revision` and the `document` digest. Time is Unix seconds.
 A purchase or rule approval cannot verify as external.
 
-**The consuming system must enforce one-time use.** Compare the returned
+**The requesting system must enforce one-time use.** Compare the returned
 document digest with the bytes intended for review. Require an outstanding
 request with the expected issuer, audience and digest. Atomically record the
 nonce and reserve that request once before performing any effect. A stateless
 offline check cannot see later revocations, policy changes or prior use. The
 proposal ID and status string are transport metadata. Only the signed facts
-authorize an external action. No Nessus execution or consumption ledger is
-implemented here.
+authorize an external action. The requesting system executes the action
+and maintains its own consumption ledger.
 
 ## Exact grants and rule lifecycle
 

@@ -2,7 +2,7 @@
 
 The Mac hosts the inbox. The phone authorizes decisions with a passkey. The
 installer sets up the local service only. You manage Cloudflare, enroll the
-phone, and add the printed configuration to Nessus.
+phone, and add the printed configuration to the requesting agent.
 
 ## 1. Configure Cloudflare first
 
@@ -50,7 +50,10 @@ sudo deployment/macos-owner-service/install.sh \
   --binary "$PWD/target/release/signet"
 ```
 
-Defaults are `--agent-user` from `SUDO_USER`, `--agent-label nessus`,
+The installer defaults to `--agent-label "Local agent"` and `--issuer local-agent`.
+Use `--issuer NAME` to change the issuer in the printed settings. Choose 1–64
+lowercase ASCII letters, digits or hyphens. The other defaults are
+`--agent-user` from `SUDO_USER`,
 `--service-user _signetowner` and `--port 4322`. Use the same hostname and
 port throughout. Compare the printed SHA-256 with your trusted build.
 
@@ -71,9 +74,9 @@ was slow.
 2. **Add a backup passkey immediately** on an independent device or security
    key. Losing the only passkey permanently locks you out of this authority.
    There is no recovery procedure.
-3. Copy the printed `signet` block into the Nessus owner configuration.
-   Use the real install output for absolute paths. Nessus calls the local
-   `/api/agent` endpoint with the public Host header and issuer `nessus`.
+3. Copy the printed `signet` block into the requesting agent's configuration.
+   Use the real install output for absolute paths. The agent calls the local
+   `/api/agent` endpoint with the public Host header and the configured issuer.
    The inbox URL opens the public HTTPS page.
 
 If every passkey is lost, the page still says **Welcome back** and offers
@@ -139,7 +142,7 @@ fake=$(printf '%064d' 0)
   --endpoint http://127.0.0.1:4322/api/agent --host approve.example.com \
   --trust-config "$HOME/.config/signet-agent/trust.json" \
   --agent-key-file "$HOME/.config/signet-agent/agent.seed" \
-  --issuer nessus --proposal-id "$fake" --request-digest "$fake"
+  --issuer local-agent --proposal-id "$fake" --request-digest "$fake"
 ```
 
 Expect a nonzero exit with `agent request rejected by service` for the
@@ -163,15 +166,14 @@ uninstall. Unexpected directory contents halt deletion for manual review.
 
 To rotate, retire the old authority and remove its data as above. Reestablish
 the Access policy and Tunnel first. Perform a fresh installation, enroll both
-passkeys again, replace
-the Nessus configuration and verify the new identity. The same fresh start
-is required if the invitation expires before first enrollment.
+passkeys again, replace the agent’s `signet` block and verify the new identity.
+The same fresh start is required if the invitation expires before first enrollment.
 
 ## Local tests
 
 Run `python3 -B deployment/macos-owner-service/test_installer.py -v` from
 the repository root. Run as a regular user. The tests parse the preview, plist and
-Nessus configuration and check Bash syntax. A temporary tree exercises
+agent configuration and check Bash syntax. A temporary tree exercises
 installation failures and cleanup with simulated account, launchd, network
 and privilege operations. The tests call the deletion functions on fixture
 files only. ShellCheck runs when available.

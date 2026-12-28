@@ -139,7 +139,7 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
         "--agent-key-file",
         "agent.seed",
         "--issuer",
-        "nessus",
+        "local-agent",
         "--request-digest",
         &digest,
     ];
@@ -239,7 +239,7 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
         "--trust-config",
         "trust.json",
         "--issuer",
-        "nessus",
+        "local-agent",
         "--request-digest",
         &digest,
         "--approval",
@@ -352,7 +352,7 @@ async fn public_origin_host_is_checked_on_both_loopback_agent_commands() {
         "--agent-key-file",
         "agent.seed",
         "--issuer",
-        "nessus",
+        "local-agent",
         "--request-digest",
         &digest,
     ];

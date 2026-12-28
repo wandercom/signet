@@ -1056,7 +1056,7 @@ impl Fixture {
         let body = "Review this action\n<literal> & terms";
         let proposal = self.propose(
             ApprovedAction::External {
-                issuer: "nessus".into(),
+                issuer: "local-agent".into(),
                 request_digest: hash("exact action"),
                 document: hash(body),
             },
@@ -1177,7 +1177,7 @@ fn external_decision_is_atomic_and_recoverable_after_restart() {
         &trust.owner_key,
         &trust.authority_id,
         &public(&f.agent),
-        "nessus",
+        "local-agent",
         &hash("exact action"),
         now(),
     )

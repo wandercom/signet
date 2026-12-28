@@ -23,7 +23,8 @@ The October 11, 2026 publication checkpoint is preserved below. A December 26,
 The external approval follow-up used disposable keys, synthetic WebAuthn user
 verification, a loopback HTTP service, SQLite restart tests and a separate
 Node renderer check. No real passkey, browser ceremony, remote HTTPS endpoint,
-Nessus integration, native/R2 changes or deployment was exercised for this work.
+integration with the requesting system, native/R2 changes or deployment was
+exercised for this work.
 See [external decisions](authority-service.md#external-decisions).
 
 The publication checkpoint passed **1,119 Rust tests, 7 Python tests**, workspace

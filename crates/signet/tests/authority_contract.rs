@@ -1008,15 +1008,15 @@ fn external_text_and_scope_are_checked_before_proposing() {
         "a\u{202e}b",
         &"é".repeat(4097),
     ] {
-        assert!(f.agent(external("nessus", &digest, body)).is_err());
+        assert!(f.agent(external("local-agent", &digest, body)).is_err());
     }
-    for issuer in ["", "Nessus", "a_b", "ü", &"a".repeat(65)] {
+    for issuer in ["", "Local-agent", "a_b", "ü", &"a".repeat(65)] {
         assert!(f.agent(external(issuer, &digest, "terms")).is_err());
     }
     for invalid in ["xx", &"A".repeat(64), &"x".repeat(64)] {
-        assert!(f.agent(external("nessus", invalid, "terms")).is_err());
+        assert!(f.agent(external("local-agent", invalid, "terms")).is_err());
     }
-    let mut proposal = external("nessus", &digest, "original");
+    let mut proposal = external("local-agent", &digest, "original");
     if let Command::ProposeApproval { documents, .. } = &mut proposal {
         *documents.values_mut().next().unwrap() = "replaced".into();
     }
@@ -1055,7 +1055,7 @@ fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
     let document = nonce();
     let now = chrono::Utc::now().timestamp();
     let approval = f.approval(ApprovedAction::External {
-        issuer: "nessus".into(),
+        issuer: "local-agent".into(),
         request_digest: digest.clone(),
         document: document.clone(),
     });
@@ -1073,7 +1073,7 @@ fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
             &c.owner_key,
             &c.authority_id,
             &client,
-            "nessus",
+            "local-agent",
             &digest,
             now + 1,
         )
@@ -1087,16 +1087,23 @@ fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
             &client,
             &c.authority_id,
             &client,
-            "nessus",
+            "local-agent",
             &digest,
             now + 1,
         ),
-        (&c.owner_key, &nonce(), &client, "nessus", &digest, now + 1),
+        (
+            &c.owner_key,
+            &nonce(),
+            &client,
+            "local-agent",
+            &digest,
+            now + 1,
+        ),
         (
             &c.owner_key,
             &c.authority_id,
             &public(&f.other),
-            "nessus",
+            "local-agent",
             &digest,
             now + 1,
         ),
@@ -1112,7 +1119,7 @@ fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
             &c.owner_key,
             &c.authority_id,
             &client,
-            "nessus",
+            "local-agent",
             &nonce(),
             now + 1,
         ),
@@ -1120,7 +1127,7 @@ fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
             &c.owner_key,
             &c.authority_id,
             &client,
-            "nessus",
+            "local-agent",
             &digest,
             facts.expires_at,
         ),
@@ -1128,7 +1135,7 @@ fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
             &c.owner_key,
             &c.authority_id,
             &client,
-            "nessus",
+            "local-agent",
             &digest,
             facts.issued_at - 1,
         ),
@@ -1178,7 +1185,7 @@ fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
 fn external_wait_is_bounded_by_the_service_and_defaults_to_five_minutes() {
     let mut f = Fixture::new();
     for ttl in [None, Some(59), Some(60), Some(86400), Some(86401)] {
-        let mut cmd = external("nessus", &nonce(), "Read this");
+        let mut cmd = external("local-agent", &nonce(), "Read this");
         if let Command::ProposeApproval { valid_for, .. } = &mut cmd {
             *valid_for = ttl;
         }

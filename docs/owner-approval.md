@@ -64,7 +64,7 @@ and review, owner session, credential epoch, revision and expiry. After verifica
 ### Reviewing an external request
 
 Check the operator's agent label and registered key fingerprint first. The issuer
-name (for example, `nessus`) and readable text are claims made by that agent.
+name (for example, `local-agent`) and readable text are claims made by that agent.
 Signet displays the document as plain text, preserving spaces and line breaks.
 Expand **Request digest** to compare the full value with the requesting system.
 The inbox shows the actual expiry. The agent can set an external request's
