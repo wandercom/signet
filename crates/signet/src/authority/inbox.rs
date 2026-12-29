@@ -35,6 +35,7 @@ pub(crate) fn share(agents: usize) -> Result<u64> {
     let conn = Connection::open_in_memory()?;
     proposals::schema(&conn)?;
     queue::schema(&conn)?;
+    waits::schema(&conn)?;
     conn.execute(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
          INSERT INTO owner_proposals(id,client,revision,expires,topic,action,review)

@@ -71,17 +71,40 @@ Check the operator's agent label and registered key fingerprint first. The issue
 name (for example, `local-agent`) and readable text are claims made by that agent.
 Signet displays the document as plain text, preserving spaces and line breaks.
 Expand **Request digest** to compare the full value with the requesting system.
-The inbox shows the actual expiry. The agent can set an external request's
-wait with `--valid-for SECONDS`, from one minute to one day, with five minutes
-as the default. The signed decision still lasts at most two minutes.
+The inbox shows the actual expiry. [You set how long each type waits](#how-long-a-request-waits).
+The signed decision still lasts at most two minutes.
 Check the expiry before choosing **Approve with passkey** or **Decline**. Both
-choices need a new verified assertion. If the proposal expires, its revision
-changes or a credential is added or revoked, the pending review cannot finish.
+choices need a new verified assertion. A passkey check that was already open can't
+finish after the request expires, any rule changes or a credential is added or
+revoked. The request itself can still wait, so open it and check it again.
 
 The issuer decides what the request digest means. Signet binds the document
 hash and the digest separately. It cannot tell whether the description matches
 the requested effect. See [external decisions](authority-service.md#external-decisions)
 for verification and replay handling.
+
+### How long a request waits
+
+Some questions can wait for days, and some only for minutes. A request waits for a day,
+unless the owner chooses otherwise. They can choose ten minutes to 30 days:
+
+- For one type, such as the external requests of one issuer: open a request and choose
+  **How long these wait for you**. It counts for every agent.
+- For everything without a time of its own: **How long requests wait for you**, in
+  **Your rules**. That also lists each type with its own time.
+
+Each change needs a passkey check. It also counts for the requests that wait now, from
+when each one arrived, so a shorter time can end some at once.
+
+An agent can ask for less with `--valid-for SECONDS`, when the answer is of no use after
+that. It can never get more than the owner allows. A purchase also ends when its price
+does: the shop's side signs how long a quote holds, up to 30 days. A request that ends
+without an answer is never an approval.
+
+A change to a rule leaves the other questions waiting. Only requests about that same rule
+end with it, because they show the rule as it was, and so do requests to revoke a grant,
+because the change already ends every unspent grant. Adding a passkey leaves them too.
+Removing one ends every request that waits, in case someone else used it.
 
 ### When there are too many requests
 
@@ -117,8 +140,8 @@ or the same no for an hour after a decline. Neither puts anything new in the lis
 neither makes a wait or a no last longer. Signet compares what the request would do,
 never how the agent describes it: the issuer and digest of an external request, the
 exact purchase, or the exact rule change. The owner keeps reading the text that came
-first. If any of that differs, it is a new request. After an approval, an expired
-wait or a change to the rules, the same request can be made again.
+first. If any of that differs, it is a new request. After an approval or an expired
+wait, the same request can be made again.
 
 **Declined earlier**, in the **Agents** view, lists each remembered no with its end.
 A passkey lets the agent ask one of them again, or all of them. That approves nothing.
@@ -210,7 +233,7 @@ bound registration ceremony. Up to eight active passkeys are supported. Revoking
 a key requires a different enrolled passkey; the last key cannot be removed.
 In the SQLite implementation, adding or revoking a key advances the credential
 epoch and policy revision, invalidating other sessions, ceremonies and unspent
-grants. Already reserved merchant work cannot be undone by revoking a key.
+grants. Revoking one also ends every request that waits. Already reserved merchant work cannot be undone by revoking a key.
 
 **Native prototype limitation:** passkey revocation advances the owner credential
 epoch, but does not invalidate existing ring delegations. Those assignments can

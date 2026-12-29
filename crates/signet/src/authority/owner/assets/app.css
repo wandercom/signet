@@ -34,4 +34,5 @@
 .always summary { cursor:pointer; padding:10px 0; color:var(--muted); }
 .always .form { margin-top:10px; }
 .refusals { margin-top:20px; }
-.refusals strong { overflow-wrap:anywhere; }
+.always .field-help { margin:0; }
+.refusals strong, .refusals label, .always label { overflow-wrap:anywhere; }

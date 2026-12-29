@@ -3,7 +3,7 @@ use super::*;
 use queue::UNDO_SECONDS;
 
 pub(super) struct Inbox {
-    f: Fixture,
+    pub(super) f: Fixture,
     auth: Authenticator,
     pub(super) other: SigningKey,
 }
@@ -433,15 +433,15 @@ fn a_decline_can_be_undone_only_until_the_agent_gets_it() {
     assert_eq!(i.state(&ids[0]), "rejected");
     assert!(i.listed().is_empty());
 
-    // A rule change ends every request, declined or not.
+    // A rule change in between takes nothing from the undo.
     let last = i.external();
     let rule = i.rule()["proposal_id"].as_str().unwrap().to_owned();
     let done = i.confirm(OwnerIntent::Reject {
         proposal_id: last.clone(),
     });
     i.confirm(OwnerIntent::Approve { proposal_id: rule });
-    refused(i.control(undo(&done)), "too late to undo");
-    assert_eq!(i.state(&last), "rejected");
+    assert_eq!(i.control(undo(&done)).unwrap()["restored"], 1);
+    assert_eq!(i.listed(), [last]);
 }
 
 #[test]

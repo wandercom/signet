@@ -266,23 +266,28 @@ fn a_request_that_ended_in_any_other_way_can_be_asked_again() {
     i.sql("UPDATE owner_proposals SET expires=unixepoch() WHERE state='pending'");
     let third = i.deploy();
     assert_ne!(name(&third), name(&second));
-    // Waiting, and then declined, under rules that changed since.
-    for decline in [false, true] {
+}
+
+#[test]
+fn a_rule_change_leaves_the_repeats_as_they_were() {
+    let mut i = Inbox::new();
+    for state in ["pending", "rejected"] {
         let before = i.deploy();
-        if decline {
+        if state == "rejected" {
             i.decline(&before);
             i.undo_ended();
-            assert_eq!(i.remembered().len(), 1);
         }
         let rule = i.rule();
         i.confirm(OwnerIntent::Approve {
             proposal_id: name(&rule),
         });
-        i.nothing_remembered();
         let after = i.deploy();
-        assert_eq!(after["state"], "pending");
-        assert_ne!(name(&after), name(&before));
+        assert_eq!(after["state"], state);
+        assert_eq!(name(&after), name(&before));
     }
+    assert_eq!(i.remembered().len(), 1);
+    i.forget(None);
+    i.nothing_remembered();
 }
 
 #[test]

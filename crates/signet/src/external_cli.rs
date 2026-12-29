@@ -61,9 +61,10 @@ pub enum ExternalCommand {
         agent: Agent,
         #[arg(long)]
         document: String,
-        /// Time in the inbox, from 60 to 86400 seconds
-        #[arg(long, value_name="SECONDS", default_value_t=300, value_parser=clap::value_parser!(i64).range(60..=86_400))]
-        valid_for: i64,
+        /// The longest that the answer is useful, from 60 seconds to 30 days. The owner can
+        /// allow less. Without it, the request waits as long as the owner allows.
+        #[arg(long, value_name="SECONDS", value_parser=clap::value_parser!(i64).range(60..=2_592_000))]
+        valid_for: Option<i64>,
     },
     /// Poll the requesting agent's proposal and verify any approval
     AgentApprovalStatus {
@@ -235,7 +236,7 @@ impl ExternalCommand {
                     document: document.clone(),
                 };
                 let command = Command::ProposeApproval {
-                    valid_for: Some(valid_for),
+                    valid_for,
                     action,
                     documents: BTreeMap::from([(document, body)]),
                 };

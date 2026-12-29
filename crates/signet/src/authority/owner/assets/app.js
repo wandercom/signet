@@ -229,12 +229,30 @@ function reviewCard(p) {
     : r.kind==='grant_revoke'
       ? `<p class="rule-version">Permission ${h(short(r.grant_id))}</p><p>${h(r.target.item || 'The exact pending permission')}</p>${r.target.merchant ? `<p class="rule-title">${h(money(r.target.currency,r.target.total_minor))}</p>${facts(r.target)}` : `<details><summary>Exact permission being revoked</summary><pre>${h(JSON.stringify(r.target,null,2))}</pre></details>`}`
       : `<div class="before-after"><div class="change-card"><p class="label">Right now</p>${summary(r.before)}</div><div class="change-card after"><p class="label">After your approval</p>${summary(r.after)}</div></div><p class="rule-version">Rule: ${h(r.rule_id)}${r.expected_version ? ' · Current version '+h(r.expected_version) : ' · New addition'}</p>`;
-  return `<article class="review" aria-labelledby="review-title"><div class="review-top"><span class="tag">${h(kindLabel(r.kind))}</span><span class="expiry" id="expiry"></span></div><h2 id="review-title" tabindex="-1">${h(r.title)}</h2><p class="agent-line">Requested by ${h(p.agent_label)} · <span title="Registered agent fingerprint">${h(short(p.client_key))}</span></p>${content}<div class="unchanged"><strong>${r.kind==='purchase'?'Just this purchase.':r.kind==='external'?'Signed external approval.':'One exact change.'}</strong>${h(r.effect)}</div><div class="actions"><button type="button" class="primary" data-action="approve" data-id="${h(p.proposal_id)}">${previewMode?'Preview approval':'Approve with passkey'} <span aria-hidden="true">↗</span></button><button type="button" class="secondary" data-action="reject" data-id="${h(p.proposal_id)}"> ${r.kind==='external'?'Decline':'Not now'}</button></div>${declineAlways(r)}<p class="passkey-note">${previewMode?'Preview only. No passkey is used and nothing is purchased.':'Your device will ask you to verify. It may use a fingerprint, face, PIN or another authenticator. Signing authority stays with Signet.'}</p></article>`;
+  return `<article class="review" aria-labelledby="review-title"><div class="review-top"><span class="tag">${h(kindLabel(r.kind))}</span><span class="expiry" id="expiry"></span></div><h2 id="review-title" tabindex="-1">${h(r.title)}</h2><p class="agent-line">Requested by ${h(p.agent_label)} · <span title="Registered agent fingerprint">${h(short(p.client_key))}</span></p>${content}<div class="unchanged"><strong>${r.kind==='purchase'?'Just this purchase.':r.kind==='external'?'Signed external approval.':'One exact change.'}</strong>${h(r.effect)}</div><div class="actions"><button type="button" class="primary" data-action="approve" data-id="${h(p.proposal_id)}">${previewMode?'Preview approval':'Approve with passkey'} <span aria-hidden="true">↗</span></button><button type="button" class="secondary" data-action="reject" data-id="${h(p.proposal_id)}"> ${r.kind==='external'?'Decline':'Not now'}</button></div>${declineAlways(r)}${waitFor(r)}<p class="passkey-note">${previewMode?'Preview only. No passkey is used and nothing is purchased.':'Your device will ask you to verify. It may use a fingerprint, face, PIN or another authenticator. Signing authority stays with Signet.'}</p></article>`;
 }
 const topicOf = review => review.kind==='external' ? 'external:'+review.issuer : review.kind;
 // Turns the open request into a rule that declines it from now on.
 function declineAlways(r) {
   return `<details class="always"><summary>Decline this every time</summary><form id="always-form" class="form"><label for="always-what">What to decline without asking you</label><select id="always-what" name="what"><option value="exact">Only exactly this</option><option value="topic">Every “${h(topicLabel(topicOf(r)))}” from this agent</option></select><p class="field-help">With “only exactly this”, you’re asked again as soon as anything it would do changes. New words alone don’t count.</p><label for="always-days">For how long</label><select id="always-days" name="days"><option value="1">A day</option><option value="7">A week</option><option value="30" selected>30 days</option><option value="">Until I remove it</option></select><button type="submit" class="secondary">${previewMode?'Preview this rule':'Decline every time with passkey'}</button></form></details>`;
+}
+// How long questions of one type wait for an answer. Some matter for days, some for minutes.
+const WAITS = [600,3600,86400,259200,604800,2592000];
+const lasting = seconds => seconds<3600 ? plural(Math.floor(seconds/60),'minute') : seconds<172800&&seconds!==86400 ? plural(Math.floor(seconds/3600),'hour') : plural(Math.floor(seconds/86400),'day');
+const ownWait = topic => data.waits.topics.find(w=>w.topic===topic)?.seconds;
+// Without a topic, it is for every type that has no time of its own.
+function waitForm(id,topic) {
+  const {others}=data.waits, now=topic ? ownWait(topic) : others, what=topic ? `“${topicLabel(topic)}”` : 'Everything else';
+  const times=[...new Set([...WAITS,...(now?[now]:[])])].sort((a,b)=>a-b).map(s=>`<option value="${s}" ${s===now?'selected':''}>${lasting(s)}</option>`).join('');
+  return `<form id="wait-${id}" class="form"><input type="hidden" name="topic" value="${h(topic)}"><label for="wait-${id}-time">${h(what)}, from any agent</label><select id="wait-${id}-time" name="seconds">${topic?`<option value="" ${now?'':'selected'}>As long as everything else (${lasting(others)})</option>`:''}${times}</select><button type="submit" class="secondary">${previewMode?'Preview this time':'Set with passkey'}</button></form>`;
+}
+function waitFor(r) {
+  if(!data.waits) return '';
+  return `<details class="always"><summary>How long these wait for you</summary><p class="field-help">After that, a request ends, and nothing happens. An agent can ask for less time, but not for more.</p>${waitForm('this',topicOf(r))}</details>`;
+}
+function waits() {
+  if(!data.waits) return '';
+  return `<section class="tile refusals"><h3>How long requests wait for you</h3><p>One that you don’t answer in time ends, and nothing happens. An agent can ask for less time, but not for more. A purchase never waits longer than its price holds.</p>${waitForm('others','')}${data.waits.topics.map((w,i)=>waitForm(i,w.topic)).join('')}<p>To give one type a time of its own, open a request and choose “How long these wait for you”.</p></section>`;
 }
 // The list of waiting requests, with the open one beside it.
 const requestAbout = r => r.review.kind==='purchase' ? h(money(r.review.purchase.currency,r.review.purchase.total_minor))
@@ -313,7 +331,7 @@ const notLoaded='<section class="empty"><h2>Your Signet didn’t load.</h2><p>Tr
 const stillHidden=()=>`<section class="empty"><h2>You may still be signed in.</h2><p>Your requests stay hidden ${hiddenHere?'on this page until you close or reload it. This browser doesn’t let Signet hide them elsewhere, so other tabs may still show them':'in this browser'}.</p><div class="actions"><button type="button" class="primary" id="sign-out-again" data-action="sign-out">Sign out again</button><button type="button" class="secondary" data-action="show">Show my requests</button></div></section>`;
 const waitingCount = () => data.waiting ?? data.requests.length;
 function rules() {
-  return standingRules()+declinedAlways();
+  return standingRules()+declinedAlways()+waits();
 }
 // What an agent gets a no to without the owner being asked.
 function declinedAlways() {
@@ -358,15 +376,15 @@ function render(firstEnrollment=false) {
   tick();
   if(needsBackup)document.getElementById('backup-warning')?.focus();
 }
-function tick(){dropLateUndo();if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(serviceTime()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"],#always-form button'))button.disabled=remaining<=0||busy;}
+function tick(){dropLateUndo();if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(serviceTime()/1000);element.title=new Date(p.expires_at*1000).toLocaleString();element.textContent=remaining>0?`Expires in ${remaining<3600?`${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:lasting(remaining)}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"],#always-form button'))button.disabled=remaining<=0||busy;}
 // An undo that ran out goes away by itself.
 function dropLateUndo() {for(const row of document.querySelectorAll('[data-undo-until]')) row.hidden=Number(row.dataset.undoUntil)*1000<=serviceTime();}
 function resetPreview(){
   ringDemo={rings:[{id:'zero',name:'Zero permissions',asset:null,rule:null}],assets:[],rules:[],assignments:[]};
   session={authenticated:true,enrolled:true};view='inbox';selected='lamp';detail=null;revokeTarget=null;
-  const expires_at=Math.floor(Date.now()/1000)+300;
+  const expires_at=Math.floor(Date.now()/1000)+86400;
   const agent={agent_label:'Your personal agent',client_key:'fictional-preview-agent',expires_at};
-  picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],remembered:{requests:[],more:false},refusals:[],muted:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
+  picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],remembered:{requests:[],more:false},refusals:[],waits:{others:86400,topics:[]},muted:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
     {...agent,proposal_id:'lamp',review:{kind:'purchase',title:'The desk lamp you picked.',purchase:{merchant:'amazon.com',currency:'USD',total_minor:'7500',quantity:1,item:'Desk lamp',item_id:'Preview lamp · warm white',category:'home',requirements:'Warm light, dimmable, and the size you chose.',terms:'One purchase. No subscription or paid add-ons.',fulfillment:'Standard delivery to your approved address.'},effect:'Approve this lamp at this total, just once. Your Amazon spending limit stays USD 50.00.'}},
     {...agent,proposal_id:'electronics',review:{kind:'rule_add',title:'Ask before buying electronics.',rule_id:'electronics-confirm',before:null,after:{kind:'require_confirmation',category:'electronics'},effect:'Add this exact rule once. This does not approve a purchase.'}},
     {...agent,proposal_id:'limit',review:{kind:'rule_edit',title:'A little more room for essentials.',rule_id:'amazon-limit',expected_version:1,before:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'},after:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'8000',requirements:'Household essentials matching the item, size and delivery you chose.'},effect:'Change this one limit from USD 50.00 to USD 80.00. Other rules stay in place.'}}
@@ -379,10 +397,10 @@ async function perform(intent) {
       if(!p||p.expires_at<=Date.now()/1000)throw new Error('This preview request expired. Reset to explore again.');
       if(intent.purpose==='approve'&&p.review.kind.startsWith('rule_')) {
         if(p.review.kind==='rule_edit') data.rules=data.rules.filter(r=>r.id!==p.review.rule_id);
-        data.rules.push({id:p.review.rule_id,version:(p.review.expected_version||0)+1,rule:p.review.after});data.requests=[];
-        toast('Rule changed in the preview. Other pending requests need a fresh review.');
+        data.rules.push({id:p.review.rule_id,version:(p.review.expected_version||0)+1,rule:p.review.after});data.requests=data.requests.filter(r=>r.review.rule_id!==p.review.rule_id);
+        toast('Rule changed in the preview. Your other requests still wait.');
       }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);if(intent.purpose==='reject')rememberInPreview([p]);toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased.');}
-    }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});data.requests=[];data.muted=[];toast('Backup shown in the preview. No real credential was created.');}
+    }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});toast('Backup shown in the preview. No real credential was created.');}
     else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];data.muted=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
     else changeAgents(intent);
   }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose.startsWith('reject'))selected=null;toast(agentNews(result)||(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.'));}
@@ -393,6 +411,7 @@ function agentNews(result) {
   return {stopped:'New requests are stopped.',resumed:'Your agents can ask you again.',muted:'Muted. Its requests don’t show in your list.',
     unmuted:'Its requests show in your list again.',unblocked:'Unblocked. It can ask you again.',undone:`${plural(result.restored,'request')} back in your list. Nothing was approved.`,
     blocked:`Blocked.${result.declined?` ${plural(result.declined,'request')} declined.`:''}`,rejected:`${plural(result.declined||1,'request')} declined. ${result.every_time?'From now on, that happens without asking you.':'Asking again gets the same no for an hour.'}`,
+    wait_set:`Saved.${result.changed?` It also applies to ${plural(result.changed,'request')} that already waited.`:''} Nothing was approved.`,
     accepted_again:'Removed. If the agent asks again, you’ll see it. Nothing was approved.',
     forgotten:`${plural(result.forgotten,'request')} can be asked again. Nothing was approved.`}[result.state];
 }
@@ -426,6 +445,10 @@ function changeAgents(change) {
   if(what==='mute_agent') {agent.muted_until=Math.floor(Date.now()/1000)+change.seconds;data.muted=data.requests;data.requests=[];}
   if(what==='unmute_agent') {agent.muted_until=null;data.requests=data.muted;data.muted=[];}
   if(what==='forget_declined') data.remembered.requests=data.remembered.requests.filter(r=>change.proposal_id && r.proposal_id!==change.proposal_id);
+  if(what==='set_wait') {
+    data.waits.topics=data.waits.topics.filter(w=>w.topic!==change.topic);
+    if(!change.topic) data.waits.others=change.seconds; else if(change.seconds) data.waits.topics.push({topic:change.topic,seconds:change.seconds});
+  }
   if(what==='accept_again') data.refusals=data.refusals.filter(r=>r.id!==change.id);
   blockTarget=null;
   toast('Changed in the preview only.');
@@ -478,6 +501,7 @@ app.addEventListener('submit',event=>{event.preventDefault();const form=event.ta
   if(form.id.startsWith('ring-')){saveRingPreview(form.id,values);render();return;}
   if(form.id==='find-form'){const text=String(values.get('text')).trim(),ending=values.get('order')==='ending';await lookFor(text||ending?{text,ending}:null);return;}
   if(form.id==='always-form'){const days=Number(values.get('days'))||null;await perform({purpose:'reject_always',proposal_id:detail.proposal_id,exact:values.get('what')==='exact',days});revealReview();return;}
+  if(form.id.startsWith('wait-')){await perform({purpose:'set_wait',topic:values.get('topic')||null,seconds:Number(values.get('seconds'))||null});return;}
   if(form.id==='add-passkey')await perform({purpose:'add_passkey',label:String(values.get('label'))});
   if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await act(()=>registerPasskey(challenge));await refresh({firstEnrollment:true});if(data.native_rings)toast('Your passkey is enrolled. Add a backup when you’re ready.');}
 });});

@@ -162,7 +162,7 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
             format!("authorization rejected: {problem}")
         );
     }
-    for seconds in ["59", "86401"] {
+    for seconds in ["59", "2592001"] {
         cli(
             &dir,
             &[&propose[..], &["--valid-for", seconds]].concat(),
