@@ -1,3 +1,4 @@
+mod external_cli;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing::{error, info};
@@ -28,6 +29,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    #[command(flatten)]
+    External(external_cli::ExternalCommand),
     /// Read-only MCP product preview; no vault, credentials, rule mutations, or purchases
     PreviewServe,
     /// Static fictional owner-app preview; no credentials, signer, or authority endpoints
@@ -272,7 +275,16 @@ fn load_config(path: Option<&PathBuf>) -> Result<RootConfig, RootError> {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr() && external_subcommand(std::env::args_os().skip(1)) {
+            println!(
+                "{}",
+                serde_json::json!({"ok":false,"error":"invalid command arguments"})
+            );
+            std::process::exit(1);
+        }
+        error.exit()
+    });
     init_tracing(cli.verbose);
 
     let result = run(cli).await;
@@ -282,8 +294,71 @@ async fn main() {
     }
 }
 
+/// Whether the subcommand clap selects (the first positional after the global
+/// options) is one of the JSON external commands. A later argument that merely
+/// matches one of their names must not change legacy diagnostics or exit status.
+/// Arguments are compared as raw bytes so a global option whose value is not
+/// valid UTF-8 (such as `-c<path>` or `--config=<path>`) is still skipped.
+fn external_subcommand(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.as_encoded_bytes();
+        match arg {
+            b"--verbose" => continue,
+            b"--config" => {
+                args.next();
+                continue;
+            }
+            _ if arg.starts_with(b"--config=") => continue,
+            _ if arg.starts_with(b"--") => return false,
+            [b'-', flags @ ..] if !flags.is_empty() => {
+                // A cluster of short global flags such as -v, -vc FILE or -cFILE.
+                let mut flags = flags.iter();
+                loop {
+                    match flags.next() {
+                        Some(b'v') => continue,
+                        Some(b'c') => {
+                            if flags.as_slice().is_empty() {
+                                args.next();
+                            }
+                            break;
+                        }
+                        None => break,
+                        Some(_) => return false,
+                    }
+                }
+            }
+            _ => return is_external_name(arg),
+        }
+    }
+    false
+}
+
+fn is_external_name(arg: &[u8]) -> bool {
+    matches!(
+        arg,
+        b"external-verify"
+            | b"agent-propose-external"
+            | b"agent-approval-status"
+            | b"owner-bootstrap"
+    )
+}
+
 async fn run(cli: Cli) -> Result<(), RootError> {
     match cli.command {
+        Commands::External(command) => {
+            match command.run().await {
+                Ok(value) => println!("{value}"),
+                Err(error) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok":false,"error":error.to_string()})
+                    );
+                    std::process::exit(1);
+                }
+            }
+            Ok(())
+        }
         Commands::PreviewServe => cmd_preview_serve().await,
         Commands::OwnerPreview { port } => {
             serve_owner_router(signet::authority::owner::http::preview_router(), port).await

@@ -4,6 +4,10 @@ pub trait OwnerApi: Send {
     fn origin(&self) -> &str;
     fn session(&mut self, existing: Option<&str>) -> Result<(String, Value)>;
     fn dashboard(&mut self, sid: &str, csrf: &str) -> Result<Value>;
+    /// Another page of waiting requests, after the page in the dashboard.
+    fn requests(&mut self, sid: &str, csrf: &str, before: i64) -> Result<Value>;
+    /// One waiting request with its complete review.
+    fn request(&mut self, sid: &str, csrf: &str, proposal_id: &str) -> Result<Value>;
     fn begin_enrollment(
         &mut self,
         sid: &str,
@@ -41,6 +45,12 @@ impl OwnerApi for OwnerService {
     }
     fn dashboard(&mut self, sid: &str, csrf: &str) -> Result<Value> {
         OwnerService::dashboard(self, sid, csrf)
+    }
+    fn requests(&mut self, sid: &str, csrf: &str, before: i64) -> Result<Value> {
+        OwnerService::requests(self, sid, csrf, before)
+    }
+    fn request(&mut self, sid: &str, csrf: &str, proposal_id: &str) -> Result<Value> {
+        OwnerService::request(self, sid, csrf, proposal_id)
     }
     fn begin_enrollment(
         &mut self,
@@ -116,6 +126,12 @@ impl OwnerApi for native::NativeOwnerService {
     }
     fn dashboard(&mut self, sid: &str, csrf: &str) -> Result<Value> {
         native::NativeOwnerService::dashboard(self, sid, csrf)
+    }
+    fn requests(&mut self, _sid: &str, _csrf: &str, _before: i64) -> Result<Value> {
+        reject("native rings have no request inbox")
+    }
+    fn request(&mut self, _sid: &str, _csrf: &str, _proposal_id: &str) -> Result<Value> {
+        reject("native rings have no request inbox")
     }
     fn begin_enrollment(
         &mut self,

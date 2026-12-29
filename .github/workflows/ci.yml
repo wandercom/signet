@@ -30,6 +30,37 @@ jobs:
       - name: Verify credential gate accepts test code and blocks credentials
         run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
 
+  installer:
+    name: macOS installer tests
+    needs: credentials
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install ShellCheck
+        run: |
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/shellcheck.tar.gz" https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.aarch64.tar.gz
+          echo "c014f7e5f766d68c9ce6f2cd322f8c2b7e531dc7ad7f008b30ec76b6d606a307  $RUNNER_TEMP/shellcheck.tar.gz" | shasum -a 256 --check
+          tar -xzf "$RUNNER_TEMP/shellcheck.tar.gz" -C "$RUNNER_TEMP" --strip-components 1 shellcheck-v0.12.0/shellcheck
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: shellcheck --version
+      # Runs as the unprivileged runner user. The tests use temporary fixtures
+      # and never install or start the real service.
+      - name: Installer tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          python3 -B -m unittest discover -s deployment/macos-owner-service -p 'test_*.py' -v 2>&1 | tee "$RUNNER_TEMP/installer-tests.log"
+          if grep -Eq "\.\.\. skipped|skipped=" "$RUNNER_TEMP/installer-tests.log"; then
+            echo "Installer tests must not be skipped on macOS" >&2
+            exit 1
+          fi
+
   build:
     name: Build (${{ matrix.rust }})
     needs: credentials
@@ -105,3 +136,8 @@ jobs:
         working-directory: deployment/cloud-bridge
       - run: npm test
         working-directory: deployment/cloud-bridge
+      - name: Owner inbox escapes external review text
+        run: node scripts/test_external_review.cjs
+      - name: Owner inbox shows the selected review at desktop and phone sizes
+        timeout-minutes: 3
+        run: node scripts/test_inbox_viewport.cjs

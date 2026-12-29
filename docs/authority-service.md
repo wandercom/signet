@@ -41,7 +41,7 @@ pins its complete trust configuration in the database. Agent/executor enrollment
 The separate owner app exposes passkey enrollment and revocation, with no generic signing operation.
 
 The [passkey owner approval app](owner-approval.md) now authenticates the person
-with `webauthn-rs`, displays the exact purchase or rule change, and invokes the
+with `webauthn-rs`, displays the exact purchase, rule change or external request, and invokes the
 isolated owner signer only after a fresh verified assertion. It supports one-time
 bootstrap, authenticated backup enrollment and revocation. WebAuthn does not itself
 produce arbitrary Ed25519 signatures; the app bridges that verified assertion to
@@ -58,7 +58,9 @@ remote access, merchant registration or transactions were provisioned.
 
 ## Operator bootstrap and adapters
 
-After external provisioning, the operator supplies a JSON trust configuration:
+For a new SQLite service, [owner-bootstrap](owner-approval.md#bootstrap-a-new-sqlite-owner)
+generates the keys and pinned files. An operator can also provision keys
+separately and supply a JSON trust configuration.
 
 ```json
 {
@@ -144,6 +146,162 @@ Successful request nonces are persisted. For a lost response, use a new signed
 snapshot request to inspect committed state; never turn a timeout into a fresh
 purchase intent. Failed transactions roll back their nonce and all effects.
 
+## External decisions
+
+The SQLite `propose_approval` command accepts a third action kind. The example
+uses placeholders for lowercase hex digests. The macOS installer defaults to
+`--agent-label "Local agent"` and `--issuer local-agent`. If you set `--issuer NAME`,
+use that name throughout the examples below.
+
+```json
+{
+  "method": "propose_approval",
+  "valid_for": 3600,
+  "action": {
+    "kind": "external",
+    "issuer": "local-agent",
+    "request_digest": "<64 hex characters>",
+    "document": "<64 hex characters>"
+  },
+  "documents": {"<same document digest>": "Approve this exact external request."}
+}
+```
+
+An issuer has 1–64 ASCII lowercase letters, digits or hyphens. It is an
+agent-supplied claim. The macOS installer also refuses an issuer that starts
+with a hyphen, because it passes the value as a separate argument; on the
+command line use `--issuer=-name` for such an issuer. The issuer defines the request digest. The document
+digest is SHA-256 of the supplied UTF-8 bytes, including any final newline.
+The referenced document must contain 1–8192 bytes. LF is the only allowed
+control character. Existing readable-term checks also reject whitespace-only
+text and bidirectional embedding, override and isolate controls. Other terms
+retain their 4096-byte limit and single-line requirement.
+
+The optional `valid_for` field on the signed proposal command sets the inbox
+wait in seconds from acceptance by the service. For external actions the
+range is 60–86400 inclusive and the default is 300. Purchases and rule
+changes ignore this field and retain their existing expiry limits. Each
+client may have at most 32 pending external proposals at the current policy
+revision, counted separately from its at most 32 pending purchases and rule
+changes, so a full external queue never blocks the other kinds. The owner
+inbox counts every waiting request and lists short summaries 128 at a time;
+**Show more** loads the next ones. The first page takes turns between queues,
+so it always has the newest request in each agent's external queue and in its
+other queue, whatever other agents file. The pages after it go through every
+request that was waiting when the inbox was opened, from the newest down.
+**Refresh** shows newer ones. The inbox loads the complete review of one
+request when the owner selects it, and shows no decision button until that
+review arrives. A refresh opens another request in its place only when the
+service answers that it no longer waits (HTTP 410), never because it failed to
+load. The agent CLI signs a 120-second transport request regardless of the inbox
+wait. The owner challenge and signed decision each retain their 120-second limit
+and cannot outlive the proposal.
+
+Every refresh, and every passkey step as it is sent, takes the earlier list,
+count, rules and passkeys off the owner page, so a slow or failed load shows
+none of them. Other tabs of the same browser load again after a passkey step.
+If the service doesn't confirm a sign-out, the page stays hidden in every tab
+and after a reload, until the owner signs out again or asks to see it.
+
+Reaching other tabs and lasting through a reload both need writable browser
+storage (`localStorage`). Where the browser blocks it, an unconfirmed sign-out
+hides only the page it was made on, until that page reloads, and other tabs
+change only when they are refreshed. The page stores no request data there.
+
+The existing proposal challenge binds the client, action, review, expiry and
+policy revision. Only the proposing agent can poll `approval_status`. The raw
+states for this kind are `pending`, `rejected`, `expired` (including a superseded
+pending revision) and `approved`. After fresh user verification, approval spends
+one owner nonce and stores one signed envelope in `external_approvals`, keyed
+by proposal ID in the same SQLite transaction. Normal credential counters and
+audit records still apply. No grant or execution is created. The raw
+`submit_approval` grant path rejects this kind even with a fresh owner signature.
+
+Every subsequent approved status returns the original `approval`, even after
+restart or signature expiry. The signed lifetime ends at the earlier of the
+proposal expiry and 120 seconds after signing. Polling cannot extend it.
+An expired signature fails verification even if the stored outcome is approved.
+
+### Agent and offline commands
+
+After provisioning, run from the agent's own private directory. Set
+`REQUEST_DIGEST` to the issuer's digest of a unique request, including its
+identity and exact intended effect. Set `PROPOSAL_ID` from the first JSON
+result. The request Host must match the owner service's pinned origin.
+
+```sh
+signet agent-propose-external --endpoint http://localhost:4322/api/agent \
+  --trust-config trust.json --agent-key-file agent.seed --issuer local-agent \
+  --request-digest "$REQUEST_DIGEST" --document @review.txt --valid-for 3600
+
+signet agent-approval-status --endpoint http://localhost:4322/api/agent \
+  --trust-config trust.json --agent-key-file agent.seed --issuer local-agent \
+  --request-digest "$REQUEST_DIGEST" --proposal-id "$PROPOSAL_ID"
+
+# Save only the approval object (payload and signature) to approval.json.
+signet external-verify --trust-config trust.json --approval @approval.json \
+  --issuer local-agent --request-digest "$REQUEST_DIGEST"
+```
+
+Use `-` for stdin in place of either `@FILE`. The HTTP commands use a fresh
+signed client request each time. The agent seed must be a 32-byte regular
+file, mode 0600 in a 0700 directory, without symbolic or hard links. The
+client accepts HTTPS or HTTP with an explicit port on localhost or 127.0.0.1
+and requires the exact `/api/agent` path. It disables proxies and redirects.
+
+If the service is pinned to `https://owner.example.test` but listens locally,
+use `--endpoint http://127.0.0.1:4399/api/agent --host owner.example.test`
+on both agent commands. Include the port in `--host` if it appears in the
+pinned origin, for example `--host localhost:4399` for
+`http://localhost:4399`. The override is restricted to loopback endpoints.
+Only the HTTP Host header changes. The endpoint still determines the
+connection destination. A Host mismatch produces `service refused the request
+host` without exposing the service response.
+
+Commands print one JSON object. Success gives `ok: true` and exit 0. Failure
+gives `ok: false` with an error and exit 1. Proposing returns `proposal_id`.
+Polling refuses a purchase or rule proposal in every state. For an external
+proposal it returns `state` and, only after successful verification of an approved
+response, `approval` and `verified`.
+
+To retrieve a stored approval for audit, including after its signature
+expired, add `--audit` to `agent-approval-status`. The result is marked
+`audit_only: true` and `usable_for_execution: false` and gives the proposal
+`state`. Only when `state` is `approved` does it also include `expired`,
+which says whether the signed approval's lifetime has passed, and return the
+original `approval` and its `facts`, checked at the approval's own
+`issued_at`. For a `pending`, `rejected` or `expired` proposal the result has
+no `expired` field, `approval` or `facts`. The signature, authority,
+client, issuer and request digest are still verified. It never returns
+`verified`, and an executor must never accept an audit result as
+authorization. Polling without `--audit` is unchanged and refuses an expired
+approval. The offline command opens no database
+or signer. Pass `--client-key HEX` to select a registered agent. It is required
+when the trusted configuration names multiple agents.
+
+For an audit, add `--at UNIX_SECONDS` to `external-verify` with the independently
+recorded time of use. The check requires `issued_at <= at < expires_at` and
+still enforces the maximum signed lifetime. Omitting the flag checks the
+current time. Agent status uses the current time, except with `--audit`. Historical validity
+does not prove when the issuer received or acted on the approval.
+
+The library function
+`signet::authority::verify_external_approval(&signed, owner_key, authority_id, client_key, issuer, request_digest, now)`
+uses the owner domain and original payload bytes above. It checks the exact
+external kind, scope, nonce format and lifetime, returning `nonce`, `issued_at`,
+`expires_at`, `policy_revision` and the `document` digest. Time is Unix seconds.
+A purchase or rule approval cannot verify as external.
+
+**The requesting system must enforce one-time use.** Compare the returned
+document digest with the bytes intended for review. Require an outstanding
+request with the expected issuer, authority, client key and request digest. Atomically record the
+nonce and reserve that request once before performing any effect. A stateless
+offline check cannot see later revocations, policy changes or prior use. The
+proposal ID and status string are transport metadata. Only the signed facts
+authorize an external action. Signet neither executes external actions
+nor maintains a consumption ledger for external decisions. The requesting
+system must execute the action and maintain its own consumption ledger.
+
 ## Exact grants and rule lifecycle
 
 `prepare_purchase` accepts an executor-signed quote. It reads only stored rules,
@@ -151,7 +309,7 @@ never caller-supplied policy. It returns an opaque grant identifier when the
 quote fits, or `requires_owner_approval`. The opaque grant is a stateful
 capability, **not** a new `signet.cap.v1` token or a portable offline proof.
 
-`submit_approval` verifies an owner-signed `OwnerApproval`, client/audience/time,
+For purchases and rule mutations, `submit_approval` verifies an owner-signed `OwnerApproval`, client/audience/time,
 global policy revision, exact mutation or quote, and a never-used approval nonce.
 It issues a grant with at most the remaining owner/quote lifetime. The owner nonce
 is spent at issuance, so the same approval cannot manufacture replacement grants.

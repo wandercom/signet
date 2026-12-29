@@ -5,6 +5,8 @@ pub const OWNER_DOMAIN: &str = "signet.owner-approval.v1";
 pub const CLIENT_DOMAIN: &str = "signet.authority-request.v1";
 pub const QUOTE_DOMAIN: &str = "signet.executor-quote.v1";
 pub const MAX_TTL: i64 = 300;
+/// Longest lifetime of a signed external owner decision, counted from its `issued_at`.
+pub const EXTERNAL_DECISION_TTL: i64 = 120;
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,8 +98,17 @@ pub enum Mutation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApprovedAction {
-    Purchase { quote: SignedMessage },
-    RuleMutation { mutation: Mutation },
+    External {
+        issuer: String,
+        request_digest: String,
+        document: String,
+    },
+    Purchase {
+        quote: SignedMessage,
+    },
+    RuleMutation {
+        mutation: Mutation,
+    },
 }
 
 /// A trusted owner surface signs this only after authenticating the owner and
@@ -120,6 +131,9 @@ pub enum Command {
     ProposeApproval {
         action: ApprovedAction,
         documents: std::collections::BTreeMap<String, String>,
+        /// Seconds in the external inbox only. Never extends a signed message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valid_for: Option<i64>,
     },
     ApprovalStatus {
         proposal_id: String,

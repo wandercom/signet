@@ -980,3 +980,356 @@ fn lost_approval_response_is_recoverable_without_reissuing_or_cross_client_discl
         })
         .is_err());
 }
+
+fn external(issuer: &str, request: &str, body: &str) -> Command {
+    use sha2::{Digest, Sha256};
+    let document = hex::encode(Sha256::digest(body.as_bytes()));
+    Command::ProposeApproval {
+        valid_for: None,
+        action: ApprovedAction::External {
+            issuer: issuer.into(),
+            request_digest: request.into(),
+            document: document.clone(),
+        },
+        documents: [(document, body.into())].into(),
+    }
+}
+
+#[test]
+fn external_text_and_scope_are_checked_before_proposing() {
+    let mut f = Fixture::new();
+    let digest = nonce();
+    for body in [
+        "",
+        " ",
+        "a\rb",
+        "a\tb",
+        "x\u{0080}",
+        "a\u{202e}b",
+        &"é".repeat(4097),
+    ] {
+        assert!(f.agent(external("local-agent", &digest, body)).is_err());
+    }
+    for issuer in ["", "Local-agent", "a_b", "ü", &"a".repeat(65)] {
+        assert!(f.agent(external(issuer, &digest, "terms")).is_err());
+    }
+    for invalid in ["xx", &"A".repeat(64), &"x".repeat(64)] {
+        assert!(f.agent(external("local-agent", invalid, "terms")).is_err());
+    }
+    let mut proposal = external("local-agent", &digest, "original");
+    if let Command::ProposeApproval { documents, .. } = &mut proposal {
+        *documents.values_mut().next().unwrap() = "replaced".into();
+    }
+    assert!(f.agent(proposal.clone()).is_err());
+    if let Command::ProposeApproval { documents, .. } = &mut proposal {
+        documents.clear();
+    }
+    assert!(f.agent(proposal).is_err());
+    let body = "é\nx".repeat(2048);
+    let request = request(
+        &f.config,
+        &f.agent,
+        external(&"a".repeat(64), &digest, &body),
+    );
+    let created = f.core.handle(&request).unwrap();
+    assert_eq!(created["review"]["document"], body);
+    assert!(f.core.handle(&request).is_err());
+    let status = Command::ApprovalStatus {
+        proposal_id: created["proposal_id"].as_str().unwrap().into(),
+    };
+    assert!(f
+        .core
+        .handle(&self::request(&f.config, &f.other, status.clone()))
+        .is_err());
+    assert!(f.executor(status.clone()).is_err());
+    f.limit();
+    assert_eq!(f.agent(status).unwrap()["state"], "expired");
+}
+
+#[test]
+fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
+    let mut f = Fixture::new();
+    let c = f.config.clone();
+    let client = public(&f.agent);
+    let digest = nonce();
+    let document = nonce();
+    let now = chrono::Utc::now().timestamp();
+    let approval = f.approval(ApprovedAction::External {
+        issuer: "local-agent".into(),
+        request_digest: digest.clone(),
+        document: document.clone(),
+    });
+    let check =
+        |a: &SignedMessage,
+         key: &str,
+         aid: &str,
+         agent: &str,
+         issuer: &str,
+         request: &str,
+         time: i64| { verify_external_approval(a, key, aid, agent, issuer, request, time) };
+    let verify = |a: &SignedMessage| {
+        check(
+            a,
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "local-agent",
+            &digest,
+            now + 1,
+        )
+    };
+    let facts = verify(&approval).unwrap();
+    assert_eq!(facts.document, document);
+    assert_eq!(facts.policy_revision, 0);
+    assert_eq!(facts.nonce.len(), 64);
+    for (key, aid, agent, issuer, request, time) in [
+        (
+            &client,
+            &c.authority_id,
+            &client,
+            "local-agent",
+            &digest,
+            now + 1,
+        ),
+        (
+            &c.owner_key,
+            &nonce(),
+            &client,
+            "local-agent",
+            &digest,
+            now + 1,
+        ),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &public(&f.other),
+            "local-agent",
+            &digest,
+            now + 1,
+        ),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "someone",
+            &digest,
+            now + 1,
+        ),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "local-agent",
+            &nonce(),
+            now + 1,
+        ),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "local-agent",
+            &digest,
+            facts.expires_at,
+        ),
+        (
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "local-agent",
+            &digest,
+            facts.issued_at - 1,
+        ),
+    ] {
+        assert!(check(&approval, key, aid, agent, issuer, request, time).is_err());
+    }
+    let mut claims: OwnerApproval =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&approval.payload).unwrap()).unwrap();
+    let formatted = serde_json::to_vec_pretty(&claims).unwrap();
+    let mut alternate = SignedMessage {
+        payload: URL_SAFE_NO_PAD.encode(&formatted),
+        signature: approval.signature.clone(),
+    };
+    assert!(verify(&alternate).is_err());
+    alternate.signature = hex::encode(
+        f.owner
+            .sign(&signing_bytes(OWNER_DOMAIN, &formatted))
+            .to_bytes(),
+    );
+    assert_eq!(verify(&alternate).unwrap(), facts);
+    assert!(verify(&signed(&f.owner, CLIENT_DOMAIN, &claims)).is_err());
+    claims.expires_at = claims.issued_at + MAX_TTL + 1;
+    assert!(verify(&signed(&f.owner, OWNER_DOMAIN, &claims)).is_err());
+    for action in [
+        ApprovedAction::Purchase {
+            quote: f.quote(purchase(42)),
+        },
+        ApprovedAction::RuleMutation {
+            mutation: Mutation::Add {
+                rule_id: "one".into(),
+                rule: Rule::RequireConfirmation { category: None },
+            },
+        },
+    ] {
+        assert!(verify(&f.approval(action)).is_err());
+    }
+    // Even a fresh owner signature whose nonce has never been seen cannot mint a grant.
+    assert!(f.agent(Command::SubmitApproval { approval }).is_err());
+    assert!(f
+        .agent(Command::SubmittedApprovalStatus {
+            owner_nonce: facts.nonce
+        })
+        .is_err());
+}
+
+#[test]
+fn external_wait_is_bounded_by_the_service_and_defaults_to_five_minutes() {
+    let mut f = Fixture::new();
+    for ttl in [None, Some(59), Some(60), Some(86400), Some(86401)] {
+        let mut cmd = external("local-agent", &nonce(), "Read this");
+        if let Command::ProposeApproval { valid_for, .. } = &mut cmd {
+            *valid_for = ttl;
+        }
+        let start = chrono::Utc::now().timestamp();
+        let result = f.agent(cmd);
+        let seconds = ttl.unwrap_or(300);
+        if (60..=86400).contains(&seconds) {
+            let expires = result.unwrap()["expires_at"].as_i64().unwrap();
+            assert!((start..=chrono::Utc::now().timestamp()).contains(&(expires - seconds)));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+fn purchase_and_rule_ignore_external_wait() {
+    use sha2::{Digest, Sha256};
+    let mut f = Fixture::new();
+    let hash = hex::encode(Sha256::digest("terms"));
+    let p = Purchase {
+        requirements_digest: hash.clone(),
+        terms_digest: hash.clone(),
+        fulfillment_digest: hash.clone(),
+        ..purchase(100)
+    };
+    let quote = f.quote(p);
+    let claims: Quote =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&quote.payload).unwrap()).unwrap();
+    let result = f
+        .agent(Command::ProposeApproval {
+            action: ApprovedAction::Purchase { quote },
+            documents: [(hash, "terms".into())].into(),
+            valid_for: Some(60),
+        })
+        .unwrap();
+    assert_eq!(result["expires_at"], claims.expires_at);
+    let start = chrono::Utc::now().timestamp();
+    let rule = f
+        .agent(Command::ProposeApproval {
+            action: ApprovedAction::RuleMutation {
+                mutation: Mutation::Add {
+                    rule_id: nonce(),
+                    rule: Rule::RequireConfirmation { category: None },
+                },
+            },
+            documents: Default::default(),
+            valid_for: Some(86400),
+        })
+        .unwrap();
+    assert!((start..=chrono::Utc::now().timestamp())
+        .contains(&(rule["expires_at"].as_i64().unwrap() - MAX_TTL)));
+}
+
+#[test]
+fn offline_verifier_enforces_the_external_decision_limit() {
+    let f = Fixture::new();
+    let c = f.config.clone();
+    let client = public(&f.agent);
+    let digest = nonce();
+    let approval = f.approval(ApprovedAction::External {
+        issuer: "local-agent".into(),
+        request_digest: digest.clone(),
+        document: nonce(),
+    });
+    let mut claims: OwnerApproval =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&approval.payload).unwrap()).unwrap();
+    let issued = claims.issued_at;
+    for (lifetime, accepted) in [
+        (EXTERNAL_DECISION_TTL, true),
+        (EXTERNAL_DECISION_TTL + 1, false),
+        (MAX_TTL, false),
+    ] {
+        claims.expires_at = issued + lifetime;
+        let result = verify_external_approval(
+            &signed(&f.owner, OWNER_DOMAIN, &claims),
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "local-agent",
+            &digest,
+            issued + 1,
+        );
+        assert_eq!(result.is_ok(), accepted, "lifetime {lifetime}");
+    }
+}
+
+#[test]
+fn invalidated_proposals_do_not_occupy_the_pending_quota() {
+    let mut f = Fixture::new();
+    for _ in 0..32 {
+        f.agent(external("local-agent", &nonce(), "Read this"))
+            .unwrap();
+    }
+    assert!(f
+        .agent(external("local-agent", &nonce(), "Read this"))
+        .is_err());
+    // Advancing the policy revision invalidates every pending proposal.
+    f.limit();
+    for _ in 0..32 {
+        f.agent(external("local-agent", &nonce(), "Read this"))
+            .unwrap();
+    }
+    assert!(f
+        .agent(external("local-agent", &nonce(), "Read this"))
+        .is_err());
+}
+
+#[test]
+fn external_proposals_cannot_block_purchases_or_rule_changes() {
+    let mut f = Fixture::new();
+    let rule = || Command::ProposeApproval {
+        action: ApprovedAction::RuleMutation {
+            mutation: Mutation::Add {
+                rule_id: nonce(),
+                rule: Rule::RequireConfirmation { category: None },
+            },
+        },
+        documents: Default::default(),
+        valid_for: None,
+    };
+    for _ in 0..32 {
+        f.agent(external("local-agent", &nonce(), "Read this"))
+            .unwrap();
+    }
+    assert!(f
+        .agent(external("local-agent", &nonce(), "Read this"))
+        .is_err());
+    // A full external queue leaves the other kinds their own limit.
+    for _ in 0..32 {
+        f.agent(rule()).unwrap();
+    }
+    assert!(f.agent(rule()).is_err());
+    assert!(f
+        .agent(external("local-agent", &nonce(), "Read this"))
+        .is_err());
+
+    // And the other way round: a full queue of rule changes leaves external
+    // proposals their own limit.
+    let mut f = Fixture::new();
+    for _ in 0..32 {
+        f.agent(rule()).unwrap();
+    }
+    assert!(f.agent(rule()).is_err());
+    f.agent(external("local-agent", &nonce(), "Read this"))
+        .unwrap();
+}

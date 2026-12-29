@@ -3,9 +3,17 @@ const previewMode = document.body.dataset.preview === 'true';
 const app = document.getElementById('app');
 const errorBox = document.getElementById('error');
 const notice = document.getElementById('notice');
-let session = {}, data = {}, view = 'inbox', selected = null, busy = false, revokeTarget = null;
+let session = {}, data = {}, view = 'inbox', selected = null, detail = null, opening = false, ended = false, busy = false, revokeTarget = null;
 let noticeTimer;
 let nativeChallenge=null;
+// An unconfirmed sign-out hides everything here, in this browser's other tabs and after a
+// reload, until the owner signs out again or asks to see it.
+const HIDDEN='signet-hidden', CHANGED='signet-changed';
+let hiddenHere=null, outdated=false; // hiddenHere stands in where the browser stores nothing.
+const stamp=()=>`${Date.now()} ${Math.random()}`;
+function remember(key,value) {try {value===null ? localStorage.removeItem(key) : localStorage.setItem(key,value); return true;} catch {return false;}}
+function hide(on) {const value=on?stamp():null; hiddenHere=remember(HIDDEN,value)?null:value;}
+function hidden() {try {return hiddenHere || localStorage.getItem(HIDDEN);} catch {return null;}}
 let ringDemo = {rings:[], assets:[], rules:[], assignments:[]};
 const h = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const short = value => `${String(value).slice(0,8)}…${String(value).slice(-4)}`;
@@ -23,9 +31,20 @@ function failure(error) {
 }
 async function api(path, body) {
   const response=await fetch(path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',headers:body===undefined?{}:{'Content-Type':'application/json','X-Signet-CSRF':session.csrf},body:body===undefined?undefined:JSON.stringify(body)});
-  const result=await response.json();
-  if(!response.ok) throw new Error(result.error || 'The request could not be completed. Nothing new was approved.');
+  const result=await response.json().catch(()=>null);
+  if(!response.ok || !result) {
+    const error=new Error(result?.error || 'The answer from the service didn’t arrive. Check what is waiting before you try again.');
+    error.gone=response.status===410; // This request no longer waits.
+    throw error;
+  }
   return result;
+}
+// Finish a passkey step. It may have changed what waits, the rules or the sign-in, even
+// if its answer is lost, so nothing from before stays while it is sent, and this browser's
+// other tabs load again too. Every caller loads the page again afterwards.
+async function finish(path, body) {
+  takeDown();
+  try {return await api(path,body);} finally {remember(CHANGED,stamp());}
 }
 function from64(value) {return Uint8Array.from(atob(value.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));}
 function to64(value) {return btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
@@ -44,21 +63,123 @@ function credentialJSON(credential, registration) {
 }
 async function registerPasskey(challenge) {
   const credential=await navigator.credentials.create(options(challenge.options,true));
-  return api('/api/enroll/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,true)});
+  return finish('/api/enroll/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,true)});
 }
 async function authenticate(intent) {
   if(!window.PublicKeyCredential || !navigator.credentials) throw new Error('This browser cannot use passkeys here. Open the trusted Signet address in a supported browser.');
   const challenge=await api('/api/auth/begin',intent);
   const credential=await navigator.credentials.get(options(challenge.options,false));
-  const result=await api('/api/auth/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,false)});
+  const result=await finish('/api/auth/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,false)});
   if(result.ceremony==='registration') return registerPasskey(result);
   return result;
 }
-async function refresh() {
-  if(!previewMode) {session=await api('/api/session');if(session.authenticated) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}}
-  if(!data.requests?.some(p=>p.proposal_id===selected)) selected=data.requests?.[0]?.proposal_id || null;
-  render();
+// Everything on the page came from an earlier answer. Take it all down, so that only what
+// the service says now comes back. A request that was open stays selected.
+function takeDown() {
+  data={}; detail=null; ended=false; revokeTarget=null; nativeChallenge=null; opening=true;
+  if(session.authenticated) render();
 }
+async function refresh({firstEnrollment=false}={}) {
+  if(!previewMode) {
+    outdated=false; takeDown();
+    const before=hidden();
+    try {
+      session=await api('/api/session');
+      // Signed out, so nothing is left to hide, unless another tab hid it while this one asked.
+      if(!session.authenticated) {if(hidden()===before) hide(false);}
+      else if(!hidden()) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}
+    } catch(error) {
+      opening=false;
+      if(session.authenticated) render(); else app.innerHTML=notLoaded;
+      throw error;
+    }
+    opening=false;
+    if(session.authenticated && !data.requests) {render(); return;}
+  }
+  if(!session.authenticated) {render(); return;}
+  const kept=selected, first=()=>data.requests[0]?.proposal_id || null;
+  const listed=()=>data.requests.some(p=>p.proposal_id===selected);
+  if(!selected || (previewMode && !listed())) selected=first();
+  try {
+    try {await openSelected();} catch(error) {
+      // Only the answer that it ended lets another request take its place. After
+      // any other failure it stays selected, and Refresh tries it again.
+      if(!error.gone) throw error;
+      if(listed()) {data.requests=data.requests.filter(p=>p.proposal_id!==selected); data.waiting--;}
+      selected=first();
+      if(kept) toast('The request you had open no longer waits.');
+      await openSelected();
+    }
+    // It can wait further down than the first page.
+    if(detail && !listed()) data.requests.push(detail);
+  } finally {
+    render(firstEnrollment);
+    if(kept && kept!==selected) revealReview();
+  }
+}
+// Do a passkey step. If it is refused or its answer is lost, it may still have taken effect,
+// so load everything again. A passkey check cancelled before anything was sent changed nothing.
+async function act(step) {
+  try {return await step();} catch(error) {
+    if(error?.name!=='NotAllowedError' || opening) await refresh().catch(()=>{});
+    throw error;
+  }
+}
+// Take everything private off the page at once, and keep it off until the service confirms.
+async function signOut() {
+  const before=session;
+  hide(true);
+  const left=api('/api/logout',{});
+  session={enrolled:true}; data={}; selected=detail=revokeTarget=nativeChallenge=null; view='inbox'; render();
+  app.innerHTML='<p class="loading">Signing out…</p>';
+  try {await left;} catch {
+    session=await api('/api/session').catch(()=>before);
+    if(session.authenticated) {
+      render(); document.getElementById('sign-out-again')?.focus();
+      throw new Error('The service didn’t confirm that you’re signed out.');
+    }
+  }
+  // Shows the sign-in page once the service says that no one is signed in. The other tabs
+  // ask after this one, because each question without a sign-in starts a new session.
+  try {await refresh();} finally {remember(CHANGED,stamp());}
+}
+// Another tab changed something, or the browser brought back an old copy of this page.
+function recheck() {
+  if(previewMode) return;
+  outdated=true; app.innerHTML=loading;
+  if(!busy) run(refresh);
+}
+// The list holds summaries. Load the complete review of the selected request only.
+// Until it arrives, no other request and no decision button stays on the page.
+async function openSelected() {
+  detail=null; ended=false;
+  if(!selected || !session.authenticated) return;
+  if(previewMode) {detail=data.requests.find(p=>p.proposal_id===selected); return;}
+  opening=true;
+  try {render(); detail=await api('/api/request',{proposal_id:selected});}
+  catch(error) {ended=error.gone; throw error;} finally {opening=false;}
+}
+// The review sits at the top of the page, far above a row deep in a long list. After
+// a decision, the next request opens from its start, not at its buttons.
+function revealReview() {
+  const title=document.getElementById('review-title');
+  if(!title) return;
+  title.focus({preventScroll:true});
+  const {top}=title.getBoundingClientRect();
+  if(top<0 || top>window.innerHeight/2) (title.closest('.review') || title).scrollIntoView({block:'start',behavior:'instant'});
+}
+async function showMore() {
+  const known=new Set(data.requests.map(p=>p.proposal_id));
+  let added=[];
+  while(data.next && !added.length) {
+    const page=await api('/api/requests',{before:data.next});
+    if(page.policy_revision!==data.policy_revision) return refresh();
+    added=page.requests.filter(p=>!known.has(p.proposal_id));
+    data.requests.push(...added); data.waiting=page.waiting; data.next=page.next;
+  }
+  render(); focusRequest(added[0]?.proposal_id || selected);
+}
+function focusRequest(id) {[...document.querySelectorAll('[data-action="select"]')].find(b=>b.dataset.id===id)?.focus();}
 function summary(rule) {
   if(!rule) return '<p class="rule-title">No rule</p><p class="rule-text">No standing permission is added.</p>';
   if(rule.kind==='spend_limit') return `<p class="rule-title">Up to ${h(money(rule.currency,rule.total_minor ?? rule.max_total_minor))}</p><p class="rule-text">${h(rule.merchant)} · Per purchase</p>${rule.requirements?`<p class="rule-text">${h(rule.requirements)}</p>`:'<p class="rule-text">Full conditions are unavailable here. A change needs their exact readable text.</p>'}`;
@@ -66,25 +187,36 @@ function summary(rule) {
   if(rule.kind==='reorder') return `<p class="rule-title">The same order, at the same price or less.</p><p class="rule-text">${rule.baseline ? h(rule.baseline.item)+' · '+h(money(rule.baseline.currency,rule.baseline.total_minor)) : 'Based on your approved completed receipt.'}</p><p class="rule-text">${h(rule.meaning || "This separate allowance may exceed a general spending limit. Confirmation rules still apply.")}</p>${rule.baseline ? facts(rule.baseline) : '<p class="rule-text">Full receipt details are unavailable here.</p>'}`;
   return '<p class="rule-text">Exact permission shown in the request details.</p>';
 }
-const kindLabel = kind => ({purchase:'One-time purchase',rule_add:'New rule',rule_edit:'Rule change',rule_remove:'Remove a rule',grant_revoke:'Revoke permission'}[kind] || 'Your approval');
+const kindLabel = kind => ({external:'External action',purchase:'One-time purchase',rule_add:'New rule',rule_edit:'Rule change',rule_remove:'Remove a rule',grant_revoke:'Revoke permission'}[kind] || 'Your approval');
 function requestTitle(p) {return p.review.kind==='purchase' ? p.review.title : p.review.after?.kind==='require_confirmation' ? 'Always confirm '+(p.review.after.category || 'purchases') : p.review.title;}
 function facts(p) {
   return `<dl class="facts"><div><dt>Merchant</dt><dd>${h(p.merchant)}</dd></div><div><dt>Quantity</dt><dd>${h(p.quantity)}</dd></div><div><dt>Exact item</dt><dd>${h(p.item_id || p.item)}</dd></div><div><dt>Category</dt><dd>${h(p.category || 'As specified in the request')}</dd></div><div class="wide"><dt>Your requirements</dt><dd>${h(p.requirements)}</dd></div><div class="wide"><dt>Purchase terms</dt><dd>${h(p.terms)}</dd></div><div class="wide"><dt>Delivery</dt><dd>${h(p.fulfillment)}</dd></div></dl>`;
 }
 function reviewCard(p) {
   const r=p.review;
-  const content=r.kind==='purchase'
+  const content=r.kind==='external'
+    ? `<dl class="facts">
+        <div class="wide"><dt>Issuer claimed by this agent</dt><dd>${h(r.issuer)}</dd></div>
+        <div class="wide"><dt>Request from the agent</dt><dd class="external-text">${h(r.document)}</dd></div>
+        <div class="wide"><dt>Request digest</dt><dd><details><summary>${h(short(r.request_digest))} · Show full digest</summary><code>${h(r.request_digest)}</code></details></dd></div>
+        <div class="wide"><dt>Expires</dt><dd>${h(new Date(p.expires_at*1000).toLocaleString())}</dd></div>
+      </dl>`
+    : r.kind==='purchase'
     ? `<div class="price">${h(money(r.purchase.currency,r.purchase.total_minor))}</div><p class="price-note">Total, including required charges</p>${facts(r.purchase)}`
     : r.kind==='grant_revoke'
       ? `<p class="rule-version">Permission ${h(short(r.grant_id))}</p><p>${h(r.target.item || 'The exact pending permission')}</p>${r.target.merchant ? `<p class="rule-title">${h(money(r.target.currency,r.target.total_minor))}</p>${facts(r.target)}` : `<details><summary>Exact permission being revoked</summary><pre>${h(JSON.stringify(r.target,null,2))}</pre></details>`}`
       : `<div class="before-after"><div class="change-card"><p class="label">Right now</p>${summary(r.before)}</div><div class="change-card after"><p class="label">After your approval</p>${summary(r.after)}</div></div><p class="rule-version">Rule: ${h(r.rule_id)}${r.expected_version ? ' · Current version '+h(r.expected_version) : ' · New addition'}</p>`;
-  return `<article class="review" aria-labelledby="review-title"><div class="review-top"><span class="tag">${h(kindLabel(r.kind))}</span><span class="expiry" id="expiry"></span></div><h2 id="review-title" tabindex="-1">${h(r.title)}</h2><p class="agent-line">Requested by ${h(p.agent_label)} · <span title="Registered agent fingerprint">${h(short(p.client_key))}</span></p>${content}<div class="unchanged"><strong>${r.kind==='purchase'?'Just this purchase.':'One exact change.'}</strong>${h(r.effect)}</div><div class="actions"><button type="button" class="primary" data-action="approve" data-id="${h(p.proposal_id)}">${previewMode?'Preview approval':'Approve with passkey'} <span aria-hidden="true">↗</span></button><button type="button" class="secondary" data-action="reject" data-id="${h(p.proposal_id)}">Not now</button></div><p class="passkey-note">${previewMode?'Preview only. No passkey is used and nothing is purchased.':'Your device will ask you to verify. It may use a fingerprint, face, PIN or another authenticator. Signing authority stays with Signet.'}</p></article>`;
+  return `<article class="review" aria-labelledby="review-title"><div class="review-top"><span class="tag">${h(kindLabel(r.kind))}</span><span class="expiry" id="expiry"></span></div><h2 id="review-title" tabindex="-1">${h(r.title)}</h2><p class="agent-line">Requested by ${h(p.agent_label)} · <span title="Registered agent fingerprint">${h(short(p.client_key))}</span></p>${content}<div class="unchanged"><strong>${r.kind==='purchase'?'Just this purchase.':r.kind==='external'?'Signed external approval.':'One exact change.'}</strong>${h(r.effect)}</div><div class="actions"><button type="button" class="primary" data-action="approve" data-id="${h(p.proposal_id)}">${previewMode?'Preview approval':'Approve with passkey'} <span aria-hidden="true">↗</span></button><button type="button" class="secondary" data-action="reject" data-id="${h(p.proposal_id)}"> ${r.kind==='external'?'Decline':'Not now'}</button></div><p class="passkey-note">${previewMode?'Preview only. No passkey is used and nothing is purchased.':'Your device will ask you to verify. It may use a fingerprint, face, PIN or another authenticator. Signing authority stays with Signet.'}</p></article>`;
 }
 function inbox() {
   if(!data.requests.length) return '<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p></section>';
-  const p=data.requests.find(p=>p.proposal_id===selected) || data.requests[0];
-  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${data.requests.length}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===p.proposal_id}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div><p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.</p></aside>${reviewCard(p)}</div>`;
+  const waiting=waitingCount();
+  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waiting}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${detail?reviewCard(detail):opening?'<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>':ended?'<section class="empty"><h2>This request no longer waits.</h2><p>Refresh to see what is waiting now.</p></section>':'<section class="empty"><h2>No request is open.</h2><p>Something didn’t load. Refresh to try again.</p></section>'}</div>`;
 }
+const loading='<section class="empty" aria-busy="true"><h2>Checking what is waiting…</h2></section>';
+const notLoaded='<section class="empty"><h2>Your Signet didn’t load.</h2><p>Try again in a moment.</p><button type="button" class="secondary" data-action="refresh">Try again</button></section>';
+const stillHidden='<section class="empty"><h2>You may still be signed in.</h2><p>Your requests stay hidden in this browser.</p><div class="actions"><button type="button" class="primary" id="sign-out-again" data-action="sign-out">Sign out again</button><button type="button" class="secondary" data-action="show">Show my requests</button></div></section>';
+const waitingCount = () => data.waiting ?? data.requests.length;
 function rules() {
   if(!data.rules.length) return '<section class="empty"><h2>A clear place to start.</h2><p>No standing rules yet. Your agent can propose one, and you decide exactly what changes.</p></section>';
   return `<div class="collection">${data.rules.map(r=>`<article class="tile"><p class="rule-version">${h(r.id)} · Version ${h(r.version)}</p>${summary(r.review || r.rule)}<p>Changes need a separate, exact approval. A one-time purchase never rewrites this rule.</p></article>`).join('')}</div>`;
@@ -96,25 +228,38 @@ function authenticationScreen() {
   const enrolled=session.enrolled;
   return `<div class="auth-layout"><div class="auth-story"><p class="eyebrow">Personal authority, simply</p><h1>Your AI.<br>Your call.</h1><p>A purchase worth making. A rule worth changing. Give the exact yes you mean, with your passkey.</p></div><section class="auth-panel"><div class="auth-seal" aria-hidden="true">S</div><h2>${enrolled?'Welcome back.':'Make this Signet yours.'}</h2><p>${enrolled?'Your passkey opens your private approval space. Signing in does not approve any requests.':'Use your private, one-time setup invitation to enroll your first passkey. Your agent cannot enroll it for you.'}</p>${enrolled?'<button type="button" class="primary" data-action="login">Continue with passkey ↗</button>':'<form id="enroll" class="form"><label for="invite">Private setup invitation</label><input id="invite" name="token" type="password" autocomplete="off" required><label for="first-label">Name this passkey</label><input id="first-label" name="label" maxlength="60" placeholder="For example, my phone" required><button type="submit" class="primary">Create my passkey ↗</button></form>'}<p class="passkey-note">Your device may use biometrics, a PIN, or another authenticator. No password is shared with your agent.</p><details class="auth-recovery"><summary>Having trouble with your passkey?</summary><p>Try another enrolled passkey. If none is available, approvals remain locked; your agent cannot bypass this step. Do not reset or restore the authority ledger without a reviewed recovery process.</p></details></section></div>`;
 }
-function render() {
-  app.setAttribute('aria-busy','false');
-  document.getElementById('sign-out').hidden=!session.authenticated || previewMode;
+function render(firstEnrollment=false) {
+  app.setAttribute('aria-busy',String(busy||opening));
+  const away=!previewMode && session.authenticated && Boolean(hidden());
+  document.getElementById('sign-out').hidden=!session.authenticated || previewMode || away;
   document.getElementById('account-name').textContent=session.authenticated?'Your Signet':'Your private approval space';
+  if(outdated){app.innerHTML=loading;return;}
   if(!session.authenticated){app.innerHTML=authenticationScreen();return;}
-  app.innerHTML=`<section class="intro"><div><p class="eyebrow">Your personal approval space</p><h1>Your call.</h1><p>Your agent can suggest. You decide what happens next.</p></div><div class="trust-note"><span class="trust-icon" aria-hidden="true">⌁</span><span>Every yes is specific.<br>Your passkey keeps it yours.</span></div></section><nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you <span class="count">${data.requests.length}</span></button>${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():passkeys()}`;
+  if(away){app.innerHTML=stillHidden;return;}
+  const needsBackup=firstEnrollment && !data.native_rings && data.passkeys?.length===1;
+  const intro=needsBackup
+    ? `<section class="intro"><div>
+        <p class="eyebrow">First passkey enrolled</p>
+        <h1 id="backup-warning" tabindex="-1">Protect your access.</h1>
+        <p>If you lose access to your only passkey, you’ll be locked out permanently. There’s no reset. Add a backup on a different device or security key now.</p>
+        <div class="actions"><button class="primary" data-action="view" data-view="passkeys">Add a backup passkey</button></div>
+      </div></section>`
+    : `<section class="intro"><div><p class="eyebrow">Your personal approval space</p><h1>Your call.</h1><p>Your agent can suggest. You decide what happens next.</p></div><div class="trust-note"><span class="trust-icon" aria-hidden="true">⌁</span><span>Every yes is specific.<br>Your passkey keeps it yours.</span></div></section>`;
+  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you${data.requests?` <span class="count">${waitingCount()}</span>`:''}</button>${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${!data.requests?(opening?loading:notLoaded):view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():passkeys()}`;
   tick();
+  if(needsBackup)document.getElementById('backup-warning')?.focus();
 }
-function tick(){if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=data.requests?.find(p=>p.proposal_id===selected);const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(Date.now()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"]'))button.disabled=remaining<=0||busy;}
+function tick(){if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(Date.now()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"]'))button.disabled=remaining<=0||busy;}
 function resetPreview(){
   ringDemo={rings:[{id:'zero',name:'Zero permissions',asset:null,rule:null}],assets:[],rules:[],assignments:[]};
-  session={authenticated:true,enrolled:true};view='inbox';selected='lamp';revokeTarget=null;
+  session={authenticated:true,enrolled:true};view='inbox';selected='lamp';detail=null;revokeTarget=null;
   const expires_at=Math.floor(Date.now()/1000)+300;
   const agent={agent_label:'Your personal agent',client_key:'fictional-preview-agent',expires_at};
   data={display_name:'Your account',policy_revision:4,passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
     {...agent,proposal_id:'lamp',review:{kind:'purchase',title:'The desk lamp you picked.',purchase:{merchant:'amazon.com',currency:'USD',total_minor:'7500',quantity:1,item:'Desk lamp',item_id:'Preview lamp · warm white',category:'home',requirements:'Warm light, dimmable, and the size you chose.',terms:'One purchase. No subscription or paid add-ons.',fulfillment:'Standard delivery to your approved address.'},effect:'Approve this lamp at this total, just once. Your Amazon spending limit stays USD 50.00.'}},
     {...agent,proposal_id:'electronics',review:{kind:'rule_add',title:'Ask before buying electronics.',rule_id:'electronics-confirm',before:null,after:{kind:'require_confirmation',category:'electronics'},effect:'Add this exact rule once. This does not approve a purchase.'}},
     {...agent,proposal_id:'limit',review:{kind:'rule_edit',title:'A little more room for essentials.',rule_id:'amazon-limit',expected_version:1,before:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'},after:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'8000',requirements:'Household essentials matching the item, size and delivery you chose.'},effect:'Change this one limit from USD 50.00 to USD 80.00. Other rules stay in place.'}}
-  ]};render();errorBox.hidden=true;
+  ]};detail=data.requests[0];render();errorBox.hidden=true;
 }
 async function perform(intent) {
   if(previewMode) {
@@ -128,31 +273,33 @@ async function perform(intent) {
       }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased.');}
     }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});data.requests=[];toast('Backup shown in the preview. No real credential was created.');}
     else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
-  }else{const result=await authenticate(intent);toast(result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.');}
+  }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose==='reject')selected=null;toast(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.');}
   await refresh();
 }
-async function run(work){if(busy)return;busy=true;errorBox.hidden=true;app.setAttribute('aria-busy','true');app.classList.add('is-busy');try{await work();}catch(error){failure(error);}finally{busy=false;app.classList.remove('is-busy');app.setAttribute('aria-busy','false');tick();}}
+async function run(work){if(busy)return;busy=true;errorBox.hidden=true;app.setAttribute('aria-busy','true');app.classList.add('is-busy');try{await work();}catch(error){failure(error);}finally{busy=false;app.classList.remove('is-busy');app.setAttribute('aria-busy','false');tick();}if(outdated)run(refresh);}
 app.addEventListener('click',event=>{const button=event.target.closest('button[data-action]');if(!button||busy)return;const action=button.dataset.action;
   if(action==='native-cancel'){nativeChallenge=null;render();return;}
   if(action==='native-revoke'){run(()=>nativeStage({operation:'revoke',permission_id:button.dataset.id}));return;}
-  if(action==='native-confirm'){run(async()=>{const challenge=nativeChallenge;if(!challenge||challenge.expires_at<=Date.now()/1000)throw new Error('Review expired. Start again.');const credential=await navigator.credentials.get(options(challenge.options,false));await api('/api/auth/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,false)});nativeChallenge=null;await refresh();toast('Exact change committed. No provider action was executed.');});return;}
+  if(action==='native-confirm'){run(async()=>{const challenge=nativeChallenge;if(!challenge||challenge.expires_at<=Date.now()/1000)throw new Error('Review expired. Start again.');await act(async()=>{const credential=await navigator.credentials.get(options(challenge.options,false));await finish('/api/auth/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,false)});});toast('Exact change committed. No provider action was executed.');await refresh();});return;}
   if(action==='ring-examples'){loadRingExamples();render();return;}
   if(action==='ring-freeze'){const a=ringDemo.assignments.find(a=>a.id===button.dataset.id);if(a)a.state='zero';render();toast('Returned this worker to zero permissions in the preview. Started actions need reconciliation.');return;}
   if(action==='view'){view=button.dataset.view;render();[...document.querySelectorAll('[data-view]')].find(b=>b.dataset.view===view)?.focus();return;}
-  if(action==='select'){selected=button.dataset.id;render();document.getElementById('review-title')?.focus({preventScroll:true});return;}
+  if(action==='select'){run(async()=>{selected=button.dataset.id;try{const opened=openSelected();revealReview();await opened;}catch(error){if(!error.gone)throw error;await refresh();}finally{render();if(detail)revealReview();else focusRequest(selected);}});return;}
   if(action==='revoke-review'){revokeTarget=button.dataset.id;render();return;}
   if(action==='cancel-revoke'){revokeTarget=null;render();return;}
-  run(async()=>{if(action==='refresh')await refresh();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject')await perform({purpose:action,proposal_id:button.dataset.id});else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
+  run(async()=>{if(action==='refresh'||action==='show'){if(action==='show')hide(false);await refresh();if(document.activeElement===document.body)document.querySelector('.refresh')?.focus({preventScroll:true});}else if(action==='sign-out')await signOut();else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject'){await perform({purpose:action,proposal_id:button.dataset.id});revealReview();}else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
 });
 app.addEventListener('submit',event=>{event.preventDefault();const form=event.target;if(!form.reportValidity())return;const values=new FormData(form);run(async()=>{
   if(form.id.startsWith('native-')){await nativeForm(form.id,values);return;}
   if(form.id.startsWith('ring-')){saveRingPreview(form.id,values);render();return;}
   if(form.id==='add-passkey')await perform({purpose:'add_passkey',label:String(values.get('label'))});
-  if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await registerPasskey(challenge);toast('Your passkey is enrolled. Add a backup when you’re ready.');await refresh();}
+  if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await act(()=>registerPasskey(challenge));await refresh({firstEnrollment:true});if(data.native_rings)toast('Your passkey is enrolled. Add a backup when you’re ready.');}
 });});
-document.getElementById('sign-out').addEventListener('click',()=>run(async()=>{await api('/api/logout',{});session={};data={};await refresh();}));
+document.getElementById('sign-out').addEventListener('click',()=>run(signOut));
 document.getElementById('reset-preview').addEventListener('click',resetPreview);
-if(previewMode){document.getElementById('preview-banner').hidden=false;resetPreview();}else{refresh().catch(failure);}
+if(previewMode){document.getElementById('preview-banner').hidden=false;resetPreview();}else{run(refresh);}
+window.addEventListener('storage',event=>{if(event.key===HIDDEN||event.key===CHANGED||event.key===null)recheck();});
+window.addEventListener('pageshow',event=>{if(event.persisted)recheck();});
 setInterval(tick,1000);
 
 function loadRingExamples(){

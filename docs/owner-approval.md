@@ -33,7 +33,7 @@ The live owner app uses the same assets with real authenticated endpoints instea
 
 ## What the person approves
 
-The inbox separates a one-time purchase from a rule addition, edit or removal.
+The SQLite inbox distinguishes external actions, one-time purchases and rule changes.
 Purchase review shows the executor-signed merchant, item, quantity, currency, total,
 requirements, terms and fulfillment. Rule review shows exact before/after values
 and current version. Every action requests fresh passkey user verification; signing
@@ -57,7 +57,27 @@ and review, owner session, credential epoch, revision and expiry. After verifica
 - A purchase gets one short-lived exact grant. No merchant purchase happens here.
   The separate authenticated executor must reserve and perform it under the core's
   idempotency and reconciliation contract.
+- An external approval gives the requesting agent a signed decision for another
+  system. Signet issues no grant, changes no rule and performs no external action.
 - A decline marks only that proposal rejected, after fresh verification.
+
+### Reviewing an external request
+
+Check the operator's agent label and registered key fingerprint first. The issuer
+name (for example, `local-agent`) and readable text are claims made by that agent.
+Signet displays the document as plain text, preserving spaces and line breaks.
+Expand **Request digest** to compare the full value with the requesting system.
+The inbox shows the actual expiry. The agent can set an external request's
+wait with `--valid-for SECONDS`, from one minute to one day, with five minutes
+as the default. The signed decision still lasts at most two minutes.
+Check the expiry before choosing **Approve with passkey** or **Decline**. Both
+choices need a new verified assertion. If the proposal expires, its revision
+changes or a credential is added or revoked, the pending review cannot finish.
+
+The issuer decides what the request digest means. Signet binds the document
+hash and the digest separately. It cannot tell whether the description matches
+the requested effect. See [external decisions](authority-service.md#external-decisions)
+for verification and replay handling.
 
 ## Authentication and isolated signing
 
@@ -91,6 +111,10 @@ hash is stored in `OwnerConfig`; it expires within 15 minutes of first setup. Th
 first registration needs that invitation and WebAuthn user verification. The
 initialized flag is durable, so removing every credential cannot reopen bootstrap.
 
+After first enrollment the SQLite page warns that losing access to your only
+passkey will lock you out permanently. Choose **Add a backup passkey** to open
+the Passkeys tab. Use a different device or a separate security key.
+
 Add a backup by first verifying an existing passkey, then completing a separate,
 bound registration ceremony. Up to eight active passkeys are supported. Revoking
 a key requires a different enrolled passkey; the last key cannot be removed.
@@ -112,7 +136,42 @@ outstanding work remains an operational gate. Agent/executor key rotation and
 owner-signing-key rotation are not exposed by this app. Do not reset the database
 to recover access: doing so can resurrect old authority or lose execution records.
 
-## Operator configuration (not automatic provisioning)
+## Bootstrap a new SQLite owner
+
+For local development, choose a new directory under a private parent and run
+this from a terminal whose output is private. Use the same localhost port for
+the service, browser and agent.
+
+```sh
+signet owner-bootstrap --dir ./service --rp-id localhost \
+  --origin http://localhost:4322 --display-name 'Test owner' --agent-label 'Local agent'
+signet owner-serve --database ./service/authority.sqlite \
+  --trust-config ./service/trust.json --owner-config ./service/owner.json \
+  --owner-key-file ./service/owner.seed --port 4322
+```
+
+Bootstrap refuses an existing directory. It creates a 0700 directory with
+0600 files `owner.seed`, `executor.seed`, `agent.seed`, `trust.json`, `owner.json`
+and `authority.sqlite`. It initializes and pins both configurations. The single
+JSON response contains the one-time `invitation` and Unix `expires_at`, 15
+minutes after creation. Deliver the invitation privately and enter it on the
+trusted enrollment page. Only its hash is stored. Do not log the output.
+Bootstrap checks the origin, relying-party ID and labels before it creates
+anything, so a rejected configuration, such as an origin that is not an exact
+HTTPS origin, leaves no files and you can retry at the same path. If a later
+step fails, bootstrap removes the directory it created. A bootstrap interrupted by a crash
+or signal can still leave a partial directory. Inspect it before starting
+again in a fresh directory.
+
+For real use the directory belongs under a separate service account. Provision
+the agent and executor seeds privately to their respective accounts and keep
+the owner seed, owner configuration and database inaccessible to them. The
+agent needs only its own protected seed and an independently trusted copy of
+`trust.json`. Protect that copy from modification. The development layout
+places all three seeds together for initial provisioning and provides no
+same-user isolation.
+
+## Manual operator configuration
 
 After choosing and protecting the service boundary, an operator supplies the
 existing authority database/trust configuration and an `OwnerConfig` JSON file:
@@ -179,7 +238,15 @@ session/action/revision binding, replay and counter regression, concurrent propo
 completion, grant invalidation, enrollment/backup/revocation, restart behavior,
 signer failure rollback, HTTP cookies/CSRF and MCP boundary behavior.
 
-Chrome desktop/mobile review covers the fictional UI, keyboard interaction, overflow,
+The external CLI test uses a temporary loopback service and a software passkey.
+Run `node scripts/test_external_review.cjs` separately for the HTML escaping
+check, and `node scripts/test_inbox_viewport.cjs` with Chrome installed (set
+`CHROME` if it isn't on the path as `google-chrome`) to check that a request
+selected far down a long inbox comes into view at desktop and phone sizes. That
+test uses made-up requests. No real device, passkey or deployment was used for
+the external flow.
+
+Earlier Chrome desktop/mobile review covers the fictional UI, keyboard interaction, overflow,
 accessible names and browser errors. Real-device passkey interoperability, an
 independent security review, deployment isolation, reviewed recovery/key rotation,
 merchant execution/reconciliation, vendor access and per-host testing remain before

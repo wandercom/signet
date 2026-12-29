@@ -148,6 +148,43 @@ async fn dashboard(State(state): State<Shared>, h: HeaderMap) -> Response {
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Page {
+    before: i64,
+}
+async fn requests(State(state): State<Shared>, h: HeaderMap, Json(input): Json<Page>) -> Response {
+    reply((|| {
+        let mut s = service(&state)?;
+        origin(s.as_ref(), &h, true)?;
+        let id = sid(s.as_ref(), &h)?;
+        s.requests(&id, csrf(&h)?, input.before)
+    })())
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selected {
+    proposal_id: String,
+}
+async fn request(
+    State(state): State<Shared>,
+    h: HeaderMap,
+    Json(input): Json<Selected>,
+) -> Response {
+    let result = (|| {
+        let mut s = service(&state)?;
+        origin(s.as_ref(), &h, true)?;
+        let id = sid(s.as_ref(), &h)?;
+        s.request(&id, csrf(&h)?, &input.proposal_id)
+    })();
+    // The inbox replaces a request that ended, but never one that failed to load.
+    let ended = matches!(result, Err(AuthorityError::Rejected(NOT_WAITING | UNKNOWN)));
+    let mut response = reply(result);
+    if ended {
+        *response.status_mut() = StatusCode::GONE;
+    }
+    response
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Enroll {
     token: String,
     label: String,
@@ -308,6 +345,8 @@ pub fn router(owner: impl OwnerApi + 'static) -> Router {
         )
         .route("/api/session", get(session))
         .route("/api/dashboard", post(dashboard))
+        .route("/api/requests", post(requests))
+        .route("/api/request", post(request))
         .route("/api/enroll/begin", post(enroll))
         .route("/api/enroll/finish", post(register))
         .route("/api/auth/begin", post(begin))

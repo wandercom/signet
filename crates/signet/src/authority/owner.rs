@@ -17,6 +17,16 @@ mod tests;
 const CHALLENGE_TTL: i64 = 120;
 const SESSION_TTL: i64 = 900;
 
+/// The longest an owner decision for this action may stay valid once signed.
+/// Only external decisions carry the external verifier's limit; purchase and rule
+/// approvals keep the owner ceremony's own limit.
+fn decision_lifetime(action: &ApprovedAction) -> i64 {
+    match action {
+        ApprovedAction::External { .. } => EXTERNAL_DECISION_TTL,
+        ApprovedAction::Purchase { .. } | ApprovedAction::RuleMutation { .. } => CHALLENGE_TTL,
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerConfig {
@@ -107,6 +117,37 @@ fn now() -> i64 {
 fn valid_label(value: &str) -> bool {
     text(value) && value.len() <= 60
 }
+fn check_origin(rp_id: &str, origin: &str) -> Result<Url> {
+    let parsed =
+        Url::parse(origin).map_err(|_| AuthorityError::Rejected("invalid owner origin"))?;
+    if parsed.origin().ascii_serialization() != origin
+        || parsed.username() != ""
+        || parsed.password().is_some()
+        || !(parsed.scheme() == "https"
+            || (parsed.scheme() == "http"
+                && parsed.host_str() == Some("localhost")
+                && rp_id == "localhost"))
+    {
+        return reject("exact HTTPS origin required; HTTP allowed only for localhost development");
+    }
+    Ok(parsed)
+}
+/// Checks the operator-chosen owner settings that do not depend on keys or storage,
+/// using the same rules as [`OwnerService::open`], so callers can refuse them before
+/// creating any files.
+pub fn validate_settings<'a>(
+    rp_id: &str,
+    origin: &str,
+    display_name: &str,
+    agent_labels: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    if !valid_label(display_name) || agent_labels.into_iter().any(|name| !valid_label(name)) {
+        return reject("owner configuration or signer mismatch");
+    }
+    let parsed = check_origin(rp_id, origin)?;
+    WebauthnBuilder::new(rp_id, &parsed).map_err(webauthn_error)?;
+    Ok(())
+}
 fn bump_epoch(tx: &Transaction<'_>) -> Result<u64> {
     let next = epoch(tx)?
         .checked_add(1)
@@ -136,6 +177,9 @@ fn active_passkeys(conn: &Connection) -> Result<Vec<Passkey>> {
         .map(|v| serde_json::from_str(&v).map_err(Into::into))
         .collect()
 }
+/// Why a request can't be opened: it never waited here, or it no longer does.
+const UNKNOWN: &str = "unknown proposal";
+const NOT_WAITING: &str = "proposal expired, changed, or already handled";
 fn proposal(conn: &Connection, id: &str) -> Result<Value> {
     let row: Option<(String, u64, i64, String, String, String)> = conn
         .query_row(
@@ -154,10 +198,122 @@ fn proposal(conn: &Connection, id: &str) -> Result<Value> {
         )
         .optional()?;
     let (client, revision, expires, action, review, state) =
-        row.ok_or(AuthorityError::Rejected("unknown proposal"))?;
+        row.ok_or(AuthorityError::Rejected(UNKNOWN))?;
     Ok(
         json!({"proposal_id":id,"client_key":client,"policy_revision":revision,"expires_at":expires,"action":serde_json::from_str::<Value>(&action)?,"review":serde_json::from_str::<Value>(&review)?,"state":state}),
     )
+}
+/// Requests listed in one page of the owner inbox. At least two per possible
+/// agent, so the first page always holds the newest request of each agent's
+/// external queue and of its other queue.
+const INBOX_PAGE: u64 = 128;
+
+/// One page of the waiting requests as short summaries, how many wait in all, and
+/// where the next page starts (null at the end).
+///
+/// A summary has only what the list shows. The exact text to approve comes from
+/// `OwnerService::request`, one request at a time, so a full inbox never loads
+/// every review.
+///
+/// The first page takes turns between queues: however many requests one agent
+/// files, it cannot push another agent's newest request off that page. The turns
+/// shift as requests come and go, so the pages after it list every waiting
+/// request from the newest down, each starting below the last one read. A
+/// request that ends between two pages then never makes another one skipped.
+/// They repeat what the first page held; the inbox drops those.
+fn waiting_page(
+    conn: &Connection,
+    config: &OwnerConfig,
+    rev: u64,
+    before: Option<i64>,
+) -> Result<Value> {
+    let time = now();
+    let (waiting, newest): (u64, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*),MAX(rowid) FROM owner_proposals
+         WHERE state='pending' AND expires>?1 AND revision=?2",
+        params![time, rev],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    // Pick the page first, then take only the fields the list shows out of SQLite,
+    // in one pass over each review. No exact text leaves the database here.
+    let picked = if before.is_some() {
+        "SELECT rowid AS filed, 0 AS turn FROM owner_proposals
+         WHERE state='pending' AND expires>?1 AND revision=?2 AND rowid<?4
+         ORDER BY rowid DESC LIMIT ?3"
+    } else {
+        "SELECT rowid AS filed, ROW_NUMBER() OVER (
+             PARTITION BY client, json_extract(action,'$.kind')='external'
+             ORDER BY rowid DESC) AS turn
+         FROM owner_proposals
+         WHERE state='pending' AND expires>?1 AND revision=?2 AND ?4 IS NULL
+         ORDER BY turn, filed DESC LIMIT ?3"
+    };
+    let mut rows: Vec<(i64, Value)> = conn
+        .prepare(&format!(
+            "SELECT filed,id,client,expires,json_extract(review,'$.kind','$.title',
+                 '$.request_digest','$.purchase.currency','$.purchase.total_minor',
+                 '$.after.kind','$.after.category')
+             FROM ({picked}) JOIN owner_proposals ON owner_proposals.rowid=filed
+             ORDER BY turn, filed DESC"
+        ))?
+        .query_map(params![time, rev, INBOX_PAGE + 1, before], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .map(|row| {
+            let (filed, id, client, expires, review) = row?;
+            let review = summary_review(serde_json::from_str(&review)?);
+            Ok((
+                filed,
+                json!({"proposal_id":id,"agent_label":agent_label(config, &client),
+                    "client_key":client,"expires_at":expires,"review":review}),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let more = rows.len() as u64 > INBOX_PAGE;
+    rows.truncate(INBOX_PAGE as usize);
+    let next = match before {
+        _ if !more => None,
+        Some(_) => rows.last().map(|(filed, _)| *filed),
+        None => newest.map(|filed| filed + 1),
+    };
+    let requests: Vec<Value> = rows.into_iter().map(|(_, request)| request).collect();
+    Ok(json!({"waiting":waiting,"requests":requests,"next":next}))
+}
+/// The part of a review that the inbox list shows.
+fn summary_review(
+    [kind, title, request_digest, currency, total_minor, after, category]: [Value; 7],
+) -> Value {
+    let mut review = json!({"kind":kind,"title":title});
+    if kind == "external" {
+        review["request_digest"] = request_digest;
+    } else if kind == "purchase" {
+        review["purchase"] = json!({"currency":currency,"total_minor":total_minor});
+    } else if after == "require_confirmation" {
+        review["after"] = json!({"kind":after,"category":category});
+    }
+    review
+}
+/// The owner's own name for a registered agent.
+fn agent_label<'a>(config: &'a OwnerConfig, client: &str) -> &'a str {
+    config
+        .agent_labels
+        .get(client)
+        .map_or("Connected agent", String::as_str)
+}
+/// Add the owner's name for the agent and drop the machine-readable action.
+fn labeled(mut request: Value, config: &OwnerConfig) -> Value {
+    let label = agent_label(config, request["client_key"].as_str().unwrap_or_default());
+    request["agent_label"] = json!(label);
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("action");
+    }
+    request
 }
 fn proposal_digest(value: &Value) -> String {
     hex::encode(Sha256::digest(value.to_string().as_bytes()))
@@ -168,7 +324,7 @@ fn live_proposal(conn: &Connection, id: &str, rev: u64, time: i64) -> Result<Val
         || value["expires_at"].as_i64().unwrap_or(0) <= time
         || value["policy_revision"] != rev
     {
-        return reject("proposal expired, changed, or already handled");
+        return reject(NOT_WAITING);
     }
     Ok(value)
 }
@@ -190,20 +346,7 @@ impl OwnerService {
         {
             return reject("owner configuration or signer mismatch");
         }
-        let origin = Url::parse(&config.origin)
-            .map_err(|_| AuthorityError::Rejected("invalid owner origin"))?;
-        if origin.origin().ascii_serialization() != config.origin
-            || origin.username() != ""
-            || origin.password().is_some()
-            || !(origin.scheme() == "https"
-                || (origin.scheme() == "http"
-                    && origin.host_str() == Some("localhost")
-                    && config.rp_id == "localhost"))
-        {
-            return reject(
-                "exact HTTPS origin required; HTTP allowed only for localhost development",
-            );
-        }
+        let origin = check_origin(&config.rp_id, &config.origin)?;
         let webauthn = WebauthnBuilder::new(&config.rp_id, &origin)
             .map_err(webauthn_error)?
             .rp_name("Signet")
@@ -657,15 +800,17 @@ impl OwnerService {
                         .ok_or(AuthorityError::Rejected("proposal client"))?;
                     let action: ApprovedAction = serde_json::from_value(p["action"].clone())?;
                     let mutation = matches!(action, ApprovedAction::RuleMutation { .. });
+                    // One clock read: expiry is measured from the exact signed issuance time.
+                    let issued_at = now();
                     let claims = OwnerApproval {
                         authority_id: self.authority.config.authority_id.clone(),
                         client_key: client.into(),
                         nonce: id(),
-                        issued_at: now(),
+                        issued_at,
                         expires_at: p["expires_at"]
                             .as_i64()
                             .unwrap_or(0)
-                            .min(now() + CHALLENGE_TTL),
+                            .min(issued_at + decision_lifetime(&action)),
                         policy_revision: rev,
                         action,
                     };
@@ -680,30 +825,58 @@ impl OwnerService {
                         payload: URL_SAFE_NO_PAD.encode(&bytes),
                         signature: hex::encode(signature),
                     };
-                    let grant = submit_owner_grant(
-                        &tx,
-                        &self.authority.config,
-                        client,
-                        &approval,
-                        rev,
-                        now(),
-                    )?;
-                    let grant_id = grant["grant_id"]
-                        .as_str()
-                        .ok_or(AuthorityError::Rejected("grant unavailable"))?;
-                    let value = if mutation {
-                        commit_rule_grant(&tx, client, grant_id, rev, now())?
+                    let value = if let ApprovedAction::External {
+                        issuer,
+                        request_digest,
+                        ..
+                    } = &claims.action
+                    {
+                        let facts = verify_external_approval(
+                            &approval,
+                            &self.authority.config.owner_key,
+                            &self.authority.config.authority_id,
+                            client,
+                            issuer,
+                            request_digest,
+                            now(),
+                        )?;
+                        spend_owner_nonce(&tx, &facts.nonce)?;
+                        tx.execute(
+                            "INSERT INTO external_approvals(proposal_id,signed) VALUES (?1,?2)",
+                            params![proposal_id, serde_json::to_string(&approval)?],
+                        )?;
+                        tx.execute(
+                            "UPDATE owner_proposals SET state='approved' WHERE id=?1",
+                            [proposal_id],
+                        )?;
+                        json!({"state":"approved","kind":"external","executed":false})
                     } else {
-                        json!({"state":"approved","executed":false})
+                        let grant = submit_owner_grant(
+                            &tx,
+                            &self.authority.config,
+                            client,
+                            &approval,
+                            rev,
+                            now(),
+                        )?;
+                        let grant_id = grant["grant_id"]
+                            .as_str()
+                            .ok_or(AuthorityError::Rejected("grant unavailable"))?;
+                        let value = if mutation {
+                            commit_rule_grant(&tx, client, grant_id, rev, now())?
+                        } else {
+                            json!({"state":"approved","executed":false})
+                        };
+                        tx.execute(
+                            "UPDATE owner_proposals SET state=?1,grant_id=?2 WHERE id=?3",
+                            params![
+                                if mutation { "committed" } else { "approved" },
+                                grant_id,
+                                proposal_id
+                            ],
+                        )?;
+                        value
                     };
-                    tx.execute(
-                        "UPDATE owner_proposals SET state=?1,grant_id=?2 WHERE id=?3",
-                        params![
-                            if mutation { "committed" } else { "approved" },
-                            grant_id,
-                            proposal_id
-                        ],
-                    )?;
                     audit(
                         &tx,
                         "passkey_owner_approval",
@@ -763,6 +936,30 @@ impl OwnerService {
             Ok(value)
         }
     }
+    /// The next page of the inbox list, from the `next` of the page before it.
+    pub fn requests(&mut self, sid: &str, csrf: &str, before: i64) -> Result<Value> {
+        self.check_session(sid, csrf, true)?;
+        let tx = self
+            .authority
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let rev = revision(&tx)?;
+        let mut page = waiting_page(&tx, &self.config, rev, Some(before))?;
+        tx.commit()?;
+        page["policy_revision"] = json!(rev);
+        Ok(page)
+    }
+    /// One waiting request with its complete review, for the owner to decide.
+    pub fn request(&mut self, sid: &str, csrf: &str, proposal_id: &str) -> Result<Value> {
+        self.check_session(sid, csrf, true)?;
+        let tx = self
+            .authority
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let request = live_proposal(&tx, proposal_id, revision(&tx)?, now())?;
+        tx.commit()?;
+        Ok(labeled(request, &self.config))
+    }
     pub fn dashboard(&mut self, sid: &str, csrf: &str) -> Result<Value> {
         self.check_session(sid, csrf, true)?;
         let tx = self
@@ -770,21 +967,7 @@ impl OwnerService {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let rev = revision(&tx)?;
-        let ids=tx.prepare("SELECT id FROM owner_proposals WHERE state='pending' AND expires>?1 AND revision=?2 ORDER BY rowid DESC LIMIT 32")?
-            .query_map(params![now(),rev],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
-        let mut requests = Vec::new();
-        for id in ids {
-            let mut p = proposal(&tx, &id)?;
-            let client = p["client_key"].as_str().unwrap_or_default();
-            p["agent_label"] = json!(self
-                .config
-                .agent_labels
-                .get(client)
-                .map(String::as_str)
-                .unwrap_or("Connected agent"));
-            p.as_object_mut().unwrap().remove("action");
-            requests.push(p);
-        }
+        let page = waiting_page(&tx, &self.config, rev, None)?;
         let credentials=tx.prepare("SELECT id,label,created,last_used FROM owner_credentials WHERE revoked=0 ORDER BY created,id")?.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"created_at":r.get::<_,i64>(2)?,"last_used":r.get::<_,Option<i64>>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let rules = tx
             .prepare("SELECT id,version,body FROM rules WHERE body IS NOT NULL ORDER BY id")?
@@ -813,7 +996,7 @@ impl OwnerService {
             .collect::<Result<Vec<_>>>()?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"requests":requests,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

@@ -1,0 +1,146 @@
+// Open the real owner page in Chrome, at a desktop and a phone size, and check
+// that selecting a request far down a long list brings its review into view. Then check
+// that an unconfirmed sign-out hides the requests in a second tab and after a reload.
+// Uses made-up requests, no credentials and no package. Set CHROME to choose the browser.
+// It serves the page without the owner service's security headers, which the Rust tests cover.
+const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+
+const assets = path.join(__dirname, '../crates/signet/src/authority/owner/assets');
+const COUNT = 128;
+const digest = '1234abcd'.repeat(8);
+const requests = Array.from({length: COUNT}, (_, i) => ({
+  proposal_id: `p${i}`, client_key: 'f'.repeat(64), agent_label: 'An agent', expires_at: 4000000000,
+  review: {kind: 'external', title: `Request ${i}`, request_digest: digest}}));
+
+// Runs in Chrome, around the owner page in a frame of the wanted size.
+async function drive() {
+  const check = (ok, what) => {if (!ok) throw new Error(what);};
+  const until = async (test, what) => {
+    for (let i = 0; i < 200; i++) {if (test()) return; await new Promise(done => setTimeout(done, 50));}
+    throw new Error(`timed out: ${what}`);
+  };
+  const results = [];
+  for (const [name, width, height] of [['desktop', 1280, 720], ['phone', 390, 664]]) {
+    const frame = document.createElement('iframe');
+    frame.width = width; frame.height = height; frame.src = '/';
+    document.body.replaceChildren(frame);
+    const page = () => frame.contentDocument;
+    const title = () => page()?.getElementById('review-title');
+    const visible = element => {
+      const {top, bottom} = element.getBoundingClientRect();
+      return top >= 0 && bottom <= frame.contentWindow.innerHeight;
+    };
+    const at = what => `${name}: ${what}`;
+    await until(() => title()?.textContent === 'Request 0', at('the inbox opens'));
+    check(frame.contentWindow.innerWidth === width, at('the frame has the wanted width'));
+    const last = page().querySelector('[data-id="p120"]');
+    last.scrollIntoView({block: 'center', behavior: 'instant'});
+    if (name === 'desktop') check(!visible(title()), at('the review starts out of view'));
+
+    last.click();
+    check(title().textContent.startsWith('Opening the request'), at('the loading state shows at once'));
+    check(visible(title()), at('the loading state is in view'));
+    check(!page().querySelector('[data-action="approve"],[data-action="reject"]'), at('no decision while loading'));
+    check(!page().body.textContent.includes('The text of p0.'), at('no earlier text while loading'));
+
+    await until(() => title()?.textContent === 'Request 120', at('the review loads'));
+    check(visible(title()), at('the review is in view'));
+    check(page().activeElement === title(), at('the review has the focus'));
+    check(page().body.textContent.includes('The text of p120.'), at('the review shows its own text'));
+    check(page().querySelector('[data-action="approve"]').dataset.id === 'p120', at('the button names the request'));
+
+    page().querySelector('.refresh').click();
+    await until(() => title()?.textContent === 'Request 120' && page().activeElement !== page().body, at('the refresh ends'));
+    check(page().activeElement === page().querySelector('.refresh'), at('Refresh keeps the focus'));
+    results.push(name);
+  }
+
+  // Two tabs of the same browser share its storage, as these two frames do.
+  const tabs = [0, 1].map(() => Object.assign(document.createElement('iframe'), {width: 390, height: 664, src: '/'}));
+  document.body.replaceChildren(...tabs);
+  const shows = (tab, text) => Boolean(tab.contentDocument?.body?.textContent.includes(text));
+  const shown = tab => shows(tab, 'The text of p0.');
+  const hides = tab => shows(tab, 'You may still be signed in.') && !shows(tab, 'Request 0') && !shown(tab);
+  await until(() => tabs.every(shown), 'both tabs open');
+  tabs[0].contentDocument.getElementById('sign-out').click();
+  await until(() => tabs.every(hides), 'an unconfirmed sign-out hides both tabs');
+  check(tabs[0].contentDocument.activeElement.id === 'sign-out-again', 'Sign out again has the focus');
+  tabs[1].contentWindow.stale = true;
+  tabs[1].contentWindow.location.reload();
+  await until(() => !tabs[1].contentWindow.stale && hides(tabs[1]), 'a reload keeps them hidden');
+  tabs[1].contentDocument.querySelector('[data-action="show"]').click();
+  await until(() => tabs.every(shown), 'they come back when asked for');
+  results.push('tabs');
+  return results;
+}
+
+const json = (response, value) => {
+  response.setHeader('Content-Type', 'application/json');
+  response.end(JSON.stringify(value));
+};
+let finish;
+const outcome = new Promise(resolve => {finish = resolve;});
+const server = http.createServer(async (request, response) => {
+  let text = '';
+  for await (const chunk of request) text += chunk;
+  const file = {'/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/app.css': ['app.css', 'text/css']}[request.url];
+  if (file) {
+    response.setHeader('Content-Type', `${file[1]}; charset=utf-8`);
+    response.end(fs.readFileSync(path.join(assets, file[0])));
+  } else if (request.url === '/test') {
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><body><script>(${drive})().then(sizes => ({sizes}), error => ({error: String(error)}))
+      .then(result => fetch('/result', {method: 'POST', body: JSON.stringify(result)}));</script></body>`);
+  } else if (request.url === '/result') {
+    response.end();
+    finish(JSON.parse(text));
+  } else if (request.url === '/api/session') {
+    json(response, {authenticated: true, enrolled: true, csrf: 'c'});
+  } else if (request.url === '/api/logout') {
+    response.statusCode = 502;
+    response.end();
+  } else if (request.url === '/api/dashboard') {
+    json(response, {waiting: COUNT, requests, rules: [], passkeys: [], policy_revision: 1, next: null});
+  } else if (request.url === '/api/request') {
+    const found = requests.find(p => p.proposal_id === JSON.parse(text).proposal_id);
+    // Slow enough that the loading state is painted.
+    setTimeout(() => json(response, {...found, review: {...found.review, issuer: 'agent',
+      effect: 'Sign once.', document: `The text of ${found.proposal_id}.`}}), 300);
+  } else {
+    response.statusCode = 404;
+    response.end();
+  }
+});
+
+server.listen(0, '127.0.0.1', () => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'signet-inbox-'));
+  const chrome = spawn(process.env.CHROME || 'google-chrome', ['--headless=new', '--no-first-run',
+    '--disable-gpu', `--user-data-dir=${profile}`, '--window-size=1400,1000',
+    `http://127.0.0.1:${server.address().port}/test`], {stdio: ['ignore', 'ignore', 'pipe'], detached: true});
+  let log = '';
+  chrome.stderr.on('data', chunk => {log += chunk;});
+  chrome.on('error', error => finish({error: `Chrome did not start: ${error.message}`}));
+  chrome.on('exit', code => finish({error: `Chrome stopped with ${code}\n${log}`}));
+  const timer = setTimeout(() => finish({error: `no result in 60 seconds\n${log}`}), 60_000);
+  outcome.then(result => {
+    clearTimeout(timer);
+    // Chrome's helpers can still be writing here for a moment. A temporary folder
+    // left behind says nothing about the page, so it never fails the test.
+    const clean = () => fs.rm(profile, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}, () => {});
+    if (chrome.pid === undefined || chrome.exitCode !== null || chrome.signalCode !== null) clean();
+    else {
+      chrome.once('exit', clean);
+      process.kill(-chrome.pid, 'SIGKILL');
+    }
+    chrome.stderr.destroy();
+    server.close();
+    server.closeAllConnections();
+    assert.deepEqual(result, {sizes: ['desktop', 'phone', 'tabs']});
+    console.log('The selected review comes into view at desktop and phone sizes, and an unconfirmed sign-out hides every tab.');
+  }).catch(error => {console.error(error); process.exitCode = 1;});
+});
