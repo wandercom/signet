@@ -5,6 +5,11 @@ mod external;
 pub use external::{verify_external_approval, ExternalApprovalFacts};
 mod inbox;
 mod mcp;
+mod pass;
+pub use pass::{
+    check_pass, present_pass, verify_withdrawn, PassChecker, PassRequest, SignedPass,
+    WithdrawnPasses, WITHDRAWN_DOMAIN,
+};
 pub mod object_store;
 pub mod owner;
 mod proposals;
@@ -169,6 +174,7 @@ impl Authority {
         queue::schema(&connection)?;
         waits::schema(&connection)?;
         changes::schema(&connection)?;
+        pass::schema(&connection)?;
         let share = inbox::share(config.agent_keys.len())?;
         Ok(Self {
             connection,
@@ -198,6 +204,7 @@ impl Authority {
         queue::schema(&connection)?;
         waits::schema(&connection)?;
         changes::schema(&connection)?;
+        pass::schema(&connection)?;
         let share = inbox::share(config.agent_keys.len())?;
         Ok(Self {
             connection,
@@ -814,7 +821,9 @@ fn submit_owner_grant(
         return reject("owner approval scope or revision");
     }
     let expires = match &a.action {
-        ApprovedAction::External { .. } => return reject("external approval cannot issue grants"),
+        ApprovedAction::External { .. } | ApprovedAction::Pass { .. } => {
+            return reject("external approval cannot issue grants")
+        }
         ApprovedAction::Purchase { quote: signed } => {
             quote(c, signed, client, now)?.expires_at.min(a.expires_at)
         }

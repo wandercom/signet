@@ -37,6 +37,7 @@ pub trait OwnerApi: Send {
     ) -> Result<Value>;
     fn logout(&mut self, sid: &str, csrf: &str) -> Result<Value>;
     fn agent_request(&mut self, message: &SignedMessage) -> Result<Value>;
+    fn withdrawn_passes(&mut self) -> Result<Value>;
     fn rotate_session(&mut self, sid: &str) -> Result<String>;
     fn mcp(&mut self, input: &Value) -> Result<Option<Value>>;
 }
@@ -102,6 +103,9 @@ impl OwnerApi for OwnerService {
     }
     fn agent_request(&mut self, message: &SignedMessage) -> Result<Value> {
         OwnerService::agent_request(self, message)
+    }
+    fn withdrawn_passes(&mut self) -> Result<Value> {
+        OwnerService::withdrawn_passes(self)
     }
     fn rotate_session(&mut self, sid: &str) -> Result<String> {
         let old = self
@@ -190,6 +194,9 @@ impl OwnerApi for native::NativeOwnerService {
     }
     fn agent_request(&mut self, message: &SignedMessage) -> Result<Value> {
         native::NativeOwnerService::agent_request(self, message)
+    }
+    fn withdrawn_passes(&mut self) -> Result<Value> {
+        reject("native rings have no passes")
     }
     fn rotate_session(&mut self, sid: &str) -> Result<String> {
         self.rotate_session(sid)

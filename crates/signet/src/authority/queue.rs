@@ -105,7 +105,7 @@ pub(crate) fn not_blocked(conn: &Connection, client: &str) -> Result<()> {
     Ok(())
 }
 /// Blocks an agent and declines everything it has waiting, for good, also what the owner
-/// approved and it did not collect yet. Returns how many.
+/// approved and it did not collect yet. Takes back its passes. Returns how many it declined.
 pub(crate) fn block(tx: &Transaction<'_>, client: &str, rev: u64, now: i64) -> Result<usize> {
     tx.execute(
         "INSERT INTO queue_agents(client,blocked) VALUES (?1,1)
@@ -113,6 +113,7 @@ pub(crate) fn block(tx: &Transaction<'_>, client: &str, rev: u64, now: i64) -> R
         [client],
     )?;
     tx.execute("DELETE FROM declines WHERE client=?1", [client])?;
+    pass::withdraw_all(tx, client, now)?;
     Ok(tx.execute(
         "UPDATE owner_proposals SET state='rejected'
          WHERE client=?1 AND state IN ('pending','allowed') AND expires>?2 AND revision=?3",

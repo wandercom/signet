@@ -87,4 +87,4 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Agent-Safe SPL capability tokens
-agent-safe-spl = { git = "https://github.com/jmcentire/agent-safe.git", rev = "b7cb6ab6e4e44df435b9039bc09c5f5f7ae83bcc", version = "0.3" }
+agent-safe-spl = { git = "https://github.com/jmcentire/agent-safe.git", rev = "ba2356af3ee184313295367d39ccb6f4378a6712", version = "0.3" }

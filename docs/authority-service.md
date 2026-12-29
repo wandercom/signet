@@ -364,6 +364,83 @@ authorize an external action. Signet neither executes external actions
 nor maintains a consumption ledger for external decisions. The requesting
 system must execute the action and maintain its own consumption ledger.
 
+## Passes
+
+An external approval is for one request, now. A pass is a yes in advance, for a machine that
+can't reach Signet when the step comes up. The owner approves it once, with a passkey, and
+one agent carries it. The machine that checks it needs only `trust.json` and a recent list
+of the passes that the owner took back.
+
+The agent asks with everything that the owner has to judge:
+
+```json
+{
+  "holder": "<public key of the agent that will carry it>",
+  "holder_name": "Agent on the build machine",
+  "checker": "build-machine",
+  "purpose": "Publish the notes while you are away",
+  "action": "notes.publish",
+  "parameters": {
+    "place": {"one_of": ["staging", "production"]},
+    "copies": {"up_to": 3},
+    "comment": "any"
+  },
+  "uses": 2,
+  "starts_at": 1800000000,
+  "ends_at": 1800086400
+}
+```
+
+- `checker` is the one place where it counts. That place also counts the uses.
+- `parameters` names every parameter that the step has. A step with one more or one fewer
+  is refused. `one_of` compares exactly, so `5` and `"5"` differ. `up_to` allows whole
+  numbers from 1. With `any`, the owner reads that anything goes.
+- It ends within 30 days, and the request for it ends no later than the pass would.
+
+```sh
+# The agent asks, then polls until the owner answered. Save the "pass" object.
+signet agent-propose-pass --endpoint http://localhost:4322/api/agent \
+  --trust-config trust.json --agent-key-file agent.seed --pass @asked.json
+signet agent-pass-status --endpoint http://localhost:4322/api/agent \
+  --trust-config trust.json --agent-key-file agent.seed --proposal-id "$PROPOSAL_ID"
+
+# The checker gets the list now and then, from anywhere that has it. Save "withdrawn".
+signet withdrawn-passes --endpoint http://localhost:4322/api/withdrawn-passes \
+  --trust-config trust.json
+
+# For one step, the checker writes step.json, the agent signs it, and the checker decides.
+signet pass-present --pass @pass.json --request @step.json --agent-key-file agent.seed
+signet pass-check --trust-config trust.json --checker build-machine --pass @pass.json \
+  --request @step.json --presentation "$PRESENTATION" \
+  --withdrawn @withdrawn.json --withdrawn-max-age 3600
+```
+
+The step names the pass, the checker, the action, its exact parameters, which use this is,
+the checker's time and 64 random hex digits that are new each time:
+
+```json
+{"pass":"<its ID>","checker":"build-machine","action":"notes.publish",
+ "parameters":{"place":"staging","copies":1,"comment":"first"},
+ "use":1,"now":1800000060,"challenge":"<64 hex characters>"}
+```
+
+**The checker writes the step itself**, from what it is about to let happen, and never takes
+one from the agent. **It counts the uses**: it records the next number durably before it
+runs `pass-check`, and never gives the same one twice. A crash then costs a use and never
+adds one. `pass-check` keeps no count. Anything but `"allowed": true` with exit 0 is a no.
+
+`pass-check` refuses a pass that the owner's key didn't sign or that was changed since,
+one that another agent shows, one for another checker, one that hasn't started, has ended,
+is used up or was taken back, and any step outside the limits. It also refuses when the
+list of withdrawn passes is missing, not signed by the owner, or older than
+`--withdrawn-max-age`. A pass that the owner took back can work for that long, so choose the
+time by what a step can do. Clocks may differ by 30 seconds.
+
+A pass is an [agent-safe](https://github.com/jmcentire/agent-safe) token. Its limits are the
+policy inside it, which Signet writes from the fields above and the owner's key signs
+together with the holder's key. The agent never supplies policy text. A pass issues no
+grant and can't pay, add a rule or change one.
+
 ## Exact grants and rule lifecycle
 
 `prepare_purchase` accepts an executor-signed quote. It reads only stored rules,

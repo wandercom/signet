@@ -339,10 +339,10 @@ fn gather(value: &Value, all: &mut String) {
 pub(crate) const SUMMARY: &str = "json_extract(review,'$.kind','$.title','$.request_digest',
     '$.purchase.currency','$.purchase.total_minor','$.after.kind','$.after.category',
     '$.issuer','$.rule_id','$.after.merchant','$.after.currency','$.after.total_minor','$.purchase.merchant',
-    '$.grant_id')";
+    '$.grant_id','$.action','$.checker')";
 /// The part of a review that a list shows.
 pub(crate) fn summary_review(
-    [kind, title, request_digest, currency, total_minor, after, category, issuer, rule_id, merchant, limit_currency, limit, seller, grant_id]: [Value; 14],
+    [kind, title, request_digest, currency, total_minor, after, category, issuer, rule_id, merchant, limit_currency, limit, seller, grant_id, action, checker]: [Value; 16],
 ) -> Value {
     let mut review = json!({"kind":kind,"title":title});
     if kind == "external" {
@@ -351,6 +351,9 @@ pub(crate) fn summary_review(
     } else if kind == "purchase" {
         review["purchase"] =
             json!({"merchant":seller,"currency":currency,"total_minor":total_minor});
+    } else if kind == "pass" {
+        review["action"] = action;
+        review["checker"] = checker;
     } else if kind == "grant_revoke" {
         review["grant_id"] = grant_id;
     } else {

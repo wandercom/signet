@@ -222,6 +222,7 @@ mod capacity;
 mod changes;
 mod controls;
 mod finding;
+mod passes;
 mod refusals;
 mod repeats;
 mod waits;

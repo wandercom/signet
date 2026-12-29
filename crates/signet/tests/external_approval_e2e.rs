@@ -992,3 +992,165 @@ fn alter_last_digit(value: i64) -> i64 {
         value + 1
     }
 }
+
+/// The owner's yes travels: the agent takes a pass to a directory that stands for another
+/// machine, with the public trust configuration and nothing that reaches the service.
+#[test]
+fn a_pass_works_on_a_machine_that_cannot_reach_the_service_until_it_is_taken_back() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let root = temp.path();
+    let mut deployment = deploy(root);
+    let mut browser = Browser::open(deployment.port);
+    browser.session();
+    let mut owner: Passkey = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let enrollment = browser.post(
+        "/api/enroll/begin",
+        json!({"token": deployment.invitation, "label": "Software passkey"}),
+    );
+    let credential = create_credential(&mut owner, &browser, &enrollment.body["options"]);
+    let enrolled = browser.post(
+        "/api/enroll/finish",
+        json!({"challenge_id": enrollment.body["challenge_id"], "credential": credential}),
+    );
+    assert!(enrolled.ok, "enrollment completes: {}", enrolled.body);
+    if browser.session()["authenticated"] != json!(true) {
+        let challenge = browser.begin(json!({"purpose": "login"})).expect("login");
+        let assertion = assert_with(&mut owner, &browser, &challenge["options"]);
+        assert!(browser.finish(&challenge, &assertion).ok);
+        browser.session();
+    }
+
+    // The agent's directory has its key. The other machine has only the trust configuration.
+    let (agent, machine) = (root.join("agent"), root.join("machine"));
+    for dir in [&agent, &machine] {
+        private_dir(dir);
+        private_copy(&deployment.trust_config, &dir.join("trust.json"));
+    }
+    private_copy(&deployment.agent_seed, &agent.join("agent.seed"));
+    let trust: Value =
+        serde_json::from_slice(&fs::read(&deployment.trust_config).unwrap()).unwrap();
+    let port = deployment.port;
+    let service = |path: &str| {
+        [
+            "--trust-config".to_owned(),
+            "trust.json".to_owned(),
+            "--endpoint".to_owned(),
+            format!("http://127.0.0.1:{port}{path}"),
+            "--host".to_owned(),
+            format!("localhost:{port}"),
+        ]
+    };
+    let ask = |command: &str, args: &[&str]| {
+        let mut run = signet(&agent);
+        run.arg(command)
+            .args(service("/api/agent"))
+            .args(["--agent-key-file", "agent.seed"])
+            .args(args);
+        succeeded(&run.output().expect("run the agent's command"))
+    };
+    let save = |dir: &Path, name: &str, value: &Value| {
+        fs::write(dir.join(name), serde_json::to_vec(value).unwrap()).expect("write file");
+    };
+    let clock = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+
+    let asked = json!({"holder": trust["agent_keys"][0], "holder_name": "Courier",
+        "checker": "dock-machine", "purpose": "Release pallets overnight",
+        "action": "pallet.release",
+        "parameters": {"dock": {"one_of": ["dock 3", "dock 4"]}, "pallets": {"up_to": 2},
+            "note": "any"},
+        "uses": 2, "starts_at": clock() - 5, "ends_at": clock() + 3600});
+    save(&agent, "asked.json", &asked);
+    let proposed = ask("agent-propose-pass", &["--pass", "@asked.json"]);
+    assert_eq!(proposed["state"], "pending");
+    let id = proposed["proposal_id"].as_str().unwrap().to_owned();
+    let poll = || ask("agent-pass-status", &["--proposal-id", &id]);
+    assert!(
+        poll().get("pass").is_none(),
+        "nothing before the owner's yes"
+    );
+
+    let inbox = browser.inbox();
+    let shown = &find(&inbox, &id).expect("the owner sees it")["review"];
+    for field in [
+        "holder",
+        "checker",
+        "purpose",
+        "action",
+        "parameters",
+        "uses",
+    ] {
+        assert_eq!(shown[field], asked[field], "{field}");
+    }
+    let challenge = browser
+        .begin(json!({"purpose": "approve", "proposal_id": id}))
+        .expect("the approval begins");
+    let assertion = assert_with(&mut owner, &browser, &challenge["options"]);
+    let approved = browser.finish(&challenge, &assertion);
+    assert!(approved.ok, "{}", approved.body);
+
+    let collected = poll();
+    assert_eq!(collected["state"], "approved");
+    save(&agent, "pass.json", &collected["pass"]);
+    let fetch = || {
+        let mut run = signet(&machine);
+        run.arg("withdrawn-passes")
+            .args(service("/api/withdrawn-passes"));
+        succeeded(&run.output().expect("run withdrawn-passes"))["withdrawn"].clone()
+    };
+    save(&machine, "withdrawn.json", &fetch());
+
+    // One step: the machine writes it, the agent signs it, the machine decides.
+    let step = |nth: u32, parameters: Value| {
+        let step = json!({"pass": id, "checker": "dock-machine", "action": "pallet.release",
+            "parameters": parameters, "use": nth, "now": clock(),
+            "challenge": hex::encode(Sha256::digest(format!("{nth}{parameters}")))});
+        save(&machine, "step.json", &step);
+        save(&agent, "step.json", &step);
+        fs::copy(agent.join("pass.json"), machine.join("pass.json")).expect("the pass travels");
+        let mut run = signet(&agent);
+        run.args(["pass-present", "--pass", "@pass.json"]).args([
+            "--request",
+            "@step.json",
+            "--agent-key-file",
+            "agent.seed",
+        ]);
+        let shown = succeeded(&run.output().expect("run pass-present"));
+        let mut run = signet(&machine);
+        run.args(["pass-check", "--trust-config", "trust.json"])
+            .args(["--checker", "dock-machine", "--pass", "@pass.json"])
+            .args(["--request", "@step.json", "--withdrawn", "@withdrawn.json"])
+            .args(["--withdrawn-max-age", "600"])
+            .args(["--presentation", shown["presentation"].as_str().unwrap()]);
+        run.output().expect("run pass-check")
+    };
+    let good = json!({"dock": "dock 3", "pallets": 2, "note": "overnight"});
+
+    // The owner takes it back, and the service is gone. The machine doesn't know yet.
+    let back = browser.post(
+        "/api/control",
+        json!({"control": "withdraw_pass", "proposal_id": id}),
+    );
+    assert!(back.ok, "{}", back.body);
+    let newer = fetch();
+    let after = poll();
+    assert_eq!(after["state"], "withdrawn");
+    assert!(after.get("pass").is_none());
+    deployment.service.stop();
+    assert_eq!(succeeded(&step(1, good.clone()))["allowed"], json!(true));
+    succeeded(&step(2, good.clone()));
+    assert_refused(&step(3, good.clone()), "a third use");
+    for (name, value) in [("dock", json!("dock 5")), ("pallets", json!(3))] {
+        let mut wide = good.clone();
+        wide[name] = value;
+        assert_refused(&step(1, wide), name);
+    }
+    save(&machine, "withdrawn.json", &newer);
+    assert_refused(&step(1, good.clone()), "a pass that the owner took back");
+    fs::remove_file(machine.join("withdrawn.json")).expect("lose the list");
+    assert_refused(&step(1, good), "a check without the list");
+}
