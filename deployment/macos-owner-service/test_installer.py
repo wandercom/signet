@@ -14,7 +14,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 # Temporary-tree fixtures call BSD stat and ls options that exist only on macOS.
 MACOS = sys.platform == "darwin"
-SCRIPTS = [HERE / "install.sh", HERE / "uninstall.sh"]
+SCRIPTS = [HERE / "install.sh", HERE / "uninstall.sh", HERE / "fixture.sh"]
 
 
 def plan(*extra):
@@ -81,6 +81,17 @@ class InstallerTest(unittest.TestCase):
             ],
         })
 
+    def test_issuer(self):
+        # signet's command line reads a leading hyphen as an option, not a value.
+        result = plan("--issuer", "-agent")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not starting with a hyphen", result.stderr)
+        for issuer in ("agent-1", "a", "9" + "x" * 63):
+            with self.subTest(issuer=issuer):
+                result = plan("--issuer", issuer)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'"issuer": "{issuer}"', result.stdout)
+
     def test_help_and_missing_values(self):
         self.assertIn("Usage", plan("--help").stdout)
         for args in [("--unknown",), ("--port",), ("--display-name", "  ")]:
@@ -92,9 +103,28 @@ class InstallerTest(unittest.TestCase):
         for flag, value in [("--hostname", name) for name in (
             "https://example.com", "example.com:4322", "a..example", "-x.example", "127.0.0.1",
         )] + [("--port", "65536"), ("--port", "0"), ("--service-user", "../x"),
-              ("--service-user", "alice"), ("--agent-user", "x\nz")]:
+              ("--service-user", "alice"), ("--agent-user", "x\nz"),
+              ("--issuer", "-agent"), ("--issuer", "-"), ("--issuer", "Agent"), ("--issuer", "a" * 65)]:
             with self.subTest(flag=flag, value=value):
                 self.assertNotEqual(plan(flag, value).returncode, 0)
+
+    def test_names_follow_signet_label_rule(self):
+        # signet rejects these labels: bidirectional override, whitespace only after
+        # Unicode trim, C1 control, invalid UTF-8, code point above U+10FFFF, over 60 bytes.
+        rejected = [b"Ev\xe2\x80\xaeil", b"\xc2\xa0", b"x\xc2\x85y", b"bad\xffutf",
+                    b"a\xe2\x81\xa6b", b"\xe2\x80\x83 \xe3\x80\x80", b"x\xf4\x90\x80\x80",
+                    b"\xed\xa0\x80", b"\xc3\xa9" * 30 + b"a", b"-name"]
+        for flag in ("--display-name", "--agent-label"):
+            for value in rejected:
+                with self.subTest(flag=flag, value=value):
+                    result = plan(flag, value)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Names must be valid UTF-8", result.stderr)
+            for value in ("T\u00e9l\u00e9phone", "\u00e9" * 30, "a\u2003b", "x" * 60, "\U0001f600"):
+                with self.subTest(flag=flag, value=value):
+                    result = plan(flag, value)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"{flag} {value}", result.stdout)
 
     @unittest.skipIf(os.geteuid() == 0, "temporary tree tests must run unprivileged")
     @unittest.skipUnless(MACOS, "temporary tree tests use macOS BSD utilities")
@@ -121,13 +151,29 @@ class InstallerTest(unittest.TestCase):
             subprocess.run(cmd, check=True)
             self.assertFalse(data.exists())
 
+    @unittest.skipIf(os.geteuid() == 0, "install.sh refuses to be sourced as root")
+    def test_login_home_path(self):
+        def accepted(home):
+            cmd = ["/bin/bash", "-p", "-c", 'source "$1"; valid_home "$2"',
+                   "test", SCRIPTS[0], home]
+            return subprocess.run(cmd, capture_output=True).returncode == 0
+        for home in ("/a\\b", '/a"b', "/", "", "Users/example", "/a\x01b", "/a\nb", "/a\x7fb"):
+            with self.subTest(home=home):
+                self.assertFalse(accepted(home))
+        for home in ("/Users/example", "/Users/Jos\u00e9 Example", "/var/home/x"):
+            with self.subTest(home=home):
+                self.assertTrue(accepted(home))
+
     def test_syntax(self):
         for script in SCRIPTS:
             subprocess.run(["/bin/bash", "-n", script], check=True)
 
     @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck unavailable")
     def test_shellcheck(self):
-        subprocess.run(["shellcheck", *SCRIPTS], check=True)
+        # Each script on its own, so none depends on its siblings being given as input.
+        for script in SCRIPTS:
+            with self.subTest(script=script.name):
+                subprocess.run(["shellcheck", script], check=True)
 
 
 @unittest.skipIf(os.geteuid() == 0, "fixtures must run unprivileged")
@@ -161,17 +207,72 @@ class Lifecycle(unittest.TestCase):
         anonymous = self.run_fixture(root, "route", "page", success=False)
         self.assertIn("Anonymous request reached the Signet owner page", anonymous.stderr)
         self.assertNotIn("private-sentinel", anonymous.stdout + anonymous.stderr)
-        for case, expected in [("access", "login redirect (expected)"),
-                               ("other", "HTTP 302"), ("broken", "HTTP 502"),
-                               ("dns", "Could not resolve"), ("connect", "Could not connect")]:
+        gate = self.run_fixture(root, "route", "access").stdout
+        self.assertIn("login redirect (expected)", gate)
+        self.assertNotIn("Waiting", gate)
+        # Anything but the Access gate is inconclusive: wait, then stop at expiry.
+        for case, expected in [("other", "returned HTTP 302 instead of the Cloudflare Access login redirect"),
+                               ("broken", "returned HTTP 502"),
+                               ("dns", "DNS for approve.example.com does not resolve yet"),
+                               ("connect", "Could not connect to https://approve.example.com/ yet."),
+                               ("timeout", "https://approve.example.com/ did not answer within 10 seconds."),
+                               ("large", "https://approve.example.com/ sent an answer larger than 524288 bytes."),
+                               ("tls", "Could not establish a trusted TLS connection to https://approve.example.com/ yet (curl exit 60)."),
+                               ("reset", "The check of https://approve.example.com/ failed with curl exit 56.")]:
             with self.subTest(case=case):
-                out = self.run_fixture(root, "route", case).stdout
-                self.assertIn(expected, out)
-                self.assertNotIn("private-sentinel", out)
-                self.assertNotIn("outside.invalid", out)
-                if case != "access":
-                    self.assertIn("Enrollment cannot work", out)
-                    self.assertIn("deadline", out)
+                (root / "clock").unlink(missing_ok=True)
+                (root / "route-checks").unlink(missing_ok=True)
+                result = self.run_fixture(root, "route", case, success=False)
+                output = result.stdout + result.stderr
+                self.assertIn("Waiting for the Cloudflare Access login gate: ", result.stdout)
+                self.assertIn(expected, result.stdout)
+                self.assertIn("expires at deadline", result.stdout)
+                self.assertIn("The invitation expired at deadline", result.stderr)
+                self.assertNotIn("private-sentinel", output)
+                self.assertNotIn("outside.invalid", output)
+
+    def test_route_waits_for_access_gate(self):
+        root = self.tree()
+        result = self.run_fixture(root, "install", "complete", "dns", "dns", "connect", "broken", "access")
+        out = result.stdout
+        self.assertEqual(out.count("Waiting for the Cloudflare Access login gate: "), 4)
+        self.assertEqual(out.count("DNS for approve.example.com does not resolve yet."), 2)
+        self.assertIn("Could not connect to https://approve.example.com/ yet.", out)
+        self.assertIn("returned HTTP 502 instead of the Cloudflare Access login redirect", out)
+        self.assertIn("Checking again in 60 seconds", out)
+        self.assertEqual((root / "route-checks").read_text().strip(), "5")
+        # The invitation follows the confirmed gate, never a waiting message.
+        self.assertLess(out.rindex("Waiting for"), out.index("login redirect (expected)"))
+        self.assertLess(out.index("login redirect (expected)"), out.index("Fixture invitation shown"))
+        self.assertEqual(out.count("Fixture invitation shown"), 1)
+        self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
+        self.assert_removed(root)
+
+    def test_route_never_ready_expires_without_invitation(self):
+        root = self.tree()
+        result = self.run_fixture(root, "install", "complete", "dns", success=False)
+        output = result.stdout + result.stderr
+        # 900 seconds of fake time at 60-second intervals.
+        self.assertEqual(result.stdout.count("DNS for approve.example.com does not resolve yet."), 15)
+        self.assertIn("before Cloudflare Access was confirmed for https://approve.example.com/. It was never shown.", result.stderr)
+        self.assertIn("uninstall.sh --delete-data approve.example.com", result.stderr)
+        for withheld in ("Fixture invitation shown", "on your phone", "backup passkey", '"signet"'):
+            self.assertNotIn(withheld, output)
+        self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
+        self.assert_removed(root)
+
+    def test_route_opens_after_retry_stops_at_once(self):
+        root = self.tree()
+        result = self.run_fixture(root, "install", "complete", "dns", "connect", "page", "access", success=False)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.stdout.count("Waiting for the Cloudflare Access login gate: "), 2)
+        self.assertIn("Anonymous request reached the Signet owner page", result.stderr)
+        self.assertIn("uninstall.sh --delete-data approve.example.com", result.stderr)
+        self.assertEqual((root / "route-checks").read_text().strip(), "3")
+        for withheld in ("Fixture invitation shown", "login redirect (expected)", "on your phone", '"signet"'):
+            self.assertNotIn(withheld, output)
+        self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
+        self.assert_removed(root)
 
     def test_anonymous_access_withholds_invitation(self):
         root = self.tree()
@@ -181,6 +282,15 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("uninstall.sh --delete-data approve.example.com", result.stderr)
         for withheld in ("Fixture invitation shown", "on your phone", "backup passkey", '"signet"'):
             self.assertNotIn(withheld, output)
+        self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
+        self.assert_removed(root)
+
+    def test_bootstrap_error_is_reported(self):
+        root = self.tree()
+        result = self.run_fixture(root, "install", "bootstrap-error", success=False)
+        self.assertIn("Installation failed: Bootstrap failed: owner state already exists\n", result.stderr)
+        self.assertNotIn("private-sentinel", result.stdout + result.stderr)
+        self.assertNotIn('"ok"', result.stdout + result.stderr)
         self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
         self.assert_removed(root)
 

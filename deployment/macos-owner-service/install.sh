@@ -28,7 +28,8 @@ parse_args() {
                     --binary) binary=$2 ;;
                     --agent-label) label=$2 ;;
                     --issuer)
-                        [[ $2 =~ ^[a-z0-9-]{1,64}$ ]] || fail "Expected --issuer to contain 1 to 64 lowercase ASCII letters, digits or hyphens"
+                        # A leading hyphen would be read as an option by the signet command line.
+                        [[ $2 =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || fail "Expected --issuer to contain 1 to 64 lowercase ASCII letters, digits or hyphens, not starting with a hyphen"
                         issuer=$2 ;;
                     --agent-user) agent=$2 ;;
                     --port) port=$2 ;;
@@ -51,8 +52,28 @@ parse_args() {
     done
     [[ $agent != "$role" && $role != root ]] || fail "Choose distinct agent and service accounts"
     for name in "$display" "$label"; do
-        [[ ${#name} -le 60 && $name =~ [^[:space:]] && $name != -* ]] || fail "Names must be nonblank and at most 60 UTF-8 bytes"
+        { [[ $name != -* ]] && valid_label "$name"; } || fail "Names must be valid UTF-8 of at most 60 bytes, not only whitespace, without control or bidirectional formatting characters, and not start with a hyphen"
     done
+}
+
+# Mirror signet's label rule (authority valid_label and text) byte for byte under LC_ALL=C.
+valid_label() {
+    local name=$1 rest
+    (( ${#name} <= 60 )) || return 1
+    printf '%s' "$name" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || return 1
+    # iconv also accepts code points above U+10FFFF, which are not UTF-8.
+    [[ $name != *[$'\xf5'-$'\xff']* && $name != *$'\xf4'[$'\x90'-$'\xbf']* ]] || return 1
+    # Control characters (C0, DEL, C1) and bidirectional embeddings, overrides and isolates.
+    [[ $name != *[[:cntrl:]]* && $name != *$'\xc2'[$'\x80'-$'\x9f']* &&
+       $name != *$'\xe2\x80'[$'\xaa'-$'\xae']* && $name != *$'\xe2\x81'[$'\xa6'-$'\xa9']* ]] || return 1
+    # Not only Unicode White_Space, which Rust's trim removes.
+    rest=${name//[[:space:]]/}
+    rest=${rest//$'\xc2'[$'\x85\xa0']/}
+    rest=${rest//$'\xe1\x9a\x80'/}
+    rest=${rest//$'\xe2\x80'[$'\x80'-$'\x8a'$'\xa8\xa9\xaf']/}
+    rest=${rest//$'\xe2\x81\x9f'/}
+    rest=${rest//$'\xe3\x80\x80'/}
+    [[ -n $rest ]]
 }
 
 paths() {
@@ -65,7 +86,14 @@ paths() {
     log=$root/private/var/log/$job.log
     url=http://127.0.0.1:$port
     agent_home="~$agent"
+    # Seconds between public route checks while waiting for the Access login gate.
+    route_retry=5
+    # Limits for each public route check.
+    route_timeout=10
+    route_max_bytes=524288
 }
+
+now() { date +%s; }
 
 trusted_dir() {
     local path=$1 mode acl
@@ -79,6 +107,11 @@ as_user() {
     local account=$1
     shift
     /usr/bin/sudo -n -u "$account" -- /usr/bin/env -i PATH="$PATH" HOME=/var/empty "$@"
+}
+
+# An absolute login home other than /, without control characters, quotes or backslashes.
+valid_home() {
+    [[ $1 == /* && $1 != / && $1 != *[[:cntrl:]]* && $1 != *'"'* && $1 != *\\* ]]
 }
 
 terminal_check() {
@@ -106,7 +139,7 @@ preflight() {
     (( login_id >= 500 )) || fail "A login user is required"
     agent_home=$(dscl . -read "/Users/$agent" NFSHomeDirectory)
     agent_home=${agent_home#NFSHomeDirectory: }
-    [[ $agent_home == /* && $agent_home != / && $agent_home != *[[:cntrl:]]* && $agent_home != *'"'* && $agent_home != *\\* ]] || fail "Unsupported login home path"
+    valid_home "$agent_home" || fail "Unsupported login home path"
     # shellcheck disable=SC2016 # Expanded in the login user shell.
     as_user "$agent" /bin/bash -p -c '
         [[ -d $1 && ! -L $1 && -O $1 && ! -L $1/.config &&
@@ -198,8 +231,15 @@ create_account() {
 }
 
 bootstrap() {
-    bootstrap_json=$(as_user "$role" "$bin" owner-bootstrap --dir "$service" --rp-id "$host" \
-        --origin "https://$host" --display-name "$display" --agent-label "$label") || fail "Bootstrap failed"
+    local reason
+    if ! bootstrap_json=$(as_user "$role" "$bin" owner-bootstrap --dir "$service" --rp-id "$host" \
+        --origin "https://$host" --display-name "$display" --agent-label "$label"); then
+        # A failure carries no invitation; still read only its error member.
+        reason=$(printf '%s' "$bootstrap_json" | plutil -extract error raw -o - - 2>/dev/null) || reason=''
+        unset bootstrap_json
+        if [[ -n $reason && $reason != *[[:cntrl:]]* ]]; then fail "Bootstrap failed: $reason"; fi
+        fail "Bootstrap failed"
+    fi
     invitation=$(printf '%s' "$bootstrap_json" | plutil -extract invitation raw -o - - 2>/dev/null)
     expires=$(printf '%s' "$bootstrap_json" | plutil -extract expires_at raw -o - - 2>/dev/null)
     unset bootstrap_json
@@ -319,29 +359,43 @@ confirm_host() {
 check_route() {
     # curl resolves the public name itself (exit 6 means DNS failure).
     # Disable curlrc, proxies and redirects. Never print remote content or URLs.
-    local response info status location reason
+    # Fail safe: only a confirmed Access login gate releases the invitation.
+    local response info status location reason result
     local login='^https://[a-zA-Z0-9.-]+[.]cloudflareaccess[.]com/cdn-cgi/access/login/'
-    if response=$(curl -q --noproxy '*' --silent --max-time 10 --max-filesize 524288 \
-        --max-redirs 0 --write-out '\n%{http_code}|%{redirect_url}' "https://$host/"); then
-        info=${response##*$'\n'}
-        status=${info%%|*}
-        location=${info#*|}
-        if [[ $status == 200 && $response == *'<title>Your Signet '* &&
-              $response == *'<body data-preview="false">'* ]]; then
-            # Never reveal the invitation while anyone can reach the enrollment page.
-            fail "Anonymous request reached the Signet owner page at https://$host/. The invitation is withheld. Disable the route, require Cloudflare Access for $host, discard this installation and install again."
+    while :; do
+        if (( $(now) >= expires )); then
+            fail "The invitation expired at $expiry_local before Cloudflare Access was confirmed for https://$host/. It was never shown. Fix the Tunnel and Access, remove this installation with the command below and install again."
         fi
-        if [[ $status == 30[12378] && ( $location =~ $login || $location == "https://$host/cdn-cgi/access/login/"* ) ]]; then
-            say "Cloudflare Access stopped the request at its login redirect (expected). Sign in on the phone to check the origin."
-            return
+        result=0
+        response=$(curl -q --noproxy '*' --silent --max-time "$route_timeout" --max-filesize "$route_max_bytes" \
+            --max-redirs 0 --write-out '\n%{http_code}|%{redirect_url}' "https://$host/") || result=$?
+        if (( result == 0 )); then
+            info=${response##*$'\n'}
+            status=${info%%|*}
+            location=${info#*|}
+            if [[ $status == 200 && $response == *'<title>Your Signet '* &&
+                  $response == *'<body data-preview="false">'* ]]; then
+                # Never reveal the invitation while anyone can reach the enrollment page.
+                fail "Anonymous request reached the Signet owner page at https://$host/. The invitation is withheld. Disable the route, require Cloudflare Access for $host, discard this installation and install again."
+            fi
+            if [[ $status == 30[12378] && ( $location =~ $login || $location == "https://$host/cdn-cgi/access/login/"* ) ]]; then
+                say "Cloudflare Access stopped the request at its login redirect (expected). Sign in on the phone to check the origin."
+                return
+            fi
+            reason="https://$host/ returned HTTP $status instead of the Cloudflare Access login redirect."
+        else
+            case $result in
+                6) reason="DNS for $host does not resolve yet." ;;
+                7) reason="Could not connect to https://$host/ yet." ;;
+                28) reason="https://$host/ did not answer within $route_timeout seconds." ;;
+                63) reason="https://$host/ sent an answer larger than $route_max_bytes bytes." ;;
+                35|51|53|54|58|59|60|64|66|77|80|82|83|90|91) reason="Could not establish a trusted TLS connection to https://$host/ yet (curl exit $result)." ;;
+                *) reason="The check of https://$host/ failed with curl exit $result." ;;
+            esac
         fi
-        reason="The public route did not return the owner page or Access login (HTTP $status)."
-    elif [[ $? == 6 ]]; then
-        reason="Could not resolve $host."
-    else
-        reason="Could not connect securely to https://$host/."
-    fi
-    say "$reason Enrollment cannot work until the route is ready. The invitation remains valid until $expiry_local."
+        say "Waiting for the Cloudflare Access login gate: $reason The invitation is withheld until Access is confirmed. Checking again in $route_retry seconds. The invitation expires at $expiry_local."
+        sleep "$route_retry"
+    done
 }
 
 show_invitation() {
@@ -350,7 +404,7 @@ show_invitation() {
 
 install_steps() {
     say "The Cloudflare Tunnel to $url (Host $host) and Cloudflare Access policy for $host must already exist."
-    say "Complete enrollment within 15 minutes of this command finishing. The printed expiry is the exact deadline."
+    say "The invitation lasts 15 minutes from bootstrap, including any wait for the public route. The printed expiry is the exact deadline."
     if (( dry )); then
         say "DRY RUN: plan only, no changes or credentials generated"
     else
@@ -382,7 +436,7 @@ install_steps() {
     if (( dry )); then write_plist; else start_daemon; fi
     say "g. Verify $agent cannot open $service/owner.seed, $service/authority.sqlite or $data and only the daemon listens on 127.0.0.1:$port"
     if (( ! dry )); then verify_isolation; fi
-    say "h. Resolve $host and check https://$host/ without following redirects"
+    say "h. Resolve $host and check https://$host/ without following redirects. Recheck every $route_retry seconds until the Cloudflare Access login gate is confirmed, and withhold the invitation until then. Stop if the owner page is open or the invitation expires"
     if (( ! dry )); then check_route; fi
     say "1. Open https://$host/ on your phone and enroll before the invitation expires."
     say "2. Add a backup passkey now. Losing the only passkey locks you out permanently."
@@ -391,7 +445,7 @@ install_steps() {
     printf '  "signet": {\n    "bin": "%s",\n    "endpoint": "%s/api/agent",\n    "host": "%s",\n    "trust_config": "%s/trust.json",\n    "agent_key_file": "%s/agent.seed",\n    "issuer": "%s",\n    "inbox_url": "https://%s/"\n  }\n' \
         "$bin" "$url" "$host" "$identity" "$identity" "$issuer" "$host"
     if (( ! dry )); then
-        (( expires > $(date +%s) )) || fail "Enrollment invitation already expired"
+        (( expires > $(now) )) || fail "Enrollment invitation already expired"
         show_invitation
         unset invitation
     fi

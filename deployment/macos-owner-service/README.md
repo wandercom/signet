@@ -52,7 +52,7 @@ sudo deployment/macos-owner-service/install.sh \
 
 The installer defaults to `--agent-label "Local agent"` and `--issuer local-agent`.
 Use `--issuer NAME` to change the issuer in the printed settings. Choose 1–64
-lowercase ASCII letters, digits or hyphens. The other defaults are
+lowercase ASCII letters, digits or hyphens, not starting with a hyphen. The other defaults are
 `--agent-user` from `SUDO_USER`,
 `--service-user _signetowner` and `--port 4322`. Use the same hostname and
 port throughout. Compare the printed SHA-256 with your trusted build.
@@ -63,10 +63,17 @@ After the local checks the installer requests the public HTTPS page without
 credentials or redirects. An Access login redirect is expected. It confirms
 the gate, while phone sign-in tests the origin. If the owner page appears
 directly, anyone can reach enrollment. The installer then stops with an
-error and withholds the invitation and enrollment steps. Disable the route,
-require Access for the hostname, run the printed cleanup command and install
-again. For DNS, connection or other HTTP failures, the invitation is still
-shown. Fix the route before the printed deadline.
+error and withholds the invitation and enrollment steps, even if the page
+appears only after earlier checks failed. Disable the route, require Access
+for the hostname, run the printed cleanup command and install again.
+
+Any other result is inconclusive: DNS that does not resolve yet, a failed
+connection, or another HTTP status. The installer then keeps running and
+withholds the invitation. Every 5 seconds it prints what it is waiting for
+and checks again. It shows the invitation only after it sees the Access
+login redirect. If the invitation expires first, the installer stops without
+showing it and prints the cleanup command. Fix the Tunnel and Access, run that
+command and install again.
 The clock starts at bootstrap, so use the printed local time even if startup
 was slow.
 
@@ -119,9 +126,20 @@ cannot change.
    copy from `~/.config/signet-agent`.
 3. Compare its SHA-256 with the service copy, using `shasum -a 256` on both
    files as root. Record the digest with the issuer's configuration.
-4. Verify every approval with that pin before any effect, for example
-   `signet external-verify --trust-config /path/to/issuer/pins/trust.json`.
-   Equivalently, pin the owner public key, authority ID and agent client key
+4. Verify every approval with that pin before any effect. The issuer computes
+   the request digest itself, from the exact request it is about to execute.
+   Never take the digest, issuer name or trust data from the agent. For
+   example, with the approval object saved to `approval.json`:
+
+   ```sh
+   signet external-verify --trust-config /path/to/issuer/pins/trust.json \
+     --approval @approval.json --issuer local-agent \
+     --request-digest "$ISSUER_COMPUTED_REQUEST_DIGEST"
+   ```
+
+   Use the issuer name from the agent's `signet` block, and 64 lowercase
+   hexadecimal characters for the digest. Add `--client-key` if more than
+   one agent key is registered. Equivalently, pin the owner public key, authority ID and agent client key
    from that file in the issuer's own protected configuration. Then enforce
    one-time use as described in the
    [authority service guide](../../docs/authority-service.md).

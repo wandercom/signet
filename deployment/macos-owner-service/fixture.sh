@@ -7,13 +7,21 @@ root=$1
 operation=$2
 shift 2
 [[ $root == /* && $root != / && -d $root && -O $root && -f $root/.fixture ]] || exit 1
+# The functions and settings under test, also checked as ShellCheck input.
+# shellcheck source-path=SCRIPTDIR source=install.sh disable=SC1091
 source "$here/install.sh"
 parse_args --dry-run --yes --hostname approve.example.com --binary /usr/bin/true \
     --display-name Example --agent-user alice
-dry=0
-paths
-receipt=$code/installation
-uninstaller=$here/uninstall.sh
+# Settings read by the sourced functions; paths() assigns code.
+# shellcheck disable=SC2034,SC2154
+{
+    dry=0
+    paths
+    receipt=$code/installation
+    route_retry=60
+    uninstaller=$here/uninstall.sh
+}
+# shellcheck source-path=SCRIPTDIR source=uninstall.sh disable=SC1091
 if [[ $operation == uninstall ]]; then source "$here/uninstall.sh"; fi
 
 terminal_check() { :; }
@@ -21,36 +29,58 @@ show_invitation() { [[ ${#invitation} == 64 ]]; say "Fixture invitation shown"; 
 chown() {
     if [[ ${stop:-} == receipt && $2 == "$code" ]]; then exit 12; fi
 }
+# shellcheck disable=SC2154 # paths() assigns data.
 mkdir() {
     if [[ $stop == data && ${3:-} == "$data" ]]; then exit 12; fi
     command mkdir "$@"
 }
+# shellcheck disable=SC2154 # paths() assigns plist.
 chmod() {
     if [[ ${stop:-} == plist && $2 == "$plist" ]]; then exit 12; fi
     command chmod "$@"
 }
-sleep() { :; }
+# A fake clock: sleeping advances it instantly, so expiry tests run fast.
+now() {
+    if [[ -f $root/clock ]]; then cat "$root/clock"; else date +%s; fi
+}
+sleep() {
+    local current
+    current=$(now)
+    echo "$(( current + $1 ))" > "$root/clock"
+}
 pgrep() {
     if [[ -f $root/busy ]]; then return 0; fi
     if [[ -f $root/unknown ]]; then return 2; fi
     return 1
 }
 curl() {
-    # An install with stop "anonymous" reaches the owner page without Access.
-    if [[ $operation != route && ( $stop != anonymous || ${!#} != "https://approve.example.com/" ) ]]; then
+    if [[ ${!#} != "https://approve.example.com/" ]]; then
+        # Local health check.
         [[ $stop != timeout ]]; return
     fi
-    [[ $1 == -q && ${!#} == "https://approve.example.com/" && "$*" == *"--max-redirs 0"* &&
+    [[ $1 == -q && "$*" == *"--max-redirs 0"* &&
        "$*" != *"--location"* && "$*" != *"-L"* && "$*" != *"$invitation"* ]] || return 9
-    case $stop in
-        page|anonymous) cat "$here/../../crates/signet/src/authority/owner/assets/index.html"; echo '200|' ;;
+    # Successive public checks follow the scripted responses; the last one repeats.
+    local count=0 response
+    if [[ -f $root/route-checks ]]; then count=$(cat "$root/route-checks"); fi
+    echo "$(( count + 1 ))" > "$root/route-checks"
+    if (( count >= ${#responses[@]} )); then count=$(( ${#responses[@]} - 1 )); fi
+    response=${responses[count]}
+    case $response in
+        page) cat "$here/../../crates/signet/src/authority/owner/assets/index.html"; echo '200|' ;;
         access) echo '302|https://team.cloudflareaccess.com/cdn-cgi/access/login/approve.example.com' ;;
         other) echo '302|https://outside.invalid/' ;;
         broken) echo '502|' ;;
         dns) return 6 ;;
         connect) return 7 ;;
+        timeout) return 28 ;;
+        large) return 63 ;;
+        tls) return 60 ;;
+        reset) return 56 ;;
+        *) return 9 ;;
     esac
 }
+# shellcheck disable=SC2154 # parse_args() assigns role.
 id() {
     if [[ ${2:-} == alice ]]; then echo 501
     elif [[ -f $root/Users/$role ]]; then echo 497
@@ -80,6 +110,7 @@ launchctl() {
         bootout) rm "$root/loaded" ;;
     esac
 }
+# shellcheck disable=SC2154 # paths() assigns bin.
 install() {
     if [[ $8 == "$bin" ]]; then
         [[ $stop != binary ]] || exit 12
@@ -95,15 +126,21 @@ lsof() {
     [[ $stop != listener ]] || return 1
     printf 'p123\nn127.0.0.1:4322\n'
 }
+# shellcheck disable=SC2154 # paths() assigns bin and service.
 as_user() {
     shift
     if [[ $1 == "$bin" ]]; then
         [[ $stop != bootstrap ]] || return 1
+        if [[ $stop == bootstrap-error ]]; then
+            # Like signet: a JSON error on stdout. The extra member must never be printed.
+            printf '{"ok":false,"error":"owner state already exists","invitation":"private-sentinel"}\n'
+            return 1
+        fi
         mkdir "$service"
         touch "$service"/{owner.seed,trust.json,owner.json,authority.sqlite,executor.seed}
         head -c 32 /dev/zero > "$service/agent.seed"
         [[ $stop != state ]] || return 1
-        printf '{"invitation":"%064d","expires_at":%s}\n' 0 "$(( $(date +%s) + 900 ))"
+        printf '{"invitation":"%064d","expires_at":%s}\n' 0 "$(( $(now) + 900 ))"
     elif [[ ${5:-} == verify ]]; then
         [[ $stop != isolation ]]
     elif [[ $1 == /bin/cat && $2 == "$service/$stop" ]]; then
@@ -115,14 +152,28 @@ as_user() {
 if [[ $operation == uninstall ]]; then
     uninstall "$@"
 elif [[ $operation == route ]]; then
-    stop=$1
-    invitation=private-sentinel
-    expiry_local=deadline
+    # Arguments: the scripted public responses, in order.
+    stop=route
+    responses=("$@")
+    # Read by check_route.
+    # shellcheck disable=SC2034
+    {
+        invitation=private-sentinel
+        expiry_local=deadline
+        expires=$(( $(now) + 300 ))
+    }
     check_route
 elif [[ $operation == confirm ]]; then
     confirm_host <<< "$1"
 else
+    # Arguments: the stop point, then optional scripted public responses.
+    # By default Access gates the route, or the owner page is open for "anonymous".
     stop=$1
+    shift
+    if (( $# )); then responses=("$@")
+    elif [[ $stop == anonymous ]]; then responses=(page)
+    else responses=(access)
+    fi
     mkdir -p "$root"/{private/var/log,Library/LaunchDaemons,usr/local,Users,Groups,home}
     set -E
     trap 'echo "Failure line $LINENO in ${FUNCNAME[0]:-main}" >&2' ERR
