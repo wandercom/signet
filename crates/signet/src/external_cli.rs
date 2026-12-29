@@ -669,12 +669,16 @@ async fn post(url: reqwest::Url, host: Option<&str>, signed: &SignedMessage) -> 
         bytes.extend_from_slice(&chunk);
     }
     if !response.status().is_success() {
-        // Recognize only the exact local service error. Never echo a response body.
+        // Recognize only two exact errors of the service. Never echo a response body.
+        let error = serde_json::from_slice::<Value>(&bytes).unwrap_or_default()["error"].take();
         if response.status() == reqwest::StatusCode::FORBIDDEN
-            && serde_json::from_slice::<Value>(&bytes)
-                .is_ok_and(|v| v["error"] == Rejected("unexpected host").to_string())
+            && error == Rejected("unexpected host").to_string()
         {
             return Err(Rejected("service refused the request host"));
+        }
+        // The owner's answer to this very request: the agent needs no other, and can stop asking.
+        if error == Rejected(DECLINED_EVERY_TIME).to_string() {
+            return Err(Rejected(DECLINED_EVERY_TIME));
         }
         return Err(Rejected("agent request rejected by service"));
     }

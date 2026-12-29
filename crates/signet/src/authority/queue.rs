@@ -15,7 +15,8 @@ pub(crate) const REMEMBER_SECONDS: i64 = 3600;
 
 const STOPPED: &str = "the owner stopped new requests";
 const BLOCKED: &str = "the owner blocked this agent";
-pub(crate) const REFUSED: &str = "the owner declines this request every time";
+/// Also what the agent's command says, word for word.
+pub const REFUSED: &str = "the owner declines this request every time";
 
 /// The rows hold only exceptions: an agent without one can ask as usual.
 pub(crate) fn schema(connection: &Connection) -> Result<()> {

@@ -311,7 +311,9 @@ pinned origin, for example `--host localhost:4399` for
 `http://localhost:4399`. The override is restricted to loopback endpoints.
 Only the HTTP Host header changes. The endpoint still determines the
 connection destination. A Host mismatch produces `service refused the request
-host` without exposing the service response.
+host` without exposing the service response. A proposal that the owner declines by rule
+fails with `the owner declines this request every time`: that is the owner's answer, so the
+agent can stop asking. Any other refusal reads `agent request rejected by service`.
 
 Commands print one JSON object. Success gives `ok: true` and exit 0. Failure
 gives `ok: false` with an error and exit 1. Proposing returns `proposal_id`, and

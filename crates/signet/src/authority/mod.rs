@@ -10,6 +10,7 @@ pub mod owner;
 mod proposals;
 pub use inbox::Find;
 pub use proposals::external_document_problem;
+pub use queue::REFUSED as DECLINED_EVERY_TIME;
 mod queue;
 pub mod rings;
 mod types;
