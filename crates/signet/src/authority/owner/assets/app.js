@@ -301,7 +301,7 @@ function waits() {
 // The list of waiting requests, with the open one beside it.
 // Says what tells one request from another with the same title.
 const requestAbout = r => r.review.kind==='purchase' ? h(`${r.review.purchase.merchant}, ${money(r.review.purchase.currency,r.review.purchase.total_minor)}`)
-  : r.review.kind==='pass' ? h(`${r.review.action}, at ${r.review.checker}`)
+  : r.review.kind==='pass' ? h(`${r.review.action}, at ${r.review.checker}, for ${holderName(r.review)} (${short(r.review.holder)}), ${plural(r.review.uses,'time')}`)
   : r.review.kind==='external' ? h(`${r.review.issuer}, ${short(r.review.request_digest)}`)
   : r.review.after?.kind==='spend_limit' ? h(`${r.review.after.merchant}, up to ${money(r.review.after.currency,r.review.after.total_minor)}, rule ${r.review.rule_id}`)
   : r.review.rule_id ? h(`Only the rule ${r.review.rule_id}`) : h(`Only the permission ${short(r.review.grant_id)}`);
@@ -339,7 +339,8 @@ function uncollected() {
 function passesOut() {
   const passes=data.passes||[];
   if(!passes.length) return '';
-  const rows=passes.map(r=>`<div class="record-row"><strong>${h(r.review.title)}</strong><p>${requestAbout(r)} · Asked for by ${h(r.agent_label)}<br>Until ${clock(r.ends)}</p><button type="button" class="secondary" data-action="withdraw-pass" data-id="${h(r.proposal_id)}" aria-label="Take back ${h(r.review.title)}: ${requestAbout(r)}">Take back</button></div>`).join('');
+  const limits=r=>r.review.limits==='{}'?'Nothing else goes with it':`Only with ${r.review.limits.length>200?r.review.limits.slice(0,200)+'…':r.review.limits}`;
+  const rows=passes.map(r=>`<div class="record-row"><strong>${h(r.review.title)}</strong><p>${requestAbout(r)}<br>${h(limits(r))}<br>Asked for by ${h(r.agent_label)} · Until ${clock(r.ends)}</p><button type="button" class="secondary" data-action="withdraw-pass" data-id="${h(r.proposal_id)}" aria-label="Take back ${h(r.review.title)}: ${requestAbout(r)}. ${h(limits(r))}">Take back</button></div>`).join('');
   return `<section class="tile uncollected"><h3>Passes that agents carry</h3><p>Each works at the one place it names, without asking you. When you take one back, that place refuses it as soon as it reads the new list.</p>${rows}</section>`;
 }
 function inbox() {

@@ -136,20 +136,32 @@ pub enum ExternalCommand {
         /// The list from withdrawn-passes. Without one that can be read, the answer is no
         #[arg(long, value_name = "@FILE")]
         withdrawn: String,
-        /// How old that list may be. A pass that the owner took back can work for this long
-        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i64).range(1..=2_592_000))]
+        /// How old that list may be. A pass that the owner took back can work for this long.
+        /// Signet gives out one list for up to 30 seconds, so a minute is the least
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i64).range(60..=2_592_000))]
         withdrawn_max_age: i64,
     },
-    /// Get the signed list of the passes that the owner took back, for pass-check
+    /// Get the signed list of the passes that the owner took back, for pass-check. Or check
+    /// a list that came another way, without reaching Signet
     WithdrawnPasses {
         #[arg(long)]
         trust_config: PathBuf,
         /// The owner service, with the path /api/withdrawn-passes
-        #[arg(long)]
-        endpoint: String,
+        #[arg(long, conflicts_with = "list", required_unless_present = "list")]
+        endpoint: Option<String>,
         /// Send the pinned Host header to a loopback endpoint
-        #[arg(long, value_name = "HOSTNAME[:PORT]")]
+        #[arg(long, value_name = "HOSTNAME[:PORT]", requires = "endpoint")]
         host: Option<String>,
+        /// A list that was carried here
+        #[arg(long, value_name = "@FILE")]
+        list: Option<String>,
+    },
+    /// Print the public key of an agent's key file, and create the file if it isn't there.
+    /// An agent that carries a pass needs a key, and no registration with Signet
+    AgentKey {
+        /// Created with mode 0600, in a 0700 directory
+        #[arg(long)]
+        agent_key_file: PathBuf,
     },
     /// Create a private SQLite owner directory and print a single enrollment invitation
     OwnerBootstrap {
@@ -446,13 +458,21 @@ impl ExternalCommand {
                 trust_config,
                 endpoint: url,
                 host,
+                list,
             } => {
                 let trust = trust(&trust_config)?;
-                let url = endpoint(&url, "/api/withdrawn-passes")?;
-                let answer = ask(url, host.as_deref(), None).await?;
-                let list: SignedMessage = serde_json::from_value(answer)?;
+                let list: SignedMessage = match (list, url) {
+                    (Some(list), _) => serde_json::from_slice(&input(&list, MAX_MESSAGE)?)?,
+                    (None, url) => {
+                        let url = endpoint(&url.unwrap_or_default(), "/api/withdrawn-passes")?;
+                        serde_json::from_value(ask(url, host.as_deref(), None).await?)?
+                    }
+                };
                 let known = verify_withdrawn(&list, &trust.owner_key, &trust.authority_id, now())?;
                 Ok(json!({"ok":true,"issued_at":known.issued_at,"withdrawn":list}))
+            }
+            Self::AgentKey { agent_key_file } => {
+                Ok(json!({"ok":true,"client_key":own_key(&agent_key_file)?}))
             }
         }
     }
@@ -626,26 +646,14 @@ fn directory(path: &Path) -> &Path {
     }
 }
 
+/// The public key of an agent. Its key file is created if it isn't there.
 #[cfg(unix)]
-fn add_agent(
-    database: &Path,
-    trust_path: &Path,
-    owner_path: &Path,
-    label: &str,
-    key_file: &Path,
-) -> std::result::Result<Value, ExternalError> {
+fn own_key(key_file: &Path) -> Result<String> {
     use std::os::unix::fs::PermissionsExt;
-    let same_files = |trust: &AuthorityConfig, config: &OwnerConfig| {
-        same_service(trust_path, "authority_id", "agent_keys", &json!(trust))?;
-        same_service(owner_path, "user_id", "agent_labels", &json!(config))
-    };
-    // Before a key is made, and while the new agent isn't in the store: files that name it
-    // already come from a newer copy of the store.
-    owner::with_configuration(database, same_files)?;
     if !key_file.try_exists()? {
         let parent = fs::symlink_metadata(directory(key_file))?;
         if !parent.is_dir() || parent.permissions().mode() & 0o7777 != 0o700 {
-            return Err(Rejected("agent key requires mode 0600 in a 0700 directory").into());
+            return Err(Rejected("agent key requires mode 0600 in a 0700 directory"));
         }
         // Whole or not at all, and never over a key that came in the meantime. It stays if
         // the agent is refused: another run may be registering it, and the next one uses it.
@@ -658,13 +666,38 @@ fn add_agent(
     }
     // Also for a key that an earlier run made and may not have got this far with.
     fs::File::open(directory(key_file))?.sync_all()?;
+    Ok(hex::encode(
+        file_signer::load_agent(key_file)?.public_key_ed25519(),
+    ))
+}
+
+#[cfg(not(unix))]
+fn own_key(_key_file: &Path) -> Result<String> {
+    Err(Rejected("private file backend unavailable").into())
+}
+
+#[cfg(unix)]
+fn add_agent(
+    database: &Path,
+    trust_path: &Path,
+    owner_path: &Path,
+    label: &str,
+    key_file: &Path,
+) -> std::result::Result<Value, ExternalError> {
+    let same_files = |trust: &AuthorityConfig, config: &OwnerConfig| {
+        same_service(trust_path, "authority_id", "agent_keys", &json!(trust))?;
+        same_service(owner_path, "user_id", "agent_labels", &json!(config))
+    };
+    // Before a key is made, and while the new agent isn't in the store: files that name it
+    // already come from a newer copy of the store.
+    owner::with_configuration(database, same_files)?;
+    let client = own_key(key_file)?;
     let files = |trust: &AuthorityConfig, config: &OwnerConfig| -> Result<_> {
         Ok([
             (trust_path, serde_json::to_vec_pretty(trust)?),
             (owner_path, serde_json::to_vec_pretty(config)?),
         ])
     };
-    let client = hex::encode(file_signer::load_agent(key_file)?.public_key_ed25519());
     let mut unwritable = None;
     owner::add_agent(database, &client, label, |trust, config| {
         same_files(trust, config)?;

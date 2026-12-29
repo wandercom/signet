@@ -398,7 +398,11 @@ The agent asks with everything that the owner has to judge:
 - It ends within 30 days, and the request for it ends no later than the pass would.
 
 ```sh
-# The agent asks, then polls until the owner answered. Save the "pass" object.
+# The agent that will carry it makes its key once. This prints the public key, "holder" above.
+# The key isn't registered with Signet, and its file never leaves that machine.
+signet agent-key --agent-key-file carrier.seed
+
+# A registered agent asks, then polls until the owner answered. Save the "pass" object.
 signet agent-propose-pass --endpoint http://localhost:4322/api/agent \
   --trust-config trust.json --agent-key-file agent.seed --pass @asked.json
 signet agent-pass-status --endpoint http://localhost:4322/api/agent \
@@ -407,9 +411,11 @@ signet agent-pass-status --endpoint http://localhost:4322/api/agent \
 # The checker gets the list now and then, from anywhere that has it. Save "withdrawn".
 signet withdrawn-passes --endpoint http://localhost:4322/api/withdrawn-passes \
   --trust-config trust.json
+# If someone carries the list over instead, check that it is the owner's.
+signet withdrawn-passes --list @carried.json --trust-config trust.json
 
 # For one step, the checker writes step.json, the agent signs it, and the checker decides.
-signet pass-present --pass @pass.json --request @step.json --agent-key-file agent.seed
+signet pass-present --pass @pass.json --request @step.json --agent-key-file carrier.seed
 signet pass-check --trust-config trust.json --checker build-machine --pass @pass.json \
   --request @step.json --presentation "$PRESENTATION" \
   --withdrawn @withdrawn.json --withdrawn-max-age 3600
@@ -434,7 +440,12 @@ one that another agent shows, one for another checker, one that hasn't started, 
 is used up or was taken back, and any step outside the limits. It also refuses when the
 list of withdrawn passes is missing, not signed by the owner, or older than
 `--withdrawn-max-age`. A pass that the owner took back can work for that long, so choose the
-time by what a step can do. Clocks may differ by 30 seconds.
+time by what a step can do. A minute is the least, because Signet gives out one list for up
+to 30 seconds. Clocks may differ by 30 seconds, and a pass ends by the checker's own.
+
+Signet signs nothing for an agent that the owner blocked, whoever asked for the pass, and
+declines what waits for it. It also refuses to ask about a number beyond 9007199254740991,
+which a browser would show to the owner as another one. Give a text in its place.
 
 A pass is an [agent-safe](https://github.com/jmcentire/agent-safe) token. Its limits are the
 policy inside it, which Signet writes from the fields above and the owner's key signs
