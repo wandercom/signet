@@ -224,7 +224,9 @@ it. The reply has the original `proposal_id`, `review` and `expires_at`, and the
 `state` is `rejected` once a decline can't be undone any more. A client that wants
 two of the same external action needs two request digests.
 A stop refuses new proposals with `the owner stopped new requests`. A blocked
-client's messages all fail with `the owner blocked this agent`. See
+client's messages all fail with `the owner blocked this agent`. A proposal that the owner
+declines by rule fails with `the owner declines this request every time`. Asking again
+doesn't help until the owner removes the rule or it ends. See
 [When there are too many requests](owner-approval.md#when-there-are-too-many-requests).
 
 After fresh user verification, approval spends one owner nonce and stores one

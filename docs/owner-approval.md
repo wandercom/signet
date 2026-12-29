@@ -122,8 +122,25 @@ wait or a change to the rules, the same request can be made again.
 
 **Declined earlier**, in the **Agents** view, lists each remembered no with its end.
 A passkey lets the agent ask one of them again, or all of them. That approves nothing.
-An agent can still avoid the memory by changing the request a little each time. The
-limit on waiting requests, a mute and a block are there for that.
+An agent can still avoid the memory by changing the request a little each time. A
+rule for the whole type, the limit on waiting requests, a mute and a block are there for
+that.
+
+**Decline this every time**, under an open request, makes a rule of the no. From then on
+the agent is told `the owner declines this request every time` and the owner isn't asked:
+
+- **Only exactly this** covers the same request until anything it would do changes, such
+  as the price, the item or the digest. Then the owner is asked again. As above, new
+  words alone don't count.
+- **Every one of its type** covers the same agent and the same issuer, or the same
+  kind for a request that isn't external.
+
+The owner chooses its end: a day, a week, 30 days or until they remove it. The rule also
+declines what already waits and fits. **Undo** puts that back and removes the rule with it.
+It outlasts changes to other rules. It only stops the asking: what a standing rule allows
+is still allowed. Making and removing one each need a passkey. **Your rules** lists them,
+with how often each was used and when last. What they decline is counted there and
+otherwise not kept, so a flood of it fills nothing.
 
 The **Agents** view shows each registered agent with what it has waiting:
 
@@ -135,6 +152,8 @@ The **Agents** view shows each registered agent with what it has waiting:
 | **Show again** | Ends the mute early. | Yes |
 | **Block** | Refuses every message from one agent, also where a standing rule would allow the action. Declines what it has waiting, without an undo. A purchase grant that it already has can't be reserved. | No |
 | **Let it ask again**, **Forget them all** | Forgets a remembered no, so the same request can come back. | Yes |
+| **Decline this every time** | Says no to the same request, or to every one of its type from that agent, without asking the owner. | Yes |
+| **Ask me again** | Removes such a rule. What was declined stays declined. | Yes |
 | **Unblock** | Lets the agent ask again. What was declined stays declined. | Yes |
 
 Controls that only take something away act at once in a signed-in session, so they

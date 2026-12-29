@@ -30,3 +30,8 @@
 .finder .link { text-align:left; min-width:0; overflow-wrap:anywhere; }
 .finder li .secondary { flex-shrink:0; }
 .found { margin:0 4px 12px; font-size:.85rem; overflow-wrap:anywhere; }
+.always { margin-top:18px; font-size:.85rem; }
+.always summary { cursor:pointer; padding:10px 0; color:var(--muted); }
+.always .form { margin-top:10px; }
+.refusals { margin-top:20px; }
+.refusals strong { overflow-wrap:anywhere; }

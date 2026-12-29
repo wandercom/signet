@@ -233,7 +233,13 @@ impl Authority {
             executor,
             revision,
             now,
-        )?;
+        );
+        if matches!(value, Err(AuthorityError::Rejected(queue::REFUSED))) {
+            // Only its nonce is kept, and the count of how often the owner's rule applied.
+            tx.commit()?;
+            return value;
+        }
+        let value = value?;
         audit(&tx, "authenticated_request", signed, now)?;
         tx.commit()?;
         Ok(value)

@@ -66,6 +66,19 @@ pub enum OwnerIntent {
         through: i64,
         list: String,
     },
+    /// Decline one waiting request, and every later one that is the same in what it would
+    /// do, or that comes from the same agent about the same topic.
+    RejectAlways {
+        proposal_id: String,
+        /// Only the exact request, until anything in it changes.
+        exact: bool,
+        /// How long. Without it, until the owner removes it.
+        days: Option<u16>,
+    },
+    /// Let an agent ask again for what was declined every time.
+    AcceptAgain {
+        id: i64,
+    },
     ResumeRequests,
     UnmuteAgent {
         client_key: String,
@@ -96,6 +109,8 @@ pub enum OwnerControl {
 }
 /// Requests picked by hand for one decline. Declining a whole agent has no such limit.
 const SELECTED_LIMIT: usize = 500;
+/// The longest that a rule to decline can have an end. After that, it is one without.
+const REFUSAL_DAYS: u16 = 365;
 struct Session {
     csrf: String,
     expires: i64,
@@ -667,6 +682,24 @@ impl OwnerService {
                 json!({"title":"Decline these requests","requests":declines.len(),
                     "agent_label":client.map(|client| agent_label(&self.config, client)),"topic":topic,"effect":DECLINE_EFFECT})
             }
+            OwnerIntent::RejectAlways {
+                proposal_id,
+                exact,
+                days,
+            } => {
+                if days.is_some_and(|days| !(1..=REFUSAL_DAYS).contains(&days)) {
+                    return reject("choose 1 to 365 days, or no end");
+                }
+                let p = live_proposal(&tx, proposal_id, rev, time)?;
+                fingerprint = Some(proposal_digest(&p));
+                expires = expires.min(p["expires_at"].as_i64().unwrap_or(time));
+                let client = p["client_key"].as_str().unwrap_or_default();
+                json!({"title":"Decline this every time","request":p["review"]["title"],"exact":exact,"days":days,
+                    "agent_label":agent_label(&self.config, client),"effect":"The agent gets a no without you being asked. Nothing is approved."})
+            }
+            OwnerIntent::AcceptAgain { .. } => {
+                json!({"title":"Let this be asked again","effect":"It can come back to your list. This approves nothing."})
+            }
             OwnerIntent::ResumeRequests => {
                 json!({"title":"Accept new requests again","effect":"Your agents can ask you again. This approves nothing."})
             }
@@ -912,6 +945,23 @@ impl OwnerService {
             OwnerIntent::RejectSelected { .. } | OwnerIntent::RejectWaiting { .. } => {
                 declined(queue::decline(&tx, &declines, rev, now())?)?
             }
+            OwnerIntent::RejectAlways {
+                proposal_id,
+                exact,
+                days,
+            } => {
+                let time = now();
+                let p = live_proposal(&tx, proposal_id, rev, time)?;
+                if expected_digest.as_deref() != Some(&proposal_digest(&p)) {
+                    return reject("reviewed proposal changed");
+                }
+                let until = days.map(|days| time + i64::from(days) * 86_400);
+                declined(queue::refuse(&tx, proposal_id, *exact, until, rev, time)?)?
+            }
+            OwnerIntent::AcceptAgain { id } => {
+                queue::accept_again(&tx, *id)?;
+                json!({"state":"accepted_again"})
+            }
             OwnerIntent::ResumeRequests => {
                 queue::resume(&tx)?;
                 json!({"state":"resumed"})
@@ -1084,6 +1134,10 @@ impl OwnerService {
         for request in remembered["requests"].as_array_mut().into_iter().flatten() {
             name_agent(request, &self.config);
         }
+        let mut refusals = queue::refusals(&tx, time)?;
+        for refusal in &mut refusals {
+            name_agent(refusal, &self.config);
+        }
         let credentials=tx.prepare("SELECT id,label,created,last_used FROM owner_credentials WHERE revoked=0 ORDER BY created,id")?.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"created_at":r.get::<_,i64>(2)?,"last_used":r.get::<_,Option<i64>>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let rules = tx
             .prepare("SELECT id,version,body FROM rules WHERE body IS NOT NULL ORDER BY id")?
@@ -1113,7 +1167,7 @@ impl OwnerService {
         let list = queue::list_name(&tx, time)?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"stopped":stopped,"undo":undo,"remembered":remembered,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"refusals":refusals,"stopped":stopped,"undo":undo,"remembered":remembered,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

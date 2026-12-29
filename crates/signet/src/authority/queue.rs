@@ -15,6 +15,7 @@ pub(crate) const REMEMBER_SECONDS: i64 = 3600;
 
 const STOPPED: &str = "the owner stopped new requests";
 const BLOCKED: &str = "the owner blocked this agent";
+pub(crate) const REFUSED: &str = "the owner declines this request every time";
 
 /// The rows hold only exceptions: an agent without one can ask as usual.
 pub(crate) fn schema(connection: &Connection) -> Result<()> {
@@ -28,7 +29,15 @@ pub(crate) fn schema(connection: &Connection) -> Result<()> {
             proposal_id TEXT PRIMARY KEY REFERENCES owner_proposals(id),
             client TEXT NOT NULL, external INTEGER NOT NULL,
             batch TEXT NOT NULL, undo_until INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS declines_queue ON declines(client,external,undo_until);",
+        CREATE INDEX IF NOT EXISTS declines_queue ON declines(client,external,undo_until);
+        CREATE TABLE IF NOT EXISTS refusals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client TEXT NOT NULL, topic TEXT NOT NULL,
+            effect TEXT NOT NULL, -- Empty for every request about that topic.
+            proposal_id TEXT NOT NULL REFERENCES owner_proposals(id),
+            batch TEXT NOT NULL, -- Undoing this decline removes the rule too.
+            until INTEGER, used INTEGER NOT NULL DEFAULT 0, last_used INTEGER,
+            UNIQUE(client,topic,effect));",
     )?;
     Ok(())
 }
@@ -152,9 +161,9 @@ pub(crate) fn muted(conn: &Connection, client: &str, now: i64) -> Result<bool> {
 }
 
 /// The requests to decline together: one agent's, or everything on the owner's list, which
-/// leaves out muted agents, and of those only one topic if it is given. `through` is the newest one that the owner's page counted and
-/// `list` is the name of its list, so a request that arrived or came back after that is
-/// never declined unseen.
+/// leaves out muted agents. With a topic, only those about that. `through` is the newest
+/// one that the owner's page counted and `list` is the name of its list, so a request that
+/// arrived or came back after that is never declined unseen.
 pub(crate) fn waiting(
     conn: &Connection,
     client: Option<&str>,
@@ -252,6 +261,7 @@ pub(crate) fn undo(tx: &Transaction<'_>, batch: &str, rev: u64, now: i64) -> Res
         params![batch, now, rev],
     )?;
     tx.execute("DELETE FROM declines WHERE batch=?1", [batch])?;
+    tx.execute("DELETE FROM refusals WHERE batch=?1", [batch])?;
     if restored == 0 {
         return reject("too late to undo: the agent may already have the answer");
     }
@@ -305,6 +315,109 @@ pub(crate) fn forget(
         return reject("this no is not remembered any more");
     }
     Ok(forgotten)
+}
+/// Declines a waiting request. From now on, also declines without asking the owner this
+/// exact request again, or every request of its agent about the same topic. It lasts until
+/// its end or until the owner removes it, also when other rules change.
+pub(crate) fn refuse(
+    tx: &Transaction<'_>,
+    proposal_id: &str,
+    exact: bool,
+    until: Option<i64>,
+    rev: u64,
+    now: i64,
+) -> Result<Option<Value>> {
+    let (client, topic, effect): (String, String, Option<String>) = tx.query_row(
+        "SELECT client,topic,effect FROM owner_proposals WHERE id=?1",
+        [proposal_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let effect = match effect {
+        _ if !exact => String::new(),
+        Some(effect) => effect,
+        // It was filed before effects were kept. It must not turn into a wider rule.
+        None => return reject("this request is too old for that; decline it once instead"),
+    };
+    let same: Vec<String> = tx
+        .prepare(
+            "SELECT id FROM owner_proposals
+             WHERE state='pending' AND expires>?1 AND revision=?2 AND client=?3 AND topic=?4
+               AND ?5 IN ('',effect)",
+        )?
+        .query_map(params![now, rev, client, topic, effect], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let Some(mut declined) = decline(tx, &same, rev, now)? else {
+        return Ok(None);
+    };
+    // The rule says no from here on. A no that is remembered as well would hide that.
+    tx.execute(
+        "UPDATE owner_proposals SET remembered=0
+         WHERE remembered>0 AND client=?1 AND topic=?2 AND ?3 IN ('',effect)",
+        params![client, topic, effect],
+    )?;
+    tx.execute("DELETE FROM refusals WHERE until<=?1", [now])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO refusals(client,topic,effect,proposal_id,batch,until)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            client,
+            topic,
+            effect,
+            proposal_id,
+            declined["batch"].as_str(),
+            until
+        ],
+    )?;
+    declined["every_time"] = json!(true);
+    Ok(Some(declined))
+}
+/// Whether the owner declines this request every time. Counts it if so.
+pub(crate) fn refused(
+    tx: &Transaction<'_>,
+    client: &str,
+    action: &str,
+    review: &str,
+    effect: &str,
+    now: i64,
+) -> Result<bool> {
+    let used = tx.execute(
+        &format!(
+            "UPDATE refusals SET used=used+1,last_used=?5
+             WHERE client=?1 AND topic={} AND effect IN ('',?4) AND (until IS NULL OR until>?5)",
+            inbox::topic_sql("?2", "?3")
+        ),
+        params![client, action, review, effect, now],
+    )?;
+    Ok(used > 0)
+}
+/// Lets an agent ask again for what was declined every time.
+pub(crate) fn accept_again(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    if tx.execute("DELETE FROM refusals WHERE id=?1", [id])? != 1 {
+        return reject("this is not declined every time any more");
+    }
+    Ok(())
+}
+/// What the owner declines every time, with an example of each, newest first.
+pub(crate) fn refusals(conn: &Connection, now: i64) -> Result<Vec<Value>> {
+    let summary = inbox::SUMMARY;
+    conn.prepare(&format!(
+        "SELECT r.id,r.client,r.topic,r.effect!='',r.until,r.used,r.last_used,{summary}
+         FROM refusals r JOIN owner_proposals p ON p.id=r.proposal_id
+         WHERE r.until IS NULL OR r.until>?1 ORDER BY r.id DESC"
+    ))?
+    .query_map([now], |r| {
+        let rule = json!({"id":r.get::<_, i64>(0)?,"client_key":r.get::<_, String>(1)?,
+            "topic":r.get::<_, String>(2)?,"exact":r.get::<_, bool>(3)?,
+            "until":r.get::<_, Option<i64>>(4)?,"used":r.get::<_, u64>(5)?,
+            "last_used":r.get::<_, Option<i64>>(6)?});
+        Ok((rule, r.get::<_, String>(7)?))
+    })?
+    .map(|row| {
+        let (mut rule, summary) = row?;
+        rule["review"] = inbox::summary_review(serde_json::from_str(&summary)?);
+        Ok(rule)
+    })
+    .collect()
 }
 /// Declines that can still be undone, newest first.
 pub(crate) fn undoable_batches(conn: &Connection, rev: u64, now: i64) -> Result<Vec<Value>> {

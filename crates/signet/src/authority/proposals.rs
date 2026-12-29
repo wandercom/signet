@@ -281,11 +281,18 @@ pub(crate) fn create(
     if let Some(earlier) = earlier(tx, client, &effect, rev, now)? {
         return Ok(earlier);
     }
+    let review = review(tx, c, client, action, documents, now)?;
+    let (action_json, review_json) = (
+        serde_json::to_string(action)?,
+        serde_json::to_string(&review)?,
+    );
+    if queue::refused(tx, client, &action_json, &review_json, &effect, now)? {
+        return reject(queue::REFUSED);
+    }
     // External proposals can wait up to a day, so they have their own queue:
     // filling it never blocks this client's purchases or rule changes.
     let external = matches!(action, ApprovedAction::External { .. });
     inbox::has_room(tx, client, external, share, rev, now)?;
-    let review = review(tx, c, client, action, documents, now)?;
     // External text lives only with its immutable review, never in the rule terms cache.
     if !matches!(action, ApprovedAction::External { .. }) {
         for (hash, body) in documents {
@@ -307,15 +314,7 @@ pub(crate) fn create(
              VALUES (?1,?2,?3,?4,?5,?6,?7,{})",
             inbox::topic_sql("?5", "?6")
         ),
-        params![
-            id,
-            client,
-            rev,
-            expires,
-            serde_json::to_string(action)?,
-            serde_json::to_string(&review)?,
-            effect
-        ],
+        params![id, client, rev, expires, action_json, review_json, effect],
     )?;
     Ok(
         json!({"proposal_id":id,"state":"pending","expires_at":expires,"policy_revision":rev,"review":review}),

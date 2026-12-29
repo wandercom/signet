@@ -45,11 +45,11 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, list, time, typed;
+  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, refusals, list, time, typed;
 
   const open = async (count, before) => {
     waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
-    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; list = '1.0'; typed = {}; time = Math.floor(Date.now() / 1000);
+    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; refusals = []; list = '1.0'; typed = {}; time = Math.floor(Date.now() / 1000);
     agents = [{client_key: 'f'.repeat(64), agent_label: 'An <agent>', blocked: false, muted_until: null}];
     before?.();
     return openTab();
@@ -96,7 +96,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
         agents: Object.fromEntries(agents.map(a => [a.client_key, a.agent_label])), requests: [], rules: [], passkeys: []}
         : ({waiting: listed().length, requests: summaries(listed()), rules: [], list, time,
         passkeys: [{id: 'key1', label: 'My key'}, {id: 'key2', label: 'My other key'}],
-        newest: waiting[0]?.filed ?? null, stopped, undo, remembered, groups: groups(),
+        newest: waiting[0]?.filed ?? null, stopped, undo, remembered, refusals, groups: groups(),
         agents: agents.map(a => ({waiting: waiting.length, newest: waiting[0]?.filed ?? null, ...a})),
         policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
       '/api/requests': body => {
@@ -867,11 +867,62 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   assert.match(page.html(), /found: Everything, soonest to expire first/);
   assert.match(page.html(), /value="ending" selected/);
 
+  const agentKey = 'f'.repeat(64);
+  // An open request becomes a rule that declines it, or all like it, from now on.
+  page = await open(1, () => {waiting[0].review.issuer = 'de<ploys';});
+  assert.match(page.html(), /<option value="topic">Every “External action for de&lt;ploys” from this agent</);
+  for (const [what, days, exact, end] of [['exact', '', true, null], ['topic', '7', false, 7]]) {
+    typed = {what, days};
+    sent(page, 'rejected', {declined: 2, every_time: true});
+    asked.length = 0;
+    await page.submit('always-form');
+    assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'reject_always', proposal_id: 'p0', exact, days: end});
+    assert.equal(page.nodes.notice.textContent, '2 requests declined. From now on, that happens without asking you.');
+  }
+  const rulesView = () => page.press('view', undefined, {view: 'rules'});
+  await rulesView();
+  assert.match(page.html(), /A clear place to start/);
+  assert.doesNotMatch(page.html(), /Declined every time|accept-again/);
+  const like = {...spent, client_key: agentKey, last_used: null, used: 0};
+  refusals = [{...like, id: 8, topic: 'purchase', exact: true, until: time + 86400},
+    {...like, id: 5, topic: 'external:de<ploys', exact: false, until: null, used: 3, last_used: time - 60}];
+  await page.press('refresh');
+  const [one, all] = page.html().split('data-id="8"');
+  assert.match(one, /A &lt;lamp&gt; \(only exactly this\)<[^]*USD 75\.00 · A &lt;shop&gt;<br>Until \d[^]*Not used yet/);
+  assert.ok(one.includes(new Date((time + 86400) * 1000).toLocaleString()));
+  assert.match(all, /Every “External action for de&lt;ploys”<[^]*<p>A &lt;shop&gt;<br>Until you remove it · Declined 3 times, last on /);
+  assert.ok(all.includes(new Date((time - 60) * 1000).toLocaleString()));
+  assert.doesNotMatch(page.html(), /<shop>|<lamp>|de<ploys/);
+  sent(page, 'accepted_again');
+  asked.length = 0;
+  await page.press('accept-again', '5');
+  assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'accept_again', id: 5});
+  assert.match(page.nodes.notice.textContent, /^Removed\. .*Nothing was approved\.$/);
+  // An expired request can't become one: its button goes with the others.
+  page = await open(1);
+  const always = {disabled: false};
+  page.context.document.querySelectorAll = selector => selector.includes('#always-form button') ? [always] : [];
+  vm.runInContext('data.requests[0].expires_at = detail.expires_at = 1; tick()', page.context);
+  assert.equal(always.disabled, true);
+  // The preview shows how it works.
+  page = await openTab(true);
+  await page.settle();
+  typed = {what: 'exact', days: '1'};
+  await page.submit('always-form');
+  assert.equal(page.state('data.requests.map(r => r.proposal_id)').join(), 'electronics,limit');
+  typed = {what: 'topic', days: ''};
+  await page.submit('always-form');
+  assert.equal(page.state('data.requests.map(r => r.proposal_id)').join(), 'limit');
+  assert.equal(page.state('data.remembered.requests.length'), 0);
+  await rulesView();
+  assert.match(page.html(), /Every “New rule”[^]*Until you remove it[^]*\(only exactly this\)[^]*Until \d/);
+  await page.press('accept-again', 'electronics');
+  assert.equal(page.state('data.refusals.map(r => r.id)').join(), 'lamp');
+
   // A group is one agent and one type. Its button shows it, or declines all of it.
   page = await open(9, () => {waiting[3].issuer = waiting[6].issuer = 'de<ploys';});
   assert.match(page.html(), /External action for de&lt;ploys · An agent<\/button> .*Decline 2</);
   await page.press('look', '1');
-  const agentKey = 'f'.repeat(64);
   assert.deepEqual(finds().at(-1), {text: '', client_key: agentKey, topic: 'external:de<ploys', ending: false, after: [4000000000, 8]});
   assert.deepEqual(page.rows(), ['p3']);
   assert.match(page.html(), /found: External action for de&lt;ploys · An &lt;agent&gt;\./);
