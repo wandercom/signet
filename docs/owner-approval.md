@@ -60,6 +60,9 @@ and review, owner session, credential epoch, revision and expiry. After verifica
 - An external approval gives the requesting agent a signed decision for another
   system when it comes for it. Signet issues no grant, changes no rule and performs no
   external action.
+- [A pass](authority-service.md#passes) is a signed yes that one agent carries to a machine
+  that can't reach Signet. You see who carries it, the one place where it counts, each
+  parameter with what you allow for it, how often it works and when it ends.
 - A decline ends only the requests that it names, after fresh verification. Nothing
   can approve them any more, and for 30 seconds the owner can undo it.
 
@@ -150,12 +153,20 @@ the request would have ended.
 **Take back** needs no passkey, because it only makes the request an open question again.
 Once the agent has collected the answer, it can't be taken back.
 
+A pass is the exception: it lasts until its own end, not for two minutes, and you can take
+it back after the agent collected it. **Passes that agents carry**, under the list, shows
+the ones that still count, and **Take back** needs no passkey. The place that checks a pass
+refuses it once it reads the new list of withdrawn passes, so how old it lets that list get
+is how long a pass can outlive your no. Blocking an agent takes back every pass that it asked
+for or carries. Removing a passkey doesn't, so take back any pass that you doubt.
+
 What else ends an answer that wasn't collected:
 
 - **A block** of the agent ends all of its answers, for good.
 - **Removing a passkey** ends every answer, in case someone else used it.
 - **A change to a rule, or a new passkey,** ends one to a purchase, as it ends every grant
-  that wasn't spent. One to an external request stays, because no rule has a part in it.
+  that wasn't spent. One to an external
+  request or a pass stays, because no rule has a part in it.
 
 ### When there are too many requests
 
@@ -361,7 +372,8 @@ Whoever checks approvals has a copy of `trust.json` too. Once that copy names tw
 
 A refused command registers nothing. A key that it made stays, and the next run uses it. If
 it is interrupted, or says that the agent is registered but a file is not up to date, run
-the same command again to finish it. After you restore an older copy of the
+the same command again to finish it, and only then restart the service: it refuses files
+that don't fit the database. After you restore an older copy of the
 database, the command refuses files that name an agent the copy doesn't have, the one you
 are adding included. Put back the files of the same copy first. An agent can't be removed. Block it in the app instead.
 
@@ -412,6 +424,8 @@ SQLite database, not encrypted by the separate vault runtime.
 - Browser POSTs require exact Origin, Host, cookie and CSRF. Cross-site requests
   fail closed. CSP prevents framing and third-party scripts; responses are no-store.
 - `/api/agent` accepts the same authenticated signed envelope as the stdio core.
+- `GET /api/withdrawn-passes` gives anyone the signed list of the passes that the owner
+  took back. It holds random IDs and nothing about them. The Host must match.
 - `/mcp` supports stateless Streamable HTTP JSON responses: POST initialize, ping,
   tools/list and tools/call; accepted notifications return 202, GET returns 405.
   Accept must include JSON and event-stream, supported protocol headers are

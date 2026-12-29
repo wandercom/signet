@@ -40,7 +40,7 @@ dependencies = [
 [[package]]
 name = "agent-safe-spl"
 version = "0.3.0"
-source = "git+https://github.com/jmcentire/agent-safe.git?rev=b7cb6ab6e4e44df435b9039bc09c5f5f7ae83bcc#b7cb6ab6e4e44df435b9039bc09c5f5f7ae83bcc"
+source = "git+https://github.com/jmcentire/agent-safe.git?rev=ba2356af3ee184313295367d39ccb6f4378a6712#ba2356af3ee184313295367d39ccb6f4378a6712"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",

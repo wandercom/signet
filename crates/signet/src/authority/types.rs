@@ -109,6 +109,36 @@ pub enum ApprovedAction {
     RuleMutation {
         mutation: Mutation,
     },
+    Pass {
+        pass: Pass,
+    },
+}
+
+/// A yes that one agent carries to a checker that can't reach Signet. All of it is for the
+/// owner to read, and `parameters` names every one that the action has.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Pass {
+    /// The public key of the agent that carries it, and what the asking agent calls it.
+    pub holder: String,
+    pub holder_name: String,
+    /// The one place where it counts, which also counts its uses.
+    pub checker: String,
+    pub purpose: String,
+    pub action: String,
+    pub parameters: std::collections::BTreeMap<String, Allowed>,
+    pub uses: u32,
+    pub starts_at: i64,
+    pub ends_at: i64,
+}
+/// What the owner allows for one parameter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Allowed {
+    OneOf(Vec<serde_json::Value>),
+    /// A whole number from 1 up to this one.
+    UpTo(u64),
+    Any,
 }
 
 /// A trusted owner surface signs this only after authenticating the owner and

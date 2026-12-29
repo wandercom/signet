@@ -311,6 +311,13 @@ async fn agent(
         s.agent_request(&input)
     })())
 }
+async fn withdrawn(State(state): State<Shared>, h: HeaderMap) -> Response {
+    reply((|| {
+        let mut s = service(&state)?;
+        origin(s.as_ref(), &h, false)?;
+        s.withdrawn_passes()
+    })())
+}
 async fn mcp(State(state): State<Shared>, h: HeaderMap, Json(input): Json<Value>) -> Response {
     let result = (|| {
         let mut s = service(&state)?;
@@ -375,6 +382,7 @@ pub fn router(owner: impl OwnerApi + 'static) -> Router {
         .route("/api/auth/finish", post(finish))
         .route("/api/logout", post(logout))
         .route("/api/agent", post(agent))
+        .route("/api/withdrawn-passes", get(withdrawn))
         .route("/mcp", post(mcp).get(no_stream))
         .layer(DefaultBodyLimit::max(MAX_MESSAGE))
         .with_state(Arc::new(Mutex::new(Box::new(owner) as Box<dyn OwnerApi>)))

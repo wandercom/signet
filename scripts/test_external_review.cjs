@@ -24,6 +24,21 @@ assert.ok(html.includes('1234abcd…abcd') && html.includes(digest));
 assert.ok(html.includes('\n  &lt;a href=&quot;https://example.test&quot;&gt;A &amp; B&lt;/a&gt;\n&lt;script&gt;alert(1)&lt;/script&gt;\n'));
 assert.doesNotMatch(html, /<a\b|<script\b|Only this/);
 
+// A pass names who carries it, the one place it counts and each limit, all as plain text.
+const passCard = review => context.reviewCard({agent_label: 'My agent', client_key: 'f'.repeat(64), proposal_id: 'test', review: {
+  kind: 'pass', title: 'Let <b>it</b> carry a yes?', holder: 'e'.repeat(64), holder_name: 'Codex <i>on</i> build', checker: 'build-<box>',
+  purpose: 'Ship <the> notes', action: 'tool.<use>', parameters: {command: {one_of: ['publish <notes>', 'any']}, 'na<me>': 'any', count: {up_to: 3}},
+  uses: 2, starts_at: 1800000000, expires_at: 1800003600, effect: 'It <works> there.', ...review}});
+const pass = passCard();
+assert.ok(pass.includes('Pass to carry') && pass.includes('A yes that it carries.') && pass.includes('It &lt;works&gt; there.'));
+assert.ok(pass.includes('“Codex &lt;i&gt;on&lt;/i&gt; build”, a key you haven’t registered') && pass.includes('e'.repeat(64)));
+assert.ok(pass.includes('build-&lt;box&gt;') && pass.includes('tool.&lt;use&gt;') && pass.includes('Ship &lt;the&gt; notes'));
+assert.ok(pass.includes('One of &quot;publish &lt;notes&gt;&quot;, &quot;any&quot;') && pass.includes('With na&lt;me&gt;</dt><dd class="external-text">Anything<'));
+assert.ok(pass.includes('A whole number from 1 to 3') && pass.includes('2 times'));
+assert.doesNotMatch(pass, /<(b|i|box|the|works|use|notes|me)>/);
+assert.ok(passCard({parameters: {}}).includes('Nothing else'));
+assert.ok(passCard({parameters: {command: {one_of: ['any']}}}).includes('Only &quot;any&quot;'));
+
 // The first enrollment points at the existing backup form. No additional
 // enrollment prompt appears on sign-in or after a backup has been added.
 vm.runInContext('data.passkeys = [data.passkeys[0]]; render(true)', context);

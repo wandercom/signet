@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New commands: `owner-bootstrap`, `agent-propose-external`,
   `agent-approval-status` (with `--audit` for retrieving a stored approval that
   is not usable for execution) and `external-verify`. Their errors are JSON.
+- Passes: the owner can give one agent a yes in advance, for one named place, with limits on
+  every parameter, a number of uses and an end. A machine that can't reach Signet checks it
+  with the owner's public key. The owner can take it back. New commands:
+  `agent-propose-pass`, `agent-pass-status`, `pass-present`, `pass-check` and
+  `withdrawn-passes`.
 - macOS owner-service installer and uninstaller. The installer shows the
   enrollment invitation only after the public address is confirmed to be
   behind the login gate, and stops without showing it on an open page or when

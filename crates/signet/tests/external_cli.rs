@@ -1066,7 +1066,7 @@ fn a_file_that_cannot_be_written_is_named_and_nothing_is_registered() {
     let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
     let error = refused["error"].as_str().unwrap();
     assert!(
-        error.starts_with("nothing is registered, because /dev/fd/0 could not be written: "),
+        error.starts_with("this run registered nothing, because /dev/fd/0 could not be written: "),
         "{error}"
     );
     assert_eq!(

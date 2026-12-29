@@ -111,6 +111,14 @@ pub(crate) fn review(
                 "effect":"Signet will send your signed approval to this agent. The external system handles the action. Your Signet rules stay the same."
             }))
         }
+        ApprovedAction::Pass { pass } => {
+            if !documents.is_empty() {
+                return reject("a pass has no separate documents");
+            }
+            pass::validate(pass, &config.owner_key, now)?;
+            pass::has_room(tx, now)?;
+            Ok(pass::review(pass))
+        }
         ApprovedAction::Purchase { quote: signed } => {
             let q = quote(config, signed, client, now)?;
             Ok(
@@ -144,7 +152,9 @@ pub(crate) fn review(
                         })?;
                     let grant: StoredGrant = serde_json::from_str(&body)?;
                     let target = match &grant.action {
-                        ApprovedAction::External { .. } => return reject("invalid grant action"),
+                        ApprovedAction::External { .. } | ApprovedAction::Pass { .. } => {
+                            return reject("invalid grant action")
+                        }
                         ApprovedAction::Purchase { quote: signed } => {
                             let (q, _): (Quote, _) = decode(signed)?;
                             purchase_review(&q.purchase, documents)?
@@ -224,6 +234,7 @@ fn effect(
             mutation: Mutation::Add { rule, .. },
         } => json!(["add rule", rule]),
         ApprovedAction::RuleMutation { mutation } => json!(["change rule", mutation]),
+        ApprovedAction::Pass { pass } => pass::effect(pass),
     };
     Ok(hex::encode(Sha256::digest(exact.to_string().as_bytes())))
 }
@@ -386,7 +397,17 @@ pub(crate) fn status(
             [id],
             |row| row.get(0),
         )?;
-        result["approval"] = serde_json::from_str(&signed)?;
+        if kind == "pass" {
+            let (ends, withdrawn) = pass::standing(tx, id)?;
+            result["expires_at"] = json!(ends);
+            if withdrawn {
+                result["state"] = json!("withdrawn");
+            } else {
+                result["pass"] = serde_json::from_str(&signed)?;
+            }
+        } else {
+            result["approval"] = serde_json::from_str(&signed)?;
+        }
     }
     Ok(result)
 }

@@ -31,6 +31,13 @@ pub struct Scope {
 pub struct Agent {
     #[command(flatten)]
     scope: Scope,
+    #[command(flatten)]
+    link: Link,
+}
+
+/// How a registered agent reaches the owner service.
+#[derive(Debug, Args)]
+pub struct Link {
     #[arg(long)]
     endpoint: String,
     /// Send the pinned Host header to a loopback endpoint
@@ -78,6 +85,71 @@ pub enum ExternalCommand {
         /// This never collects an approval, so it doesn't start its two minutes.
         #[arg(long)]
         audit: bool,
+    },
+    /// Ask the owner for a pass: a yes that an agent carries to a machine that can't reach
+    /// Signet
+    AgentProposePass {
+        #[arg(long)]
+        trust_config: PathBuf,
+        #[command(flatten)]
+        link: Link,
+        /// The pass as JSON: who carries it, where it counts and what it allows
+        #[arg(long, value_name = "@FILE")]
+        pass: String,
+    },
+    /// Poll a pass that this agent asked for. The first poll after the owner's yes gets the
+    /// signed pass, and later ones get the same until the owner takes it back.
+    AgentPassStatus {
+        #[arg(long)]
+        trust_config: PathBuf,
+        #[command(flatten)]
+        link: Link,
+        #[arg(long)]
+        proposal_id: String,
+    },
+    /// Show with the agent's own key that a pass is its own, for one step that a checker
+    /// asks about
+    PassPresent {
+        #[arg(long, value_name = "@FILE")]
+        pass: String,
+        /// The step as the checker wrote it
+        #[arg(long, value_name = "@FILE")]
+        request: String,
+        #[arg(long)]
+        agent_key_file: PathBuf,
+    },
+    /// Check a pass for one step without reaching Signet. Record the use first: this keeps
+    /// no count
+    PassCheck {
+        #[arg(long)]
+        trust_config: PathBuf,
+        /// The name of this checker, as the owner reads it in the pass
+        #[arg(long)]
+        checker: String,
+        #[arg(long, value_name = "@FILE")]
+        pass: String,
+        #[arg(long, value_name = "@FILE")]
+        request: String,
+        /// What pass-present gave for this very step
+        #[arg(long)]
+        presentation: String,
+        /// The list from withdrawn-passes. Without one that can be read, the answer is no
+        #[arg(long, value_name = "@FILE")]
+        withdrawn: String,
+        /// How old that list may be. A pass that the owner took back can work for this long
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i64).range(1..=2_592_000))]
+        withdrawn_max_age: i64,
+    },
+    /// Get the signed list of the passes that the owner took back, for pass-check
+    WithdrawnPasses {
+        #[arg(long)]
+        trust_config: PathBuf,
+        /// The owner service, with the path /api/withdrawn-passes
+        #[arg(long)]
+        endpoint: String,
+        /// Send the pinned Host header to a loopback endpoint
+        #[arg(long, value_name = "HOSTNAME[:PORT]")]
+        host: Option<String>,
     },
     /// Create a private SQLite owner directory and print a single enrollment invitation
     OwnerBootstrap {
@@ -145,12 +217,16 @@ fn input(arg: &str, limit: usize) -> Result<Vec<u8>> {
     }
 }
 
+fn trust(path: &Path) -> Result<AuthorityConfig> {
+    let trust: AuthorityConfig =
+        serde_json::from_slice(&read(fs::File::open(path)?, MAX_MESSAGE)?)?;
+    trust.validate()?;
+    Ok(trust)
+}
+
 impl Scope {
     fn trust(&self) -> Result<AuthorityConfig> {
-        let trust: AuthorityConfig =
-            serde_json::from_slice(&read(fs::File::open(&self.trust_config)?, MAX_MESSAGE)?)?;
-        trust.validate()?;
-        Ok(trust)
+        trust(&self.trust_config)
     }
 
     fn verify(
@@ -192,13 +268,13 @@ pub enum ExternalError {
         cleanup: io::Error,
     },
     /// A configuration file could not be written, and nothing was registered.
-    #[error("nothing is registered, because {} could not be written: {error}", file.display())]
+    #[error("this run registered nothing, because {} could not be written: {error}", file.display())]
     Unwritable { file: PathBuf, error: io::Error },
     /// The store has the new agent, and the files may not name it.
     #[error(
         "the agent is registered, but {at} ({error}): run the same command again before a restart"
     )]
-    Unpublished { at: String, error: AuthorityError },
+    Unpublished { at: String, error: String },
 }
 
 impl From<serde_json::Error> for ExternalError {
@@ -294,8 +370,105 @@ impl ExternalCommand {
                 };
                 Ok(agent.send(command, audit).await?)
             }
+            Self::AgentProposePass {
+                trust_config,
+                link,
+                pass,
+            } => {
+                let command = Command::ProposeApproval {
+                    valid_for: None,
+                    action: ApprovedAction::Pass {
+                        pass: serde_json::from_slice(&input(&pass, MAX_MESSAGE)?)?,
+                    },
+                    documents: BTreeMap::new(),
+                };
+                let (_, answer) = link.send(&trust(&trust_config)?, command).await?;
+                Ok(proposed(&answer)?)
+            }
+            Self::AgentPassStatus {
+                trust_config,
+                link,
+                proposal_id,
+            } => {
+                let trust = trust(&trust_config)?;
+                let command = Command::ApprovalStatus { proposal_id };
+                let (_, answer) = link.send(&trust, command).await?;
+                if answer["kind"] != "pass" {
+                    return Err(Rejected("proposal is not a pass").into());
+                }
+                let mut known = json!({"ok":true,"state":answer["state"],
+                    "expires_at":answer["expires_at"]});
+                if answer["state"] == "approved" {
+                    let pass: SignedPass = serde_json::from_value(answer["pass"].clone())?;
+                    if pass.pass != answer["proposal_id"]
+                        || pass.token.public_key != trust.owner_key
+                    {
+                        return Err(Rejected("wrong pass").into());
+                    }
+                    known["pass"] = json!(pass);
+                }
+                Ok(known)
+            }
+            Self::PassPresent {
+                pass,
+                request,
+                agent_key_file,
+            } => {
+                let pass = serde_json::from_slice(&input(&pass, MAX_MESSAGE)?)?;
+                let request = serde_json::from_slice(&input(&request, MAX_MESSAGE)?)?;
+                let key = file_signer::load_agent(&agent_key_file)?;
+                Ok(json!({"ok":true,"presentation":present_pass(&pass, &request, &*key)?}))
+            }
+            Self::PassCheck {
+                trust_config,
+                checker,
+                pass,
+                request,
+                presentation,
+                withdrawn,
+                withdrawn_max_age,
+            } => {
+                let trust = trust(&trust_config)?;
+                let pass = serde_json::from_slice(&input(&pass, MAX_MESSAGE)?)?;
+                let request = serde_json::from_slice(&input(&request, MAX_MESSAGE)?)?;
+                let by = PassChecker {
+                    owner_key: &trust.owner_key,
+                    authority_id: &trust.authority_id,
+                    checker: &checker,
+                    withdrawn: &serde_json::from_slice(&input(&withdrawn, MAX_MESSAGE)?)?,
+                    withdrawn_max_age,
+                    now: now(),
+                };
+                check_pass(&pass, &request, &presentation, &by)?;
+                Ok(json!({"ok":true,"allowed":true}))
+            }
+            Self::WithdrawnPasses {
+                trust_config,
+                endpoint: url,
+                host,
+            } => {
+                let trust = trust(&trust_config)?;
+                let url = endpoint(&url, "/api/withdrawn-passes")?;
+                let answer = ask(url, host.as_deref(), None).await?;
+                let list: SignedMessage = serde_json::from_value(answer)?;
+                let known = verify_withdrawn(&list, &trust.owner_key, &trust.authority_id, now())?;
+                Ok(json!({"ok":true,"issued_at":known.issued_at,"withdrawn":list}))
+            }
         }
     }
+}
+
+/// The answer to a new proposal. A repeat gets the answer that is there: a yes to collect,
+/// or a no for a while.
+fn proposed(answer: &Value) -> Result<Value> {
+    let state = &answer["state"];
+    if !["pending", "approved", "rejected"].contains(&state.as_str().unwrap_or_default()) {
+        return Err(Rejected("unexpected proposal state"));
+    }
+    Ok(
+        json!({"ok":true,"proposal_id":answer["proposal_id"],"state":state,
+        "expires_at":answer["expires_at"]}),
+    )
 }
 
 #[cfg(unix)]
@@ -431,8 +604,11 @@ fn same_service(path: &Path, id: &str, agents: &str, expected: &Value) -> Result
 /// service out of its own files.
 #[cfg(unix)]
 fn staged(path: &Path, data: &[u8], like: &Path) -> Result<tempfile::NamedTempFile> {
-    use std::os::unix::fs::{fchown, MetadataExt};
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
     let mut file = tempfile::NamedTempFile::new_in(directory(path))?;
+    // Whatever the umask is, the service has to read it again.
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
     let (owner, ours) = (fs::metadata(like)?, file.as_file().metadata()?);
     if (owner.uid(), owner.gid()) != (ours.uid(), ours.gid()) {
         fchown(file.as_file(), Some(owner.uid()), Some(owner.gid()))?;
@@ -515,7 +691,13 @@ fn add_agent(
         }
         Ok(())
     })
-    .map_err(|error| ExternalError::Unpublished { at, error })?;
+    .map_err(|error| ExternalError::Unpublished {
+        at,
+        error: match error {
+            AuthorityError::Io(error) => error.to_string(),
+            error => error.to_string(),
+        },
+    })?;
     Ok(json!({"ok":true,"client_key":client,"agent_label":label}))
 }
 
@@ -541,14 +723,19 @@ fn bootstrap(
     Err(Rejected("private file backend unavailable").into())
 }
 
-fn endpoint(value: &str) -> Result<reqwest::Url> {
-    let invalid = || Rejected("expected HTTPS or explicit loopback HTTP /api/agent endpoint");
+fn endpoint(value: &str, path: &'static str) -> Result<reqwest::Url> {
+    let invalid = || {
+        Rejected(match path {
+            "/api/agent" => "expected HTTPS or explicit loopback HTTP /api/agent endpoint",
+            _ => "expected HTTPS or explicit loopback HTTP /api/withdrawn-passes endpoint",
+        })
+    };
     let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || url.path() != "/api/agent"
+        || url.path() != path
         || value.contains(['\\', '@'])
         || value.chars().any(char::is_whitespace)
     {
@@ -560,7 +747,7 @@ fn endpoint(value: &str) -> Result<reqwest::Url> {
     for host in ["localhost", "127.0.0.1"] {
         if let Some(port) = value
             .strip_prefix(&format!("http://{host}:"))
-            .and_then(|s| s.strip_suffix("/api/agent"))
+            .and_then(|s| s.strip_suffix(path))
         {
             if port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|n| n > 0)
             {
@@ -603,10 +790,11 @@ fn audit(
     }))
 }
 
-impl Agent {
-    async fn send(&self, command: Command, audit_only: bool) -> Result<Value> {
-        let url = endpoint(&self.endpoint)?;
-        let trust = self.scope.trust()?;
+impl Link {
+    /// Signs a command with the agent's key and sends it. Returns the agent's public key
+    /// and an answer that has a state and is about the right proposal.
+    async fn send(&self, trust: &AuthorityConfig, command: Command) -> Result<(String, Value)> {
+        let url = endpoint(&self.endpoint, "/api/agent")?;
         let key = file_signer::load_agent(&self.agent_key_file)?;
         let client = hex::encode(key.public_key_ed25519());
         if !trust.agent_keys.contains(&client) {
@@ -638,51 +826,59 @@ impl Agent {
             ),
         };
         drop(key);
-        let result = post(url, self.host.as_deref(), &signed).await?;
-        let id = result["proposal_id"]
+        let answer = ask(url, self.host.as_deref(), Some(&signed)).await?;
+        let id = answer["proposal_id"]
             .as_str()
             .filter(|s| digest(s))
             .ok_or(Rejected("missing proposal ID"))?;
-        let state = result["state"]
-            .as_str()
-            .ok_or(Rejected("missing proposal state"))?;
-        let Some(expected) = expected else {
-            // A repeat gets the answer that is there: a yes to collect, or a no for a while.
-            if !["pending", "approved", "rejected"].contains(&state) {
-                return Err(Rejected("unexpected proposal state"));
-            }
-            // The offline check needs to know which agent asked, once there are several.
-            return Ok(json!({"ok":true,"proposal_id":id,"state":state,
-                "expires_at":result["expires_at"],"client_key":client}));
-        };
-        if id != expected {
+        if !answer["state"].is_string() {
+            return Err(Rejected("missing proposal state"));
+        }
+        if expected.is_some_and(|expected| id != expected) {
             return Err(Rejected("wrong proposal ID"));
+        }
+        Ok((client, answer))
+    }
+}
+
+impl Agent {
+    async fn send(&self, command: Command, audit_only: bool) -> Result<Value> {
+        let trust = self.scope.trust()?;
+        let new = matches!(command, Command::ProposeApproval { .. });
+        let (client, result) = self.link.send(&trust, command).await?;
+        if new {
+            let mut answer = proposed(&result)?;
+            // The offline check needs to know which agent asked, once there are several.
+            answer["client_key"] = json!(client);
+            return Ok(answer);
         }
         // Purchase and rule proposals never end with a signed external approval, so
         // refuse them in every state and not only once they are decided.
         if result["kind"] != "external" {
             return Err(Rejected("proposal is not an external approval"));
         }
-        match state {
+        match result["state"].as_str().unwrap_or_default() {
             "approved" if audit_only && result["collected"] == false => Ok(json!({"ok":true,
-                "state":state,"expires_at":result["expires_at"],"collected":false,"audit_only":true,
+                "state":result["state"],"expires_at":result["expires_at"],"collected":false,"audit_only":true,
                 "usable_for_execution":false})),
             "approved" if audit_only => {
                 let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
                 audit(&self.scope, &trust, &client, &approval)
             }
             "pending" | "expired" | "rejected" if audit_only => Ok(
-                json!({"ok":true,"state":state,"expires_at":result["expires_at"],
+                json!({"ok":true,"state":result["state"],"expires_at":result["expires_at"],
                     "audit_only":true,"usable_for_execution":false}),
             ),
             "approved" => {
                 let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
                 let verified = self.scope.verify(&trust, &client, &approval, now())?;
-                Ok(json!({"ok":true,"state":state,"approval":approval,"verified":verified}))
+                Ok(
+                    json!({"ok":true,"state":result["state"],"approval":approval,"verified":verified}),
+                )
             }
             // The owner can change how long a request waits, so say when it ends each time.
             "pending" | "expired" | "rejected" => {
-                Ok(json!({"ok":true,"state":state,"expires_at":result["expires_at"]}))
+                Ok(json!({"ok":true,"state":result["state"],"expires_at":result["expires_at"]}))
             }
             _ => Err(Rejected("unexpected proposal state")),
         }
@@ -719,20 +915,28 @@ fn request_host(url: &reqwest::Url, value: &str) -> Result<reqwest::header::Head
     reqwest::header::HeaderValue::from_str(value).map_err(|_| invalid)
 }
 
-async fn post(url: reqwest::Url, host: Option<&str>, signed: &SignedMessage) -> Result<Value> {
+/// Sends a signed message, or reads what the service gives to anyone.
+async fn ask(
+    url: reqwest::Url,
+    host: Option<&str>,
+    signed: Option<&SignedMessage>,
+) -> Result<Value> {
     let failed = |_| Rejected("agent HTTP request failed");
     let host = host.map(|h| request_host(&url, h)).transpose()?;
-    let mut request = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
-        .map_err(failed)?
-        .post(url);
+        .map_err(failed)?;
+    let mut request = match signed {
+        Some(signed) => client.post(url).json(signed),
+        None => client.get(url),
+    };
     if let Some(host) = host {
         request = request.header(reqwest::header::HOST, host);
     }
-    let mut response = request.json(signed).send().await.map_err(failed)?;
+    let mut response = request.send().await.map_err(failed)?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(failed)? {
         if bytes.len() + chunk.len() > MAX_MESSAGE {
@@ -765,8 +969,8 @@ mod tests {
 
     #[test]
     fn host_header_requires_loopback_and_a_hostname_with_optional_port() {
-        let local = endpoint("http://localhost:4399/api/agent").unwrap();
-        let remote = endpoint("https://owner.example.test/api/agent").unwrap();
+        let local = endpoint("http://localhost:4399/api/agent", "/api/agent").unwrap();
+        let remote = endpoint("https://owner.example.test/api/agent", "/api/agent").unwrap();
         assert!(request_host(&remote, "localhost").is_err());
         assert!(request_host(&local, "owner.example.test").is_ok());
         assert!(request_host(&local, "localhost:4399").is_ok());
@@ -825,7 +1029,7 @@ mod tests {
             "http://127.0.0.1:4322/api/agent",
             "https://owner.example.test/api/agent",
         ] {
-            assert!(endpoint(url).is_ok());
+            assert!(endpoint(url, "/api/agent").is_ok());
         }
         for url in [
             "http://localhost/api/agent",
@@ -836,7 +1040,7 @@ mod tests {
             "https://owner.example.test/api/session",
             "file:///api/agent",
         ] {
-            assert!(endpoint(url).is_err());
+            assert!(endpoint(url, "/api/agent").is_err());
         }
     }
 }

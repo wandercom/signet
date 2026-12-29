@@ -22,7 +22,8 @@ const SESSION_TTL: i64 = 900;
 /// approvals keep the owner ceremony's own limit.
 fn decision_lifetime(action: &ApprovedAction) -> i64 {
     match action {
-        ApprovedAction::External { .. } => EXTERNAL_DECISION_TTL,
+        // A pass has its own end, and is signed as one.
+        ApprovedAction::External { .. } | ApprovedAction::Pass { .. } => EXTERNAL_DECISION_TTL,
         ApprovedAction::Purchase { .. } | ApprovedAction::RuleMutation { .. } => CHALLENGE_TTL,
     }
 }
@@ -124,6 +125,7 @@ pub enum OwnerControl {
     BlockAgent { client_key: String },
     UndoDecline { batch: String },
     TakeBack { proposal_id: String },
+    WithdrawPass { proposal_id: String },
 }
 /// Requests picked by hand for one decline. Declining a whole agent has no such limit.
 const SELECTED_LIMIT: usize = 500;
@@ -163,7 +165,12 @@ pub struct OwnerService {
     webauthn: Webauthn,
     sessions: HashMap<String, Session>,
     pending: HashMap<String, Pending>,
+    /// The signed list of withdrawn passes, so that a stranger who asks for it again and
+    /// again doesn't make the signer work.
+    withdrawn: Option<(WithdrawnPasses, SignedMessage)>,
 }
+/// How long the same signed list is given out while nothing in it changes.
+const LIST_AGE: i64 = 30;
 fn webauthn_error(_: WebauthnError) -> AuthorityError {
     AuthorityError::Rejected("passkey verification failed")
 }
@@ -500,6 +507,7 @@ impl OwnerService {
             webauthn,
             sessions: HashMap::new(),
             pending: HashMap::new(),
+            withdrawn: None,
         })
     }
     pub fn origin(&self) -> &str {
@@ -536,6 +544,19 @@ impl OwnerService {
             .optional()?;
         if let Some((action, until)) = found {
             let action = serde_json::from_str(&action)?;
+            if let ApprovedAction::Pass { pass } = &action {
+                let signed = pass::mint(&*self.signer, proposal_id, pass)?;
+                pass::issued(&tx, proposal_id, client, pass, &signed)?;
+                tx.execute(
+                    "UPDATE owner_proposals SET state='approved' WHERE id=?1",
+                    [proposal_id],
+                )?;
+                let issued = json!({"proposal_id":proposal_id,"pass":signed});
+                audit(&tx, "owner_pass_collected", &issued, time)?;
+                let value = proposals::status(&tx, proposal_id, client, rev, now())?;
+                tx.commit()?;
+                return Ok(value);
+            }
             let approval = decide(&*self.signer, config, client, action, until, rev)?;
             let grant = if let ApprovedAction::External {
                 issuer,
@@ -575,6 +596,30 @@ impl OwnerService {
         }
         let value = proposals::status(&tx, proposal_id, client, rev, now())?;
         tx.commit()?;
+        Ok(value)
+    }
+    /// The signed list of the passes that the owner took back. It holds random names and
+    /// nothing about them, so anyone may read it: a checker has no key that Signet knows.
+    pub fn withdrawn_passes(&mut self) -> Result<Value> {
+        let config = &self.authority.config;
+        let list = pass::withdrawn(&self.authority.connection, &config.authority_id, now())?;
+        if let Some((last, signed)) = &self.withdrawn {
+            let age = list.issued_at - last.issued_at;
+            if last.passes == list.passes && (0..LIST_AGE).contains(&age) {
+                return Ok(serde_json::to_value(signed)?);
+            }
+        }
+        let bytes = serde_json::to_vec(&list)?;
+        let signature = self
+            .signer
+            .sign_ed25519(&signing_bytes(WITHDRAWN_DOMAIN, &bytes))
+            .map_err(|_| AuthorityError::Rejected("isolated owner signer unavailable"))?;
+        let signed = SignedMessage {
+            payload: URL_SAFE_NO_PAD.encode(&bytes),
+            signature: hex::encode(signature),
+        };
+        let value = serde_json::to_value(&signed)?;
+        self.withdrawn = Some((list, signed));
         Ok(value)
     }
     fn cleanup(&mut self) {
@@ -957,7 +1002,7 @@ impl OwnerService {
                         |r| r.get(0),
                     )
                     .optional()?;
-                json!({"title":"Remove this passkey","label":name.ok_or(AuthorityError::Rejected("unknown active passkey"))?,"effect":"Use a different passkey to confirm. Pending approvals will expire."})
+                json!({"title":"Remove this passkey","label":name.ok_or(AuthorityError::Rejected("unknown active passkey"))?,"effect":"Use a different passkey to confirm. Pending approvals will expire. A pass that an agent already carries stays, so take back any that you doubt."})
             }
             OwnerIntent::Login => json!({"title":"Sign in to your Signet"}),
         };
@@ -1241,6 +1286,10 @@ impl OwnerService {
                 queue::take_back(&tx, proposal_id, revision(&tx)?, time)?;
                 json!({"state":"taken_back"})
             }
+            OwnerControl::WithdrawPass { proposal_id } => {
+                pass::withdraw(&tx, proposal_id, time)?;
+                json!({"state":"withdrawn"})
+            }
         };
         audit(&tx, "owner_control", control, time)?;
         tx.commit()?;
@@ -1324,6 +1373,10 @@ impl OwnerService {
         for request in uncollected["requests"].as_array_mut().into_iter().flatten() {
             name_agent(request, &self.config);
         }
+        let mut passes = pass::out(&tx, time)?;
+        for pass in &mut passes {
+            name_agent(pass, &self.config);
+        }
         let waits = waits::all(&tx)?;
         let rule_delay = changes::delay(&tx, time)?;
         let mut refusals = queue::refusals(&tx, time)?;
@@ -1375,7 +1428,7 @@ impl OwnerService {
         let list = queue::list_name(&tx, time)?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"refusals":refusals,"waits":waits,"rule_delay":rule_delay,"stopped":stopped,"undo":undo,"remembered":remembered,"uncollected":uncollected,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"refusals":refusals,"waits":waits,"rule_delay":rule_delay,"stopped":stopped,"undo":undo,"remembered":remembered,"uncollected":uncollected,"passes":passes,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }
