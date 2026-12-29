@@ -289,12 +289,21 @@ const KEEP_FREE: u64 = 256 << 20;
 /// Refuses an agent when the disk is nearly full. Every message is kept in the audit
 /// record, so without this a flood could stop the owner from saving a block or a stop.
 fn room_on_disk(conn: &Connection, keep_free: u64) -> Result<()> {
-    let path = conn.path().unwrap_or_default();
-    let disk = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
-    if disk.f_bavail.saturating_mul(disk.f_frsize) < keep_free {
-        return reject("the service is low on disk space");
+    #[cfg(unix)]
+    {
+        let path = conn.path().unwrap_or_default();
+        let disk = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
+        if disk.f_bavail.saturating_mul(disk.f_frsize) < keep_free {
+            return reject("the service is low on disk space");
+        }
+        Ok(())
     }
-    Ok(())
+    // As in `check_parent`: the service doesn't open its database on another system.
+    #[cfg(not(unix))]
+    {
+        let _ = (conn, keep_free);
+        reject("OS access-control backend unavailable")
+    }
 }
 fn check_parent(path: &Path) -> Result<()> {
     let parent = path.parent().ok_or(AuthorityError::Rejected(
@@ -636,7 +645,7 @@ fn validate_rule(tx: &Transaction<'_>, rule: &Rule) -> Result<()> {
     }
     Ok(())
 }
-fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation) -> Result<()> {
+fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation, now: i64) -> Result<()> {
     let (id, expected, new) = match mutation {
         Mutation::Add { rule_id, rule } => (rule_id, None, Some(rule)),
         Mutation::Edit {
@@ -650,11 +659,16 @@ fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation) -> Result<()> {
         } => (rule_id, Some(*expected_version), None),
         Mutation::RevokeGrant { grant_id } => {
             if tx
-                .query_row("SELECT 1 FROM grants WHERE id=?1", [grant_id], |_| Ok(()))
+                // One that has ended needs no revoking, and doing it would end the others.
+                .query_row(
+                    "SELECT 1 FROM grants WHERE id=?1 AND json_extract(body,'$.expires_at')>?2",
+                    params![grant_id, now],
+                    |_| Ok(()),
+                )
                 .optional()?
                 .is_none()
             {
-                return reject("unknown revocation target");
+                return reject("unknown or ended revocation target");
             }
             return Ok(());
         }
@@ -803,7 +817,7 @@ fn submit_owner_grant(
             quote(c, signed, client, now)?.expires_at.min(a.expires_at)
         }
         ApprovedAction::RuleMutation { mutation } => {
-            validate_mutation(tx, mutation)?;
+            validate_mutation(tx, mutation, now)?;
             a.expires_at
         }
     };
@@ -842,7 +856,7 @@ fn commit_rule_grant(
     let ApprovedAction::RuleMutation { mutation } = g.action else {
         return reject("purchase grant cannot mutate rules");
     };
-    validate_mutation(tx, &mutation)?;
+    validate_mutation(tx, &mutation, now)?;
     let starts = apply_mutation(tx, &mutation, now)?;
     consume(tx, grant_id)?;
     let rule = match &mutation {

@@ -81,7 +81,7 @@ pub(crate) fn list_name(conn: &Connection, now: i64) -> Result<String> {
         |r| r.get(0),
     )?)
 }
-fn list_changed(tx: &Transaction<'_>) -> Result<()> {
+pub(crate) fn list_changed(tx: &Transaction<'_>) -> Result<()> {
     tx.execute(
         "INSERT INTO meta(key,value) VALUES ('list_changes','1')
          ON CONFLICT(key) DO UPDATE SET value=CAST(value+1 AS TEXT)",
@@ -244,11 +244,13 @@ pub(crate) fn undoable_in(
     conn: &Connection,
     client: &str,
     external: bool,
+    rev: u64,
     now: i64,
 ) -> Result<u64> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM declines WHERE client=?1 AND external=?2 AND undo_until>?3",
-        params![client, external, now],
+        "SELECT COUNT(*) FROM declines d CROSS JOIN owner_proposals p ON p.id=d.proposal_id
+         WHERE d.client=?1 AND external=?2 AND undo_until>?3 AND expires>?3 AND revision=?4",
+        params![client, external, now, rev],
         |r| r.get(0),
     )?)
 }
@@ -496,9 +498,12 @@ pub(crate) fn agents(
                 .optional()?
                 .unwrap_or_default();
             let has = waiting.get(client).copied().unwrap_or_default();
+            // Full as `inbox::has_room` counts it, with the declines that can be undone.
+            let external = has.external + undoable_in(conn, client, true, rev, now)?;
+            let other = has.other + undoable_in(conn, client, false, rev, now)?;
             Ok(
                 json!({"client_key":client,"waiting":has.external + has.other,
-                "full":has.external.max(has.other) >= share,"newest":has.newest,
+                "full":external.max(other) >= share,"newest":has.newest,
                 "blocked":blocked,"muted_until":(muted > now).then_some(muted)}),
             )
         })

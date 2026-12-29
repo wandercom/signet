@@ -35,7 +35,6 @@ pub(crate) fn share(agents: usize) -> Result<u64> {
     let conn = Connection::open_in_memory()?;
     proposals::schema(&conn)?;
     queue::schema(&conn)?;
-    waits::schema(&conn)?;
     conn.execute(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
          INSERT INTO owner_proposals(id,client,revision,expires,topic,action,review)
@@ -82,7 +81,7 @@ pub(crate) fn has_room(
         r.get(0)
     })?;
     // A declined request can still come back, so it keeps its place until its undo ends.
-    let undoable = queue::undoable_in(conn, client, external, now)?;
+    let undoable = queue::undoable_in(conn, client, external, rev, now)?;
     if waiting + undoable >= share {
         return reject("too many requests from this agent already wait for the owner");
     }
@@ -338,18 +337,27 @@ fn gather(value: &Value, all: &mut String) {
 /// The fields of a review that `summary_review` reads. They leave SQLite in one pass over
 /// the review, and the exact text stays there.
 pub(crate) const SUMMARY: &str = "json_extract(review,'$.kind','$.title','$.request_digest',
-    '$.purchase.currency','$.purchase.total_minor','$.after.kind','$.after.category')";
+    '$.purchase.currency','$.purchase.total_minor','$.after.kind','$.after.category',
+    '$.issuer','$.rule_id','$.after.merchant','$.after.currency','$.after.total_minor','$.purchase.merchant')";
 /// The part of a review that a list shows.
 pub(crate) fn summary_review(
-    [kind, title, request_digest, currency, total_minor, after, category]: [Value; 7],
+    [kind, title, request_digest, currency, total_minor, after, category, issuer, rule_id, merchant, limit_currency, limit, seller]: [Value; 13],
 ) -> Value {
     let mut review = json!({"kind":kind,"title":title});
     if kind == "external" {
         review["request_digest"] = request_digest;
+        review["issuer"] = issuer;
     } else if kind == "purchase" {
-        review["purchase"] = json!({"currency":currency,"total_minor":total_minor});
-    } else if after == "require_confirmation" {
-        review["after"] = json!({"kind":after,"category":category});
+        review["purchase"] =
+            json!({"merchant":seller,"currency":currency,"total_minor":total_minor});
+    } else {
+        review["rule_id"] = rule_id;
+        if after == "require_confirmation" {
+            review["after"] = json!({"kind":after,"category":category});
+        } else if after == "spend_limit" {
+            review["after"] = json!({"kind":after,"merchant":merchant,"currency":limit_currency,
+                "total_minor":limit});
+        }
     }
     review
 }

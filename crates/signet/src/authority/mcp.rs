@@ -1,5 +1,5 @@
 //! MCP relay for authenticated requests. Host connection alone confers no authority.
-use super::{Authority, SignedMessage};
+use super::{Authority, Result, SignedMessage};
 use serde_json::{json, Value};
 
 pub struct AuthorityMcpSession {
@@ -14,14 +14,19 @@ impl AuthorityMcpSession {
         }
     }
     pub fn handle(&mut self, text: &str) -> Option<Value> {
-        handle(&mut self.authority, &mut self.initialized, text, false)
+        let mut serve = |message: &SignedMessage| self.authority.handle(message);
+        handle(&mut serve, &mut self.initialized, text, false)
     }
 }
-pub(crate) fn stateless(authority: &mut Authority, text: &str) -> Option<Value> {
-    handle(authority, &mut true, text, true)
+/// `serve` answers a signed message, as the service does over its other transports.
+pub(crate) fn stateless(
+    serve: &mut dyn FnMut(&SignedMessage) -> Result<Value>,
+    text: &str,
+) -> Option<Value> {
+    handle(serve, &mut true, text, true)
 }
 fn handle(
-    authority: &mut Authority,
+    serve: &mut dyn FnMut(&SignedMessage) -> Result<Value>,
     initialized: &mut bool,
     text: &str,
     http: bool,
@@ -73,7 +78,7 @@ fn handle(
             let result =
                 serde_json::from_value::<SignedMessage>(request["params"]["arguments"].clone())
                     .map_err(super::AuthorityError::from)
-                    .and_then(|message| authority.handle(&message));
+                    .and_then(|message| serve(&message));
             let (value, is_error) = match result {
                 Ok(value) => (value, false),
                 Err(err) => (json!({"error":err.to_string()}), true),

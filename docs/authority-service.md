@@ -95,6 +95,8 @@ loaded. MCP mode supports initialize, ping, tools/list and tools/call with one
 `authority_request` tool whose arguments are the same signed envelope. The tool
 is explicitly marked write-capable; a host may impose additional confirmations.
 Notifications cannot execute authority operations.
+These two modes hold no owner signer, so they never collect what the owner approved:
+`approval_status` says `"collected":false` until the agent asks the owner service.
 
 The owner service adds signed HTTP and stateless Streamable HTTP MCP adapters;
 see [HTTP contract](owner-approval.md#http-and-mcp-adapters). HTTPS deployment,
@@ -379,10 +381,12 @@ the rules from before the mutation as well, and answers `requires_owner_approval
 `a rule change that allows this has not started yet`. The commit and `snapshot` give the
 time as `allows_more_from`, in Unix seconds, or null when nothing waits. Rules that were
 there before an update of the service count in full. Every mutation invalidates all earlier unspent grants and
-signed approvals by advancing the global policy revision. Proposals that still wait for
+signed approvals of purchases and rule changes by advancing the global policy revision. A signed
+external approval still verifies until it expires, because its check is offline. Proposals that still wait for
 the owner move on to the new one, except those about the same rule and those that
 revoke a grant. Revoke-grant is also
-an exact, owner-approved mutation; it cannot undo an already reserved purchase.
+an exact, owner-approved mutation; it waits no longer than the grant lasts, refuses one that
+has ended, and cannot undo an already reserved purchase.
 
 There is no path from a purchase grant to rule mutation, from a rule grant to a
 purchase, or from an agent request to key enrollment. Owner exceptions do not edit

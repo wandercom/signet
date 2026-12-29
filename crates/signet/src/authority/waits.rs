@@ -31,6 +31,13 @@ fn longest(conn: &Connection, topic: &str) -> Result<i64> {
         None => set_for(conn, OTHERS)?.unwrap_or(USUAL),
     })
 }
+/// Checks how long an agent asks a request to wait, for a repeat as well.
+pub(crate) fn possible(asked: Option<i64>) -> Result<()> {
+    if asked.is_some_and(|seconds| !(SHORTEST..=LONGEST).contains(&seconds)) {
+        return reject("a request can wait from 60 seconds to 30 days");
+    }
+    Ok(())
+}
 /// When a request that arrives now ends. An agent that asks for more gets what the owner
 /// allows, and sees that in the answer.
 pub(crate) fn end(
@@ -40,12 +47,9 @@ pub(crate) fn end(
     review: &Value,
     now: i64,
 ) -> Result<i64> {
-    if asked.is_some_and(|seconds| !(SHORTEST..=LONGEST).contains(&seconds)) {
-        return reject("a request can wait from 60 seconds to 30 days");
-    }
     let longest = longest(conn, topic)?;
     let end = now + asked.unwrap_or(longest).min(longest);
-    // A purchase can't outlast the price that it was quoted.
+    // A purchase can't outlast the price that it was quoted, or a revocation its grant.
     Ok(review["expires_at"]
         .as_i64()
         .map_or(end, |quoted| quoted.min(end)))
@@ -70,7 +74,7 @@ pub(crate) fn set(
         None => tx.execute("DELETE FROM waits WHERE topic=?1", [topic])?,
     };
     // One from before arrivals were kept has no new end, and so stays as it is.
-    Ok(tx.execute(
+    let changed = tx.execute(
         "UPDATE owner_proposals SET expires=ends FROM (
              SELECT id AS changed, min(arrived+?1,arrived+coalesce(asked,?1),
                  coalesce(json_extract(review,'$.expires_at'),arrived+?1)) AS ends
@@ -79,7 +83,12 @@ pub(crate) fn set(
                AND iif(?4='',topic NOT IN (SELECT topic FROM waits),topic=?4))
          WHERE id=changed AND expires!=ends",
         params![longest(tx, topic)?, now, rev, topic],
-    )?)
+    )?;
+    if changed > 0 {
+        // A page that shows those that end soonest starts again, so that none is missed.
+        queue::list_changed(tx)?;
+    }
+    Ok(changed)
 }
 /// What the owner set, for the page.
 pub(crate) fn all(conn: &Connection) -> Result<Value> {
