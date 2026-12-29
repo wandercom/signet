@@ -828,7 +828,10 @@ impl OwnerService {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let rev = revision(&tx)?;
-        let ids=tx.prepare("SELECT id FROM owner_proposals WHERE state='pending' AND expires>?1 AND revision=?2 ORDER BY rowid DESC LIMIT 32")?
+        // Every waiting request is listed. Admission already limits how many each
+        // client can have waiting, so a cap here would only let one client's
+        // requests push another request out of the owner's sight.
+        let ids=tx.prepare("SELECT id FROM owner_proposals WHERE state='pending' AND expires>?1 AND revision=?2 ORDER BY rowid DESC")?
             .query_map(params![now(),rev],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let mut requests = Vec::new();
         for id in ids {

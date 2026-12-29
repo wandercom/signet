@@ -59,19 +59,24 @@ port throughout. Compare the printed SHA-256 with your trusted build.
 
 Type the public hostname when prompted. Use `--yes` only if you have already
 checked Access and the Tunnel. The dry run skips the prompt automatically.
-After the local checks the installer requests the public HTTPS page without
-credentials or redirects. An Access login redirect is expected. It confirms
-the gate, while phone sign-in tests the origin. If the owner page appears
+After the local checks the installer requests the public HTTPS page and an
+enrollment endpoint without credentials or redirects. An Access login redirect
+is expected from both. This is a smoke check of those two addresses, not proof
+that the Access policy covers every path or admits only you. Require Access for
+the whole hostname and check its policy yourself. Phone sign-in tests the
+origin. If the owner page appears
 directly, anyone can reach enrollment. The installer then stops with an
 error and withholds the invitation and enrollment steps, even if the page
 appears only after earlier checks failed. Disable the route, require Access
 for the hostname, run the printed cleanup command and install again.
 
 Any other result is inconclusive: DNS that does not resolve yet, a failed
-connection, or another HTTP status. The installer then keeps running and
+connection, or another HTTP status. If only the enrollment endpoint gives
+another status, Access probably does not cover it: require Access for the whole
+hostname. The installer then keeps running and
 withholds the invitation. Every 5 seconds it prints what it is waiting for
-and checks again. It shows the invitation only after it sees the Access
-login redirect. If the invitation expires first, the installer stops without
+and checks again. It shows the invitation only after it sees both Access
+login redirects. No check or pause runs past the invitation's expiry. If the invitation expires first, the installer stops without
 showing it and prints the cleanup command. Fix the Tunnel and Access, run that
 command and install again.
 The clock starts at bootstrap, so use the printed local time even if startup
@@ -137,8 +142,10 @@ cannot change.
      --request-digest "$ISSUER_COMPUTED_REQUEST_DIGEST"
    ```
 
-   Use the issuer name from the agent's `signet` block, and 64 lowercase
-   hexadecimal characters for the digest. Add `--client-key` if more than
+   Pin the expected issuer name in the issuer's own protected configuration,
+   next to the trust file. Take it from the `--issuer` value you installed
+   with, or from the default `local-agent`, never from the agent or its copy of
+   the `signet` block. The digest is 64 lowercase hexadecimal characters. Add `--client-key` if more than
    one agent key is registered. Equivalently, pin the owner public key, authority ID and agent client key
    from that file in the issuer's own protected configuration. Then enforce
    one-time use as described in the

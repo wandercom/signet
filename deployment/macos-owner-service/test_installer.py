@@ -261,6 +261,34 @@ class Lifecycle(unittest.TestCase):
         self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
         self.assert_removed(root)
 
+    def test_enrollment_endpoint_must_be_gated_too(self):
+        root = self.tree()
+        (root / "enroll-open").touch()
+        result = self.run_fixture(root, "route", "access", success=False)
+        self.assertIn("https://approve.example.com/api/enroll/begin returned HTTP 405 instead of the Cloudflare Access login redirect.", result.stdout)
+        self.assertIn("Require it for the whole hostname.", result.stdout)
+        self.assertIn("The invitation expired at deadline", result.stderr)
+        self.assertNotIn("login redirect (expected)", result.stdout)
+        self.assertNotIn("private-sentinel", result.stdout + result.stderr)
+
+    def test_route_checks_never_outlast_the_invitation(self):
+        root = self.tree()
+        (root / "clock").write_text("1000\n")
+        self.run_fixture(root, "route", "timeout", success=False)
+        # 300 seconds: four rounds of a 10-second check and a 60-second pause, then
+        # a last check and a pause cut to the 10 seconds that remain.
+        self.assertEqual((root / "clock").read_text().strip(), "1300")
+        (root / "clock").write_text("1000\n")
+        (root / "route-limits").unlink()
+        self.run_fixture(root, "route-ending", "timeout", success=False)
+        self.assertEqual((root / "route-limits").read_text().split(), ["10", "4"])
+        self.assertEqual((root / "clock").read_text().strip(), "1074")
+        # A page check that takes 6 of the last 9 seconds leaves 3 for enrollment.
+        (root / "clock").write_text("1000\n")
+        (root / "route-limits").unlink()
+        self.run_fixture(root, "route-short", "slow")
+        self.assertEqual((root / "route-limits").read_text().split(), ["9", "3"])
+
     def test_route_opens_after_retry_stops_at_once(self):
         root = self.tree()
         result = self.run_fixture(root, "install", "complete", "dns", "connect", "page", "access", success=False)

@@ -238,21 +238,23 @@ pub(crate) fn status(
     rev: u64,
     now: i64,
 ) -> Result<Value> {
-    let row: Option<(String, Option<String>, i64, u64)> = tx
+    let row: Option<(String, Option<String>, i64, u64, String)> = tx
         .query_row(
-            "SELECT state,grant_id,expires,revision FROM owner_proposals WHERE id=?1 AND client=?2",
+            "SELECT state,grant_id,expires,revision,json_extract(action,'$.kind')
+             FROM owner_proposals WHERE id=?1 AND client=?2",
             params![id, client],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let (state, grant, expires, revision) =
+    let (state, grant, expires, revision, kind) =
         row.ok_or(AuthorityError::Rejected("unknown proposal"))?;
     let state = if state == "pending" && (expires <= now || revision != rev) {
         "expired"
     } else {
         &state
     };
-    let mut result = json!({"proposal_id":id,"state":state,"grant_id":grant,"expires_at":expires});
+    let mut result =
+        json!({"proposal_id":id,"kind":kind,"state":state,"grant_id":grant,"expires_at":expires});
     if state == "approved" && grant.is_none() {
         let signed: String = tx.query_row(
             "SELECT signed FROM external_approvals WHERE proposal_id=?1",

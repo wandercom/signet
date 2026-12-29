@@ -622,7 +622,7 @@ async fn audit_retrieval_returns_an_expired_approval_marked_unusable() {
             "http://127.0.0.1:{}/api/agent",
             listener.local_addr().unwrap().port()
         );
-        let reply = json!({"proposal_id":pid,"state":"approved","grant_id":null,"approval":stored});
+        let reply = json!({"proposal_id":pid,"kind":"external","state":"approved","grant_id":null,"approval":stored});
         let router = axum::Router::new().route(
             "/api/agent",
             axum::routing::post(move || async move { axum::Json(reply) }),
@@ -678,12 +678,22 @@ async fn polling_a_purchase_or_rule_proposal_says_it_is_not_an_external_approval
     let dir = tmp.path().join("service");
     let pid = "c".repeat(64);
     let digest = "a".repeat(64);
-    let replies = [
+    let mut replies = vec![
         // An approved purchase carries its grant, not a signed external approval.
-        json!({"proposal_id":pid,"state":"approved","grant_id":"e".repeat(64),"expires_at":0}),
+        json!({"proposal_id":pid,"kind":"purchase","state":"approved","grant_id":"e".repeat(64),"expires_at":0}),
         // An approved rule change is committed.
-        json!({"proposal_id":pid,"state":"committed","grant_id":null,"expires_at":0}),
+        json!({"proposal_id":pid,"kind":"rule_mutation","state":"committed","grant_id":null,"expires_at":0}),
+        // A reply that does not name its kind is refused as well.
+        json!({"proposal_id":pid,"state":"pending","grant_id":null,"expires_at":0}),
     ];
+    // Undecided and refused proposals of the other kinds are refused just the same.
+    for kind in ["purchase", "rule_mutation"] {
+        for state in ["pending", "rejected", "expired"] {
+            replies.push(
+                json!({"proposal_id":pid,"kind":kind,"state":state,"grant_id":null,"expires_at":0}),
+            );
+        }
+    }
     for reply in replies {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!(

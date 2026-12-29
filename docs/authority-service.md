@@ -183,7 +183,10 @@ range is 60–86400 inclusive and the default is 300. Purchases and rule
 changes ignore this field and retain their existing expiry limits. Each
 client may have at most 32 pending external proposals at the current policy
 revision, counted separately from its at most 32 pending purchases and rule
-changes, so a full external queue never blocks the other kinds. The
+changes, so a full external queue never blocks the other kinds. The owner
+inbox lists every waiting request, so no agent can push another request out
+of sight. The list carries each request's full text, so it grows with the
+number of registered agents: about 1.3 MB for one agent at every limit. The
 agent CLI signs a 120-second transport request regardless of the inbox wait.
 The owner challenge and signed decision each retain their 120-second limit
 and cannot outlive the proposal.
@@ -240,7 +243,8 @@ host` without exposing the service response.
 
 Commands print one JSON object. Success gives `ok: true` and exit 0. Failure
 gives `ok: false` with an error and exit 1. Proposing returns `proposal_id`.
-Polling returns `state` and, only after successful verification of an approved
+Polling refuses a purchase or rule proposal in every state. For an external
+proposal it returns `state` and, only after successful verification of an approved
 response, `approval` and `verified`.
 
 To retrieve a stored approval for audit, including after its signature

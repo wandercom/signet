@@ -473,12 +473,9 @@ impl Agent {
         if id != expected {
             return Err(Rejected("wrong proposal ID"));
         }
-        // Purchase and rule proposals end with a grant or a committed rule change,
-        // never with a signed external approval.
-        if state == "committed"
-            || (state == "approved"
-                && (result["approval"].is_null() || !result["grant_id"].is_null()))
-        {
+        // Purchase and rule proposals never end with a signed external approval, so
+        // refuse them in every state and not only once they are decided.
+        if result["kind"] != "external" {
             return Err(Rejected("proposal is not an external approval"));
         }
         match state {

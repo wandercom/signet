@@ -54,13 +54,30 @@ pgrep() {
     return 1
 }
 curl() {
-    if [[ ${!#} != "https://approve.example.com/" ]]; then
+    local page=${!#} limit=
+    if [[ $page != "https://approve.example.com/"* ]]; then
         # Local health check.
         [[ $stop != timeout ]]; return
     fi
     [[ $1 == -q && "$*" == *"--max-redirs 0"* &&
        "$*" != *"--location"* && "$*" != *"-L"* && "$*" != *"$invitation"* ]] || return 9
-    # Successive public checks follow the scripted responses; the last one repeats.
+    # No public check may outlast the invitation.
+    while (( $# > 1 )); do
+        if [[ $1 == --max-time ]]; then limit=$2; fi
+        shift
+    done
+    echo "$limit" >> "$root/route-limits"
+    # shellcheck disable=SC2154 # The caller assigns expires.
+    (( limit > 0 && $(now) + limit <= expires )) || return 9
+    # The enrollment endpoint is gated like the page unless "enroll-open" is set.
+    if [[ $page != "https://approve.example.com/" ]]; then
+        [[ $page == "https://approve.example.com/api/enroll/begin" ]] || return 9
+        if [[ -f $root/enroll-open ]]; then echo '405|'
+        else echo '302|https://team.cloudflareaccess.com/cdn-cgi/access/login/approve.example.com'
+        fi
+        return
+    fi
+    # Successive page checks follow the scripted responses; the last one repeats.
     local count=0 response
     if [[ -f $root/route-checks ]]; then count=$(cat "$root/route-checks"); fi
     echo "$(( count + 1 ))" > "$root/route-checks"
@@ -68,12 +85,13 @@ curl() {
     response=${responses[count]}
     case $response in
         page) cat "$here/../../crates/signet/src/authority/owner/assets/index.html"; echo '200|' ;;
+        slow) sleep 6; echo '302|https://team.cloudflareaccess.com/cdn-cgi/access/login/approve.example.com' ;;
         access) echo '302|https://team.cloudflareaccess.com/cdn-cgi/access/login/approve.example.com' ;;
         other) echo '302|https://outside.invalid/' ;;
         broken) echo '502|' ;;
         dns) return 6 ;;
         connect) return 7 ;;
-        timeout) return 28 ;;
+        timeout) sleep "$limit"; return 28 ;;
         large) return 63 ;;
         tls) return 60 ;;
         reset) return 56 ;;
@@ -151,7 +169,7 @@ as_user() {
 }
 if [[ $operation == uninstall ]]; then
     uninstall "$@"
-elif [[ $operation == route ]]; then
+elif [[ $operation == route || $operation == route-ending || $operation == route-short ]]; then
     # Arguments: the scripted public responses, in order.
     stop=route
     responses=("$@")
@@ -160,7 +178,11 @@ elif [[ $operation == route ]]; then
     {
         invitation=private-sentinel
         expiry_local=deadline
+        # "route-ending" ends 4 seconds into the second round of a failing check.
         expires=$(( $(now) + 300 ))
+        if [[ $operation == route-ending ]]; then expires=$(( $(now) + 74 )); fi
+        # "route-short" lasts 9 seconds, less than one full check.
+        if [[ $operation == route-short ]]; then expires=$(( $(now) + 9 )); fi
     }
     check_route
 elif [[ $operation == confirm ]]; then

@@ -360,42 +360,70 @@ check_route() {
     # curl resolves the public name itself (exit 6 means DNS failure).
     # Disable curlrc, proxies and redirects. Never print remote content or URLs.
     # Fail safe: only a confirmed Access login gate releases the invitation.
-    local response info status location reason result
-    local login='^https://[a-zA-Z0-9.-]+[.]cloudflareaccess[.]com/cdn-cgi/access/login/'
+    # Check the owner page and an enrollment endpoint, because an Access policy
+    # can cover one path of a hostname and not another.
+    local page reason remaining pause
     while :; do
-        if (( $(now) >= expires )); then
-            fail "The invitation expired at $expiry_local before Cloudflare Access was confirmed for https://$host/. It was never shown. Fix the Tunnel and Access, remove this installation with the command below and install again."
+        reason=
+        for page in "" api/enroll/begin; do
+            remaining=$(( expires - $(now) ))
+            if (( remaining <= 0 )); then
+                fail "The invitation expired at $expiry_local before Cloudflare Access was confirmed for https://$host/. It was never shown. Fix the Tunnel and Access, remove this installation with the command below and install again."
+            fi
+            # Neither a request nor a pause may outlast the invitation.
+            check_page "https://$host/$page" "$(( remaining < route_timeout ? remaining : route_timeout ))"
+            [[ -z $reason ]] || break
+        done
+        if [[ -z $reason ]]; then
+            say "Cloudflare Access stopped the requests for the owner page and enrollment at its login redirect (expected). Sign in on the phone to check the origin."
+            return
         fi
-        result=0
-        response=$(curl -q --noproxy '*' --silent --max-time "$route_timeout" --max-filesize "$route_max_bytes" \
-            --max-redirs 0 --write-out '\n%{http_code}|%{redirect_url}' "https://$host/") || result=$?
-        if (( result == 0 )); then
-            info=${response##*$'\n'}
-            status=${info%%|*}
-            location=${info#*|}
-            if [[ $status == 200 && $response == *'<title>Your Signet '* &&
-                  $response == *'<body data-preview="false">'* ]]; then
-                # Never reveal the invitation while anyone can reach the enrollment page.
-                fail "Anonymous request reached the Signet owner page at https://$host/. The invitation is withheld. Disable the route, require Cloudflare Access for $host, discard this installation and install again."
-            fi
-            if [[ $status == 30[12378] && ( $location =~ $login || $location == "https://$host/cdn-cgi/access/login/"* ) ]]; then
-                say "Cloudflare Access stopped the request at its login redirect (expected). Sign in on the phone to check the origin."
-                return
-            fi
-            reason="https://$host/ returned HTTP $status instead of the Cloudflare Access login redirect."
+        remaining=$(( expires - $(now) ))
+        pause=$route_retry
+        if (( remaining > pause )); then
+            say "Waiting for the Cloudflare Access login gate: $reason The invitation is withheld until Access is confirmed. Checking again in $pause seconds. The invitation expires at $expiry_local."
         else
-            case $result in
-                6) reason="DNS for $host does not resolve yet." ;;
-                7) reason="Could not connect to https://$host/ yet." ;;
-                28) reason="https://$host/ did not answer within $route_timeout seconds." ;;
-                63) reason="https://$host/ sent an answer larger than $route_max_bytes bytes." ;;
-                35|51|53|54|58|59|60|64|66|77|80|82|83|90|91) reason="Could not establish a trusted TLS connection to https://$host/ yet (curl exit $result)." ;;
-                *) reason="The check of https://$host/ failed with curl exit $result." ;;
-            esac
+            # Too little time is left for another check.
+            pause=$(( remaining > 0 ? remaining : 0 ))
+            say "Waiting for the Cloudflare Access login gate: $reason The invitation is withheld and expires at $expiry_local, before the next check."
         fi
-        say "Waiting for the Cloudflare Access login gate: $reason The invitation is withheld until Access is confirmed. Checking again in $route_retry seconds. The invitation expires at $expiry_local."
-        sleep "$route_retry"
+        sleep "$pause"
     done
+}
+
+# Set reason (check_route's) when the page at $1 is not confirmed to be behind Access.
+check_page() {
+    local page=$1 limit=$2 response info status location result=0
+    local login='^https://[a-zA-Z0-9.-]+[.]cloudflareaccess[.]com/cdn-cgi/access/login/'
+    response=$(curl -q --noproxy '*' --silent --max-time "$limit" --max-filesize "$route_max_bytes" \
+        --max-redirs 0 --write-out '\n%{http_code}|%{redirect_url}' "$page") || result=$?
+    if (( result == 0 )); then
+        info=${response##*$'\n'}
+        status=${info%%|*}
+        location=${info#*|}
+        if [[ $status == 200 && $response == *'<title>Your Signet '* &&
+              $response == *'<body data-preview="false">'* ]]; then
+            # Never reveal the invitation while anyone can reach the enrollment page.
+            fail "Anonymous request reached the Signet owner page at $page. The invitation is withheld. Disable the route, require Cloudflare Access for $host, discard this installation and install again."
+        fi
+        if [[ $status == 30[12378] && ( $location =~ $login || $location == "https://$host/cdn-cgi/access/login/"* ) ]]; then
+            return
+        fi
+        reason="$page returned HTTP $status instead of the Cloudflare Access login redirect."
+        if [[ $page != "https://$host/" ]]; then
+            # The owner page is gated, so this address probably has no gate of its own.
+            reason="$reason Access may not cover enrollment. Require it for the whole hostname."
+        fi
+        return
+    fi
+    case $result in
+        6) reason="DNS for $host does not resolve yet." ;;
+        7) reason="Could not connect to $page yet." ;;
+        28) reason="$page did not answer within $limit seconds." ;;
+        63) reason="$page sent an answer larger than $route_max_bytes bytes." ;;
+        35|51|53|54|58|59|60|64|66|77|80|82|83|90|91) reason="Could not establish a trusted TLS connection to $page yet (curl exit $result)." ;;
+        *) reason="The check of $page failed with curl exit $result." ;;
+    esac
 }
 
 show_invitation() {
@@ -436,7 +464,7 @@ install_steps() {
     if (( dry )); then write_plist; else start_daemon; fi
     say "g. Verify $agent cannot open $service/owner.seed, $service/authority.sqlite or $data and only the daemon listens on 127.0.0.1:$port"
     if (( ! dry )); then verify_isolation; fi
-    say "h. Resolve $host and check https://$host/ without following redirects. Recheck every $route_retry seconds until the Cloudflare Access login gate is confirmed, and withhold the invitation until then. Stop if the owner page is open or the invitation expires"
+    say "h. Resolve $host and check https://$host/ and its enrollment endpoint without following redirects. Recheck every $route_retry seconds until the Cloudflare Access login gate is confirmed, and withhold the invitation until then. Stop if the owner page is open or the invitation expires"
     if (( ! dry )); then check_route; fi
     say "1. Open https://$host/ on your phone and enroll before the invitation expires."
     say "2. Add a backup passkey now. Losing the only passkey locks you out permanently."

@@ -1218,3 +1218,59 @@ fn only_external_decisions_take_the_external_lifetime() {
     assert_eq!(decision_lifetime(&purchase), CHALLENGE_TTL);
     assert_eq!(decision_lifetime(&rule), CHALLENGE_TTL);
 }
+
+#[test]
+fn no_agent_can_push_another_request_out_of_the_owner_inbox() {
+    let mut f = Fixture::new();
+    // A second registered agent, which will fill every queue it has.
+    let noisy = SigningKey::generate(&mut UnwrapErr(SysRng));
+    f.service.authority.config.agent_keys.push(public(&noisy));
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    f.authenticate(&mut auth, OwnerIntent::Login);
+    let quiet = [
+        f.rule()["proposal_id"].clone(),
+        f.purchase().0["proposal_id"].clone(),
+        json!(f.external()),
+    ];
+    let quiet_agent = std::mem::replace(&mut f.agent, noisy);
+    for _ in 0..32 {
+        f.external();
+        f.rule();
+    }
+    f.agent = quiet_agent;
+    // The first agent's own external requests must not hide its other kinds either.
+    for _ in 0..31 {
+        f.external();
+    }
+    let dashboard = f.service.dashboard(&f.sid, &f.csrf).unwrap();
+    let shown: Vec<_> = dashboard["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|request| request["proposal_id"].clone())
+        .collect();
+    for id in &quiet {
+        assert!(shown.contains(id), "a waiting request is hidden");
+    }
+    assert_eq!(shown.len(), quiet.len() + 64 + 31);
+}
+
+#[test]
+fn approval_status_names_the_kind_of_proposal() {
+    let mut f = Fixture::new();
+    let rule = f.rule()["proposal_id"].clone();
+    let purchase = f.purchase().0["proposal_id"].clone();
+    let external = json!(f.external());
+    for (id, kind) in [
+        (rule, "rule_mutation"),
+        (purchase, "purchase"),
+        (external, "external"),
+    ] {
+        let status = f.call(Command::ApprovalStatus {
+            proposal_id: id.as_str().unwrap().into(),
+        });
+        assert_eq!(status["kind"], kind);
+        assert_eq!(status["state"], "pending");
+    }
+}
