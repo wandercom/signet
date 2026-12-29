@@ -355,8 +355,14 @@ shared out [among the registered agents](authority-service.md), so each gets a l
 Restart `owner-serve` afterwards: a running service refuses the new agent until then.
 Then give the agent its key and every agent the new `trust.json`.
 
-A refused command changes nothing. If it is interrupted, run the same command again to
-finish it. An agent can't be removed. Block it in the app instead.
+Whoever checks approvals has a copy of `trust.json` too. Once that copy names two agents,
+`external-verify` refuses to guess which one asked, so give it the new copy and its
+`--client-key` in the same change.
+
+A refused command changes nothing. If it is interrupted, or says that the files are not up
+to date, run the same command again to finish it. After you restore an older copy of the
+database, the command refuses files that name an agent the copy doesn't have. Put back the
+files of the same copy first. An agent can't be removed. Block it in the app instead.
 
 ## Manual operator configuration
 

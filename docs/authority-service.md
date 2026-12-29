@@ -317,8 +317,10 @@ agent can stop asking. Any other refusal reads `agent request rejected by servic
 
 Commands print one JSON object. Success gives `ok: true` and exit 0. Failure
 gives `ok: false` with an error and exit 1. Proposing returns `proposal_id`, and
-`client_key`, the agent's own key. Pass that to `external-verify` as `--client-key`
-when [several agents are registered](owner-approval.md#give-each-agent-its-own-key).
+`client_key`, the agent's own key. Whoever proposes keeps that key with the request. When
+[several agents are registered](owner-approval.md#give-each-agent-its-own-key), whoever
+executes passes it to `external-verify` as `--client-key`, from its own record of the
+request and never from what an agent says at that time.
 Polling refuses a purchase or rule proposal in every state. For an external
 proposal it returns `state` and, only after successful verification of an approved
 response, `approval` and `verified`.
