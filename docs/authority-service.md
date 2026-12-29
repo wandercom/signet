@@ -197,6 +197,12 @@ load. The agent CLI signs a 120-second transport request regardless of the inbox
 wait. The owner challenge and signed decision each retain their 120-second limit
 and cannot outlive the proposal.
 
+Every refresh and every passkey step takes the earlier list, count, rules and
+passkeys off the owner page first, so a failed load shows none of them. Other
+tabs of the same browser load again after a passkey step. If the service
+doesn't confirm a sign-out, the page stays hidden in every tab and after a
+reload, until the owner signs out again or asks to see it.
+
 The existing proposal challenge binds the client, action, review, expiry and
 policy revision. Only the proposing agent can poll `approval_status`. The raw
 states for this kind are `pending`, `rejected`, `expired` (including a superseded

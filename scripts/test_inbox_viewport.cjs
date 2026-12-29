@@ -1,5 +1,6 @@
 // Open the real owner page in Chrome, at a desktop and a phone size, and check
-// that selecting a request far down a long list brings its review into view.
+// that selecting a request far down a long list brings its review into view. Then check
+// that an unconfirmed sign-out hides the requests in a second tab and after a reload.
 // Uses made-up requests, no credentials and no package. Set CHROME to choose the browser.
 // It serves the page without the owner service's security headers, which the Rust tests cover.
 const assert = require('node:assert/strict');
@@ -58,6 +59,23 @@ async function drive() {
     check(page().activeElement === page().querySelector('.refresh'), at('Refresh keeps the focus'));
     results.push(name);
   }
+
+  // Two tabs of the same browser share its storage, as these two frames do.
+  const tabs = [0, 1].map(() => Object.assign(document.createElement('iframe'), {width: 390, height: 664, src: '/'}));
+  document.body.replaceChildren(...tabs);
+  const shows = (tab, text) => Boolean(tab.contentDocument?.body?.textContent.includes(text));
+  const shown = tab => shows(tab, 'The text of p0.');
+  const hides = tab => shows(tab, 'You may still be signed in.') && !shows(tab, 'Request 0') && !shown(tab);
+  await until(() => tabs.every(shown), 'both tabs open');
+  tabs[0].contentDocument.getElementById('sign-out').click();
+  await until(() => tabs.every(hides), 'an unconfirmed sign-out hides both tabs');
+  check(tabs[0].contentDocument.activeElement.id === 'sign-out-again', 'Sign out again has the focus');
+  tabs[1].contentWindow.stale = true;
+  tabs[1].contentWindow.location.reload();
+  await until(() => !tabs[1].contentWindow.stale && hides(tabs[1]), 'a reload keeps them hidden');
+  tabs[1].contentDocument.querySelector('[data-action="show"]').click();
+  await until(() => tabs.every(shown), 'they come back when asked for');
+  results.push('tabs');
   return results;
 }
 
@@ -83,6 +101,9 @@ const server = http.createServer(async (request, response) => {
     finish(JSON.parse(text));
   } else if (request.url === '/api/session') {
     json(response, {authenticated: true, enrolled: true, csrf: 'c'});
+  } else if (request.url === '/api/logout') {
+    response.statusCode = 502;
+    response.end();
   } else if (request.url === '/api/dashboard') {
     json(response, {waiting: COUNT, requests, rules: [], passkeys: [], policy_revision: 1, next: null});
   } else if (request.url === '/api/request') {
@@ -119,7 +140,7 @@ server.listen(0, '127.0.0.1', () => {
     chrome.stderr.destroy();
     server.close();
     server.closeAllConnections();
-    assert.deepEqual(result, {sizes: ['desktop', 'phone']});
-    console.log('The selected review comes into view at desktop and phone sizes.');
+    assert.deepEqual(result, {sizes: ['desktop', 'phone', 'tabs']});
+    console.log('The selected review comes into view at desktop and phone sizes, and an unconfirmed sign-out hides every tab.');
   }).catch(error => {console.error(error); process.exitCode = 1;});
 });

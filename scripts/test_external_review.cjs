@@ -7,7 +7,7 @@ const js = fs.readFileSync(path.join(__dirname, '../crates/signet/src/authority/
 const element = {focus() {this.focused=true;}, addEventListener() {}, setAttribute() {}, classList: {toggle() {}}};
 const context = vm.createContext({
   document: {body: {dataset: {preview: 'true'}}, getElementById: () => element, querySelectorAll: () => []},
-  setInterval() {}
+  window: {addEventListener() {}}, setInterval() {}
 });
 vm.runInContext(js, context);
 const digest = '1234abcd'.repeat(8);
@@ -37,6 +37,7 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
 
 // The list holds summaries. The complete text comes from one request at a time.
 // These checks press the page's own buttons.
+process.exitCode = 1; // Until they all ran: a page that never settles must not pass.
 (async () => {
   const PAGE = 2;
   const queue = count => Array.from({length: count}, (_, i) => ({
@@ -44,11 +45,23 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, holds, failing, signedIn;
+  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native;
 
   const open = async (count, before) => {
     waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
+    stored = new Map(); tabs = []; native = false;
     before?.();
+    return openTab();
+  };
+  // Another tab, or the same one after a reload: nothing carries over but what the browser stored.
+  const openTab = async () => {
+    const events = {};
+    tabs.push(events);
+    const store = (key, value) => {
+      if ((stored.get(key) ?? null) === value) return;
+      if (value === null) stored.delete(key); else stored.set(key, value);
+      for (const other of tabs) if (other !== events) other.storage({key, newValue: value});
+    };
     const nodes = {};
     const node = name => nodes[name] ||= {
       dataset: {}, style: {}, handlers: {}, classList: {add() {}, remove() {}, toggle() {}},
@@ -59,8 +72,9 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
     const summaries = rows => rows.slice(0, PAGE);
     const answers = {
       '/api/session': () => ({authenticated: signedIn, enrolled: true, csrf: 'c'}),
-      '/api/dashboard': () => ({waiting: waiting.length, requests: summaries(waiting), rules: [], passkeys: [],
-        policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
+      '/api/dashboard': () => ({waiting: waiting.length, requests: summaries(waiting), rules: [],
+        passkeys: [{id: 'key1', label: 'My key'}, {id: 'key2', label: 'My other key'}],
+        native_rings: native, policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
       '/api/requests': body => {
         const rows = waiting.filter(p => p.filed < body.before);
         return {waiting: waiting.length, requests: summaries(rows), policy_revision: revision,
@@ -70,6 +84,7 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
         const found = waiting.find(p => p.proposal_id === body.proposal_id);
         return found && {...found, review: {...found.review, document: textOf(found.proposal_id)}};
       },
+      '/api/auth/finish': () => answered,
       '/api/logout': () => {signedIn = false; return {signed_out: true};}
     };
     const page = vm.createContext({
@@ -89,18 +104,30 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
         const answer = answers[path]?.(body);
         return {ok: Boolean(answer), status: answer ? 200 : 410, json: async () => answer || {error: 'This request no longer waits.'}};
       },
-      window: {PublicKeyCredential: true, innerHeight: 800}, navigator: {credentials: {}},
+      window: {PublicKeyCredential: true, innerHeight: 800, addEventListener(event, handler) {events[event] = handler;}},
+      navigator: {credentials: {get: async () => ({})}},
+      localStorage: {getItem: key => stored.get(key) ?? null, setItem: (key, value) => store(key, String(value)), removeItem: key => store(key, null)},
+      FormData: class {get() {return 'A name';}},
       setInterval() {}, setTimeout() {}, clearTimeout() {}
     });
+    // Everything the page ever showed, however briefly.
+    const written = [];
+    let current = '';
+    Object.defineProperty(node('app'), 'innerHTML', {get: () => current, set: html => {written.push(current = html);}});
     vm.runInContext(js, page);
     const settle = async () => {for (let i = 0; i < 20; i++) await new Promise(setImmediate);};
     await settle();
     return {
-      nodes, settle, context: page, html: () => node('app').innerHTML,
-      press: async (action, id, {gone = false} = {}) => {
+      nodes, settle, events, written, context: page, html: () => node('app').innerHTML,
+      press: async (action, id, {gone = false, view} = {}) => {
         if (!gone) assert.ok(node('app').innerHTML.includes(`data-action="${action}"${id ? ` data-id="${id}"` : ''}`), `no ${action} button`);
-        const button = {dataset: {action, id}};
+        const button = {dataset: {action, id, view}};
         node('app').handlers.click({target: {closest: () => button}});
+        await settle();
+      },
+      submit: async id => {
+        assert.ok(node('app').innerHTML.includes(`<form id="${id}"`), `no ${id} form`);
+        node('app').handlers.submit({preventDefault() {}, target: {id, reportValidity: () => true}});
         await settle();
       },
       signOut: async () => {node('sign-out').handlers.click(); await settle();},
@@ -156,20 +183,21 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   assert.ok(page.html().includes(shownText('p3')) && page.rows().includes('p3'));
   assert.equal(page.nodes.notice.textContent, undefined);
 
-  // One that no longer waits shows no text and offers no approval.
+  // Selecting one that no longer waits means that the list is old. It loads again,
+  // opens another request in its place, and says so.
   waiting = waiting.filter(p => p.proposal_id !== 'p2');
   await page.press('select', 'p2');
-  assert.match(page.html(), /This request no longer waits/);
-  assert.doesNotMatch(page.html(), /data-action="approve"|The whole/);
-  assert.equal(page.nodes.error.textContent, 'This request no longer waits.');
-  assert.equal(page.nodes.focused, 'row p2');
-
-  // Refresh then opens another one in its place, and says so.
-  await page.press('refresh');
   assert.equal(page.state('selected'), 'p0');
   assert.ok(page.html().includes(shownText('p0')) && !page.rows().includes('p2'));
   assert.equal(page.nodes.notice.textContent, 'The request you had open no longer waits.');
+  assert.equal(page.nodes.error.hidden, true);
   assert.equal(page.nodes.focused, 'review-title');
+  // If it doesn't load, the old list doesn't come back.
+  waiting = waiting.filter(p => p.proposal_id !== 'p3');
+  failing = '/api/dashboard';
+  await page.press('select', 'p3');
+  assert.match(page.html(), /Your Signet didn’t load/);
+  assert.deepEqual(page.rows(), []);
 
   // Nothing can be approved while another request's text is still loading.
   page = await open(2);
@@ -188,7 +216,8 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   await page.settle();
   assert.ok(page.html().includes(shownText('p1')) && !page.html().includes(shownText('p0')));
 
-  // If the open request ends while the inbox reloads, the page says so.
+  // If the last request ends while it reloads, the page says so.
+  waiting = waiting.filter(p => p.proposal_id === 'p1');
   hold = new Promise(resolve => {release = resolve;});
   await page.press('refresh');
   assert.match(page.html(), /Opening the request/);
@@ -196,16 +225,15 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   waiting = [];
   release();
   await page.settle();
-  assert.match(page.html(), /This request no longer waits/);
-  assert.doesNotMatch(page.html(), /data-action="approve"/);
-  assert.match(page.html(), /Waiting for your say · 1/);
+  assert.match(page.html(), /You’re all clear/);
+  assert.equal(page.nodes.notice.textContent, 'The request you had open no longer waits.');
 
   // After a decision the next request opens from its start, without asking for the
-  // decided one. If the inbox doesn't reload, neither the decided request nor a
-  // button comes back.
+  // decided one.
+  const decides = (tab, state) => vm.runInContext(`authenticate = async intent => (end(intent), await finish('/api/auth/finish', intent))`,
+    Object.assign(tab.context, {end: intent => {answered = {state}; if (intent.proposal_id) waiting = waiting.filter(p => p.proposal_id !== intent.proposal_id);}}));
   page = await open(3);
-  vm.runInContext(`authenticate = async intent => (end(intent.proposal_id), {state: 'rejected'})`,
-    Object.assign(page.context, {end: id => {waiting = waiting.filter(p => p.proposal_id !== id);}}));
+  decides(page, 'rejected');
   await page.press('select', 'p1');
   asked.length = 0;
   await page.press('reject', 'p1');
@@ -213,38 +241,46 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   assert.ok(page.html().includes(shownText('p0')) && !page.rows().includes('p1'));
   assert.equal(page.nodes.notice.textContent, 'Request declined.');
   assert.equal(page.nodes.focused, 'review-title');
-  failing = '/api/dashboard';
-  await page.press('reject', 'p0');
-  assert.deepEqual(page.rows(), ['p2']);
-  assert.match(page.html(), /Waiting for your say · 1/);
-  assert.match(page.html(), /No request is open/);
-  assert.doesNotMatch(page.html(), /The whole|data-action="(approve|reject)"/);
 
-  // Deciding the last one listed doesn't mean that nothing waits until the list loads.
-  page = await open(1);
-  vm.runInContext(`authenticate = async intent => (end(intent.proposal_id), {state: 'rejected'})`,
-    Object.assign(page.context, {end: id => {waiting = waiting.filter(p => p.proposal_id !== id);}}));
-  failing = '/api/dashboard';
-  await page.press('reject', 'p0');
-  assert.match(page.html(), /The list didn’t load/);
-  assert.doesNotMatch(page.html(), /all clear/);
-  failing = null;
-  await page.press('refresh');
-  assert.match(page.html(), /all clear/);
+  // Whatever was confirmed, nothing from before it stays if the reload fails: no
+  // request, count, rule, passkey or claim that nothing waits.
+  for (const [change, state] of [['approve', 'approved'], ['approve', 'committed'], ['reject', 'rejected'],
+    ['revoke', 'revoked'], ['add', 'enrolled'], ['ring', 'committed']]) {
+    page = await open(5);
+    decides(page, state);
+    if (change === 'revoke' || change === 'add') await page.press('view', undefined, {view: 'passkeys'});
+    if (change === 'revoke') await page.press('revoke-review', 'key1');
+    if (change === 'ring') vm.runInContext(`data.native_rings = true; data.catalog = null; view = 'rings'; nativeChallenge =
+      {expires_at: 4000000000, options: {}, review: {title: 'An old change', effect: '', action: {}}};
+      options = value => value; credentialJSON = () => ({}); render();`, page.context);
+    answered = {state};
+    failing = '/api/dashboard';
+    if (change === 'add') await page.submit('add-passkey');
+    else await page.press(change === 'ring' ? 'native-confirm' : change, change === 'revoke' ? 'key1' : change === 'ring' ? undefined : 'p0');
+    assert.match(page.html(), /Your Signet didn’t load/, `${change} ${state}`);
+    assert.doesNotMatch(page.html(), /class="(request|count|key-row)"|The whole|all clear|Show more|My key|An old change|data-action="(approve|reject|revoke|native-confirm)"/);
+    assert.equal(page.nodes.error.textContent, 'The service is away.');
+    assert.equal(page.nodes['sign-out'].hidden, false);
+    failing = null;
+    native = change === 'ring';
+    await page.press('refresh');
+    if (change === 'ring') assert.match(page.html(), /Rings, rules and assets/);
+    assert.doesNotMatch(page.html(), /didn’t load|An old change|danger-confirm/);
+  }
 
-  // While the inbox itself reloads, as after a decision, the earlier request and
-  // its buttons are already gone. They don't come back if the reload fails.
+  // While the inbox reloads, everything from before is already gone, and it doesn't
+  // come back if the reload fails.
   page = await open(2);
   holds = '/api/dashboard';
   hold = new Promise(resolve => {release = resolve;});
   await page.press('refresh');
-  assert.match(page.html(), /Opening the request/);
-  assert.doesNotMatch(page.html(), /The whole|data-action="(approve|reject)"/);
+  assert.match(page.html(), /Checking what is waiting/);
+  assert.doesNotMatch(page.html(), /The whole|class="(request|count)"|data-action="(approve|reject)"/);
   failing = '/api/dashboard';
   release();
   await page.settle();
-  assert.match(page.html(), /No request is open/);
-  assert.doesNotMatch(page.html(), /The whole|data-action="(approve|reject)"/);
+  assert.match(page.html(), /Your Signet didn’t load/);
+  assert.doesNotMatch(page.html(), /The whole|class="(request|count)"|data-action="(approve|reject)"/);
   assert.equal(page.nodes.error.textContent, 'The service is away.');
   hold = failing = null;
   await page.press('refresh');
@@ -284,8 +320,9 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
     if (away === 'everything') {
       // If they don't load either, signing out is still there.
       failing = '/api/dashboard';
-      await page.press('refresh');
-      assert.match(page.html(), /Your Signet didn’t load.*data-action="sign-out"/);
+      await page.press('show');
+      assert.match(page.html(), /Your Signet didn’t load/);
+      assert.equal(page.nodes['sign-out'].hidden, false);
       failing = null;
       await page.press('refresh');
       assert.ok(page.html().includes(shownText('p0')));
@@ -298,11 +335,140 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   }
   // If the sign-in had already ended, a refused sign-out needs no second one.
   page = await open(2);
+  const second = await openTab();
   signedIn = false;
   failing = '/api/logout';
   await page.signOut();
   assert.match(page.html(), /Welcome back/);
+  await second.settle();
+  assert.match(second.html(), /Welcome back/);
+  assert.equal(stored.get('signet-hidden'), undefined);
   assert.equal(page.nodes.error.textContent, undefined);
+
+  // An unconfirmed sign-out keeps the requests hidden in every tab, after a reload and
+  // when Back brings an old copy of the page back, until the owner chooses.
+  const isHidden = tab => {
+    assert.match(tab.html(), /You may still be signed in/);
+    assert.doesNotMatch(tab.html(), /The whole|class="(request|count)"/);
+    assert.equal(tab.nodes['sign-out'].hidden, true);
+  };
+  for (const choice of ['show', 'sign-out']) {
+    page = await open(2);
+    const other = await openTab();
+    assert.ok(other.html().includes(shownText('p0')));
+    failing = '/api/logout';
+    await page.signOut();
+    isHidden(page);
+    await other.settle();
+    isHidden(other);
+    asked.length = 0;
+    const reloaded = await openTab();
+    isHidden(reloaded);
+    page.events.pageshow({persisted: true});
+    await page.settle();
+    isHidden(page);
+    assert.equal(calls('/api/dashboard').length, 0);
+    failing = null;
+    await reloaded.press(choice);
+    for (const tab of [page, other, reloaded]) {
+      await tab.settle();
+      if (choice === 'show') assert.ok(tab.html().includes(shownText('p0')));
+      else assert.match(tab.html(), /Welcome back/);
+    }
+    // The next sign-in or reload starts normally.
+    signedIn = true;
+    assert.ok((await openTab()).html().includes(shownText('p0')));
+  }
+  // It also holds where the browser stores nothing, for as long as the page is open.
+  for (const blocked of ['setItem', 'getItem = localStorage.setItem = localStorage.removeItem']) {
+    page = await open(2);
+    vm.runInContext(`localStorage.${blocked} = () => {throw new Error('blocked');}`, page.context);
+    failing = '/api/logout';
+    await page.signOut();
+    isHidden(page);
+    page.events.pageshow({persisted: true});
+    await page.settle();
+    isHidden(page);
+    await page.press('show');
+    assert.ok(page.html().includes(shownText('p0')));
+  }
+
+  // A confirmed sign-out or a decision in one tab reaches the others, even one that is
+  // still loading: what it was loading never shows.
+  page = await open(3);
+  let other = await openTab();
+  decides(page, 'committed');
+  await page.press('approve', 'p0');
+  await other.settle();
+  assert.deepEqual(other.rows(), ['p1', 'p2']);
+  assert.equal(other.nodes.notice.textContent, 'The request you had open no longer waits.');
+  hold = new Promise(resolve => {release = resolve;});
+  await other.press('select', 'p2');
+  holds = null;
+  await page.signOut();
+  assert.match(other.html(), /Checking what is waiting/);
+  other.written.length = 0;
+  release();
+  await other.settle();
+  assert.match(other.html(), /Welcome back/);
+  assert.doesNotMatch(other.written.join(), /The whole|class="request"/);
+  // Showing the requests in one tab while another's sign-out is on its way doesn't keep them
+  // there once it is confirmed.
+  page = await open(2);
+  other = await openTab();
+  holds = '/api/logout';
+  hold = new Promise(resolve => {release = resolve;});
+  await page.signOut();
+  await other.settle();
+  isHidden(other);
+  await other.press('show');
+  assert.ok(other.html().includes(shownText('p0')));
+  release();
+  await page.settle();
+  await other.settle();
+  for (const tab of [page, other]) assert.match(tab.html(), /Welcome back/);
+  // A late answer that no one is signed in doesn't undo hiding that came after it was asked.
+  page = await open(2);
+  signedIn = false;
+  holds = '/api/session';
+  hold = new Promise(resolve => {release = resolve;});
+  await page.press('refresh');
+  stored.set('signet-hidden', 'later');
+  release();
+  await page.settle();
+  assert.equal(stored.get('signet-hidden'), 'later');
+  // An old copy doesn't stay hidden after the owner chose to show the requests elsewhere.
+  page = await open(2);
+  failing = '/api/logout';
+  await page.signOut();
+  isHidden(page);
+  stored.clear();
+  page.events.pageshow({persisted: true});
+  await page.settle();
+  assert.ok(page.html().includes(shownText('p0')));
+  // Signing in again opens the request that was open, or says that it ended.
+  failing = null;
+  for (const ends of [false, true]) {
+    page = await open(3);
+    await page.press('select', 'p1');
+    signedIn = false;
+    await page.press('refresh');
+    assert.match(page.html(), /Welcome back/);
+    if (ends) waiting = waiting.filter(p => p.proposal_id !== 'p1');
+    vm.runInContext(`authenticate = async () => (signIn(), {state: 'signed_in'})`, Object.assign(page.context, {signIn: () => {signedIn = true;}}));
+    await page.press('login');
+    assert.equal(page.state('selected'), ends ? 'p0' : 'p1');
+    assert.equal(page.nodes.notice.textContent, ends ? 'The request you had open no longer waits.' : 'Passkey verified.');
+  }
+  // An old copy that the browser brings back loads again before it shows anything.
+  page = await open(2);
+  waiting = waiting.filter(p => p.proposal_id !== 'p0');
+  page.events.pageshow({persisted: false});
+  assert.ok(page.html().includes(shownText('p0')));
+  page.events.pageshow({persisted: true});
+  assert.doesNotMatch(page.html(), /The whole|class="request"/);
+  await page.settle();
+  assert.ok(page.html().includes(shownText('p1')) && !page.html().includes(shownText('p0')));
 
   // A refused decision may mean that the request was decided elsewhere.
   page = await open(2);
@@ -312,6 +478,12 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   assert.equal(page.nodes.error.textContent, 'already handled');
   assert.equal(page.nodes.notice.textContent, 'The request you had open no longer waits.');
   assert.ok(page.html().includes(shownText('p1')) && !page.html().includes(shownText('p0')));
+  // If the reload fails too, the old list doesn't stay.
+  failing = '/api/dashboard';
+  await page.press('approve', 'p1');
+  assert.match(page.html(), /Your Signet didn’t load/);
+  assert.deepEqual(page.rows(), []);
+  assert.equal(page.nodes.error.textContent, 'already handled');
   // An answer that can't be read never claims that nothing was approved.
   page = await open(2);
   vm.runInContext(`authenticate = async intent => (end(intent.proposal_id), await api('/unreadable'))`,
@@ -340,4 +512,5 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   failing = null;
   await page.press('refresh');
   assert.ok(page.html().includes(shownText('p0')));
+  process.exitCode = 0;
 })().catch(error => {console.error(error); process.exitCode = 1;});

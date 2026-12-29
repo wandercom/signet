@@ -6,6 +6,14 @@ const notice = document.getElementById('notice');
 let session = {}, data = {}, view = 'inbox', selected = null, detail = null, opening = false, ended = false, busy = false, revokeTarget = null;
 let noticeTimer;
 let nativeChallenge=null;
+// An unconfirmed sign-out hides everything here, in this browser's other tabs and after a
+// reload, until the owner signs out again or asks to see it.
+const HIDDEN='signet-hidden', CHANGED='signet-changed';
+let hiddenHere=null, outdated=false; // hiddenHere stands in where the browser stores nothing.
+const stamp=()=>`${Date.now()} ${Math.random()}`;
+function remember(key,value) {try {value===null ? localStorage.removeItem(key) : localStorage.setItem(key,value); return true;} catch {return false;}}
+function hide(on) {const value=on?stamp():null; hiddenHere=remember(HIDDEN,value)?null:value;}
+function hidden() {try {return hiddenHere || localStorage.getItem(HIDDEN);} catch {return null;}}
 let ringDemo = {rings:[], assets:[], rules:[], assignments:[]};
 const h = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const short = value => `${String(value).slice(0,8)}…${String(value).slice(-4)}`;
@@ -31,6 +39,11 @@ async function api(path, body) {
   }
   return result;
 }
+// Finish a passkey step. It may have changed what waits, the rules or the sign-in, even
+// if its answer is lost, so this browser's other tabs load again too.
+async function finish(path, body) {
+  try {return await api(path,body);} finally {remember(CHANGED,stamp());}
+}
 function from64(value) {return Uint8Array.from(atob(value.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));}
 function to64(value) {return btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
 function options(value, registration) {
@@ -48,32 +61,37 @@ function credentialJSON(credential, registration) {
 }
 async function registerPasskey(challenge) {
   const credential=await navigator.credentials.create(options(challenge.options,true));
-  return api('/api/enroll/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,true)});
+  return finish('/api/enroll/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,true)});
 }
 async function authenticate(intent) {
   if(!window.PublicKeyCredential || !navigator.credentials) throw new Error('This browser cannot use passkeys here. Open the trusted Signet address in a supported browser.');
   const challenge=await api('/api/auth/begin',intent);
   const credential=await navigator.credentials.get(options(challenge.options,false));
-  const result=await api('/api/auth/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,false)});
+  const result=await finish('/api/auth/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,false)});
   if(result.ceremony==='registration') return registerPasskey(result);
   return result;
 }
+// Everything on the page came from an earlier answer. Take it all down first, so that only
+// what the service says now comes back. A request that was open stays selected.
 async function refresh({firstEnrollment=false}={}) {
   if(!previewMode) {
-    // The request on the page may be decided or gone. Take it down before asking.
-    if(session.authenticated && data.requests) {detail=null; ended=false; opening=true; render();}
+    outdated=false; data={}; detail=null; ended=false; revokeTarget=null; nativeChallenge=null; opening=true;
+    if(session.authenticated) render();
+    const before=hidden();
     try {
       session=await api('/api/session');
-      if(session.authenticated) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}
+      // Signed out, so nothing is left to hide, unless another tab hid it while this one asked.
+      if(!session.authenticated) {if(hidden()===before) hide(false);}
+      else if(!hidden()) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}
     } catch(error) {
       opening=false;
-      if(session.authenticated && data.requests) render();
-      else app.innerHTML='<section class="empty"><h2>Your Signet didn’t load.</h2><p>Try again in a moment.</p><button type="button" class="secondary" data-action="refresh">Try again</button>'+(session.authenticated?' <button type="button" class="secondary" data-action="sign-out">Sign out</button>':'')+'</section>';
+      if(session.authenticated) render(); else app.innerHTML=notLoaded;
       throw error;
     }
     opening=false;
+    if(session.authenticated && !data.requests) {render(); return;}
   }
-  if(!session.authenticated) {selected=detail=null; render(); return;}
+  if(!session.authenticated) {render(); return;}
   const kept=selected, first=()=>data.requests[0]?.proposal_id || null;
   const listed=()=>data.requests.some(p=>p.proposal_id===selected);
   if(!selected || (previewMode && !listed())) selected=first();
@@ -82,7 +100,8 @@ async function refresh({firstEnrollment=false}={}) {
       // Only the answer that it ended lets another request take its place. After
       // any other failure it stays selected, and Refresh tries it again.
       if(!error.gone) throw error;
-      unlist(selected); selected=first();
+      if(listed()) {data.requests=data.requests.filter(p=>p.proposal_id!==selected); data.waiting--;}
+      selected=first();
       if(kept) toast('The request you had open no longer waits.');
       await openSelected();
     }
@@ -93,34 +112,37 @@ async function refresh({firstEnrollment=false}={}) {
     if(kept && kept!==selected) revealReview();
   }
 }
-// Ask for the passkey and decide. If the answer is a refusal or is lost, the request may
-// already be decided, so load it again instead of leaving its buttons on the page.
-async function decide(intent) {
-  try {await perform(intent);} catch(error) {
+// Do a passkey step. If it is refused or its answer is lost, it may still have taken effect,
+// so load everything again. A cancelled passkey check changed nothing.
+async function act(step) {
+  try {return await step();} catch(error) {
     if(error?.name!=='NotAllowedError') await refresh().catch(()=>{});
     throw error;
   }
-  revealReview();
 }
-// Take everything private off the page at once. If the service doesn't confirm, it stays
-// off until the owner signs out again or asks to see the requests.
+// Take everything private off the page at once, and keep it off until the service confirms.
 async function signOut() {
-  const before=session, left=api('/api/logout',{});
-  session={enrolled:true}; data={}; selected=detail=null; view='inbox'; render();
+  const before=session;
+  hide(true);
+  const left=api('/api/logout',{});
+  session={enrolled:true}; data={}; selected=detail=revokeTarget=nativeChallenge=null; view='inbox'; render();
   app.innerHTML='<p class="loading">Signing out…</p>';
   try {await left;} catch {
     session=await api('/api/session').catch(()=>before);
-    if(!session.authenticated) {render(); return;}
-    app.innerHTML='<section class="empty"><h2>You may still be signed in.</h2><p>Your requests stay hidden here.</p><div class="actions"><button type="button" class="primary" id="sign-out-again" data-action="sign-out">Sign out again</button><button type="button" class="secondary" data-action="refresh">Show my requests</button></div></section>';
-    document.getElementById('sign-out-again')?.focus();
-    throw new Error('The service didn’t confirm that you’re signed out.');
+    if(session.authenticated) {
+      render(); document.getElementById('sign-out-again')?.focus();
+      throw new Error('The service didn’t confirm that you’re signed out.');
+    }
   }
-  await refresh();
+  // Shows the sign-in page once the service says that no one is signed in. The other tabs
+  // ask after this one, because each question without a sign-in starts a new session.
+  try {await refresh();} finally {remember(CHANGED,stamp());}
 }
-// Take a request that is decided or gone out of the list, whether or not a reload follows.
-function unlist(id) {
-  if(!data.requests.some(p=>p.proposal_id===id)) return;
-  data.requests=data.requests.filter(p=>p.proposal_id!==id); data.waiting--;
+// Another tab changed something, or the browser brought back an old copy of this page.
+function recheck() {
+  if(previewMode) return;
+  outdated=true; app.innerHTML=loading;
+  if(!busy) run(refresh);
 }
 // The list holds summaries. Load the complete review of the selected request only.
 // Until it arrives, no other request and no decision button stays on the page.
@@ -182,12 +204,13 @@ function reviewCard(p) {
   return `<article class="review" aria-labelledby="review-title"><div class="review-top"><span class="tag">${h(kindLabel(r.kind))}</span><span class="expiry" id="expiry"></span></div><h2 id="review-title" tabindex="-1">${h(r.title)}</h2><p class="agent-line">Requested by ${h(p.agent_label)} · <span title="Registered agent fingerprint">${h(short(p.client_key))}</span></p>${content}<div class="unchanged"><strong>${r.kind==='purchase'?'Just this purchase.':r.kind==='external'?'Signed external approval.':'One exact change.'}</strong>${h(r.effect)}</div><div class="actions"><button type="button" class="primary" data-action="approve" data-id="${h(p.proposal_id)}">${previewMode?'Preview approval':'Approve with passkey'} <span aria-hidden="true">↗</span></button><button type="button" class="secondary" data-action="reject" data-id="${h(p.proposal_id)}"> ${r.kind==='external'?'Decline':'Not now'}</button></div><p class="passkey-note">${previewMode?'Preview only. No passkey is used and nothing is purchased.':'Your device will ask you to verify. It may use a fingerprint, face, PIN or another authenticator. Signing authority stays with Signet.'}</p></article>`;
 }
 function inbox() {
-  if(!data.requests.length && data.unsure) return opening ? '<section class="empty" aria-busy="true"><h2>Checking what is waiting…</h2></section>'
-    : '<section class="empty"><h2>The list didn’t load.</h2><p>Refresh to see what is waiting now.</p></section>';
   if(!data.requests.length) return '<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p></section>';
   const waiting=waitingCount();
   return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waiting}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${detail?reviewCard(detail):opening?'<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>':ended?'<section class="empty"><h2>This request no longer waits.</h2><p>Refresh to see what is waiting now.</p></section>':'<section class="empty"><h2>No request is open.</h2><p>Something didn’t load. Refresh to try again.</p></section>'}</div>`;
 }
+const loading='<section class="empty" aria-busy="true"><h2>Checking what is waiting…</h2></section>';
+const notLoaded='<section class="empty"><h2>Your Signet didn’t load.</h2><p>Try again in a moment.</p><button type="button" class="secondary" data-action="refresh">Try again</button></section>';
+const stillHidden='<section class="empty"><h2>You may still be signed in.</h2><p>Your requests stay hidden in this browser.</p><div class="actions"><button type="button" class="primary" id="sign-out-again" data-action="sign-out">Sign out again</button><button type="button" class="secondary" data-action="show">Show my requests</button></div></section>';
 const waitingCount = () => data.waiting ?? data.requests.length;
 function rules() {
   if(!data.rules.length) return '<section class="empty"><h2>A clear place to start.</h2><p>No standing rules yet. Your agent can propose one, and you decide exactly what changes.</p></section>';
@@ -202,9 +225,12 @@ function authenticationScreen() {
 }
 function render(firstEnrollment=false) {
   app.setAttribute('aria-busy',String(busy||opening));
-  document.getElementById('sign-out').hidden=!session.authenticated || previewMode;
+  const away=!previewMode && session.authenticated && Boolean(hidden());
+  document.getElementById('sign-out').hidden=!session.authenticated || previewMode || away;
   document.getElementById('account-name').textContent=session.authenticated?'Your Signet':'Your private approval space';
+  if(outdated){app.innerHTML=loading;return;}
   if(!session.authenticated){app.innerHTML=authenticationScreen();return;}
+  if(away){app.innerHTML=stillHidden;return;}
   const needsBackup=firstEnrollment && !data.native_rings && data.passkeys?.length===1;
   const intro=needsBackup
     ? `<section class="intro"><div>
@@ -214,7 +240,7 @@ function render(firstEnrollment=false) {
         <div class="actions"><button class="primary" data-action="view" data-view="passkeys">Add a backup passkey</button></div>
       </div></section>`
     : `<section class="intro"><div><p class="eyebrow">Your personal approval space</p><h1>Your call.</h1><p>Your agent can suggest. You decide what happens next.</p></div><div class="trust-note"><span class="trust-icon" aria-hidden="true">⌁</span><span>Every yes is specific.<br>Your passkey keeps it yours.</span></div></section>`;
-  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you <span class="count">${waitingCount()}</span></button>${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():passkeys()}`;
+  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you${data.requests?` <span class="count">${waitingCount()}</span>`:''}</button>${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${!data.requests?(opening?loading:notLoaded):view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():passkeys()}`;
   tick();
   if(needsBackup)document.getElementById('backup-warning')?.focus();
 }
@@ -242,31 +268,33 @@ async function perform(intent) {
       }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased.');}
     }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});data.requests=[];toast('Backup shown in the preview. No real credential was created.');}
     else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
-  }else{const result=await authenticate(intent);if(intent.purpose==='approve'||intent.purpose==='reject'){unlist(intent.proposal_id);data.unsure=true;selected=null;}toast(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.');}
+  }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose==='reject')selected=null;toast(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.');}
   await refresh();
 }
-async function run(work){if(busy)return;busy=true;errorBox.hidden=true;app.setAttribute('aria-busy','true');app.classList.add('is-busy');try{await work();}catch(error){failure(error);}finally{busy=false;app.classList.remove('is-busy');app.setAttribute('aria-busy','false');tick();}}
+async function run(work){if(busy)return;busy=true;errorBox.hidden=true;app.setAttribute('aria-busy','true');app.classList.add('is-busy');try{await work();}catch(error){failure(error);}finally{busy=false;app.classList.remove('is-busy');app.setAttribute('aria-busy','false');tick();}if(outdated)run(refresh);}
 app.addEventListener('click',event=>{const button=event.target.closest('button[data-action]');if(!button||busy)return;const action=button.dataset.action;
   if(action==='native-cancel'){nativeChallenge=null;render();return;}
   if(action==='native-revoke'){run(()=>nativeStage({operation:'revoke',permission_id:button.dataset.id}));return;}
-  if(action==='native-confirm'){run(async()=>{const challenge=nativeChallenge;if(!challenge||challenge.expires_at<=Date.now()/1000)throw new Error('Review expired. Start again.');const credential=await navigator.credentials.get(options(challenge.options,false));await api('/api/auth/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,false)});nativeChallenge=null;await refresh();toast('Exact change committed. No provider action was executed.');});return;}
+  if(action==='native-confirm'){run(async()=>{const challenge=nativeChallenge;if(!challenge||challenge.expires_at<=Date.now()/1000)throw new Error('Review expired. Start again.');await act(async()=>{const credential=await navigator.credentials.get(options(challenge.options,false));await finish('/api/auth/finish',{challenge_id:challenge.challenge_id,credential:credentialJSON(credential,false)});});toast('Exact change committed. No provider action was executed.');await refresh();});return;}
   if(action==='ring-examples'){loadRingExamples();render();return;}
   if(action==='ring-freeze'){const a=ringDemo.assignments.find(a=>a.id===button.dataset.id);if(a)a.state='zero';render();toast('Returned this worker to zero permissions in the preview. Started actions need reconciliation.');return;}
   if(action==='view'){view=button.dataset.view;render();[...document.querySelectorAll('[data-view]')].find(b=>b.dataset.view===view)?.focus();return;}
-  if(action==='select'){run(async()=>{selected=button.dataset.id;try{const opened=openSelected();revealReview();await opened;}finally{render();if(detail)revealReview();else focusRequest(selected);}});return;}
+  if(action==='select'){run(async()=>{selected=button.dataset.id;try{const opened=openSelected();revealReview();await opened;}catch(error){if(!error.gone)throw error;await refresh();}finally{render();if(detail)revealReview();else focusRequest(selected);}});return;}
   if(action==='revoke-review'){revokeTarget=button.dataset.id;render();return;}
   if(action==='cancel-revoke'){revokeTarget=null;render();return;}
-  run(async()=>{if(action==='refresh'){await refresh();if(document.activeElement===document.body)document.querySelector('.refresh')?.focus({preventScroll:true});}else if(action==='sign-out')await signOut();else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject')await decide({purpose:action,proposal_id:button.dataset.id});else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
+  run(async()=>{if(action==='refresh'||action==='show'){if(action==='show')hide(false);await refresh();if(document.activeElement===document.body)document.querySelector('.refresh')?.focus({preventScroll:true});}else if(action==='sign-out')await signOut();else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject'){await perform({purpose:action,proposal_id:button.dataset.id});revealReview();}else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
 });
 app.addEventListener('submit',event=>{event.preventDefault();const form=event.target;if(!form.reportValidity())return;const values=new FormData(form);run(async()=>{
   if(form.id.startsWith('native-')){await nativeForm(form.id,values);return;}
   if(form.id.startsWith('ring-')){saveRingPreview(form.id,values);render();return;}
   if(form.id==='add-passkey')await perform({purpose:'add_passkey',label:String(values.get('label'))});
-  if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await registerPasskey(challenge);await refresh({firstEnrollment:true});if(data.native_rings)toast('Your passkey is enrolled. Add a backup when you’re ready.');}
+  if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await act(()=>registerPasskey(challenge));await refresh({firstEnrollment:true});if(data.native_rings)toast('Your passkey is enrolled. Add a backup when you’re ready.');}
 });});
 document.getElementById('sign-out').addEventListener('click',()=>run(signOut));
 document.getElementById('reset-preview').addEventListener('click',resetPreview);
 if(previewMode){document.getElementById('preview-banner').hidden=false;resetPreview();}else{run(refresh);}
+window.addEventListener('storage',event=>{if(event.key===HIDDEN||event.key===CHANGED||event.key===null)recheck();});
+window.addEventListener('pageshow',event=>{if(event.persisted)recheck();});
 setInterval(tick,1000);
 
 function loadRingExamples(){
