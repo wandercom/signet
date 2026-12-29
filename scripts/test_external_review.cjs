@@ -45,11 +45,11 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, list, time;
+  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, list, time, typed;
 
   const open = async (count, before) => {
     waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
-    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; list = '1.0'; time = Math.floor(Date.now() / 1000);
+    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; list = '1.0'; typed = {}; time = Math.floor(Date.now() / 1000);
     agents = [{client_key: 'f'.repeat(64), agent_label: 'An <agent>', blocked: false, muted_until: null}];
     before?.();
     return openTab();
@@ -73,13 +73,30 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     const summaries = rows => rows.slice(0, PAGE);
     // As the service does, leave out what a muted agent asked.
     const listed = () => waiting.filter(p => !agents.some(a => a.client_key === p.client_key && a.muted_until));
+    const topic = p => p.review.kind === 'external' ? `external:${p.issuer || 'agent'}` : p.review.kind;
+    const groups = () => {
+      const all = {};
+      for (const p of listed()) {
+        const key = p.client_key + topic(p);
+        (all[key] ||= {client_key: p.client_key, agent_label: p.agent_label, topic: topic(p), waiting: 0}).waiting++;
+      }
+      return {groups: Object.values(all), more: false};
+    };
     const answers = {
+      '/api/find': body => {
+        // Reads a few at a time, as the service does when it runs out of time.
+        const rest = listed().filter(p => !body.after || p.filed < body.after[1]), read = rest.slice(0, PAGE);
+        const fits = p => (!body.client_key || p.client_key === body.client_key) && (!body.topic || topic(p) === body.topic)
+          && textOf(p.proposal_id).includes(body.text);
+        return {list, policy_revision: revision, requests: read.filter(fits),
+          after: rest.length > PAGE ? [read.at(-1).expires_at, read.at(-1).filed] : null};
+      },
       '/api/session': () => ({authenticated: signedIn, enrolled: true, csrf: 'c'}),
       '/api/dashboard': () => native ? {native_rings: true, policy_revision: revision, catalog: {rings: {}, rules: {}, assets: {}}, assignments: [],
         agents: Object.fromEntries(agents.map(a => [a.client_key, a.agent_label])), requests: [], rules: [], passkeys: []}
         : ({waiting: listed().length, requests: summaries(listed()), rules: [], list, time,
         passkeys: [{id: 'key1', label: 'My key'}, {id: 'key2', label: 'My other key'}],
-        newest: waiting[0]?.filed ?? null, stopped, undo, remembered,
+        newest: waiting[0]?.filed ?? null, stopped, undo, remembered, groups: groups(),
         agents: agents.map(a => ({waiting: waiting.length, newest: waiting[0]?.filed ?? null, ...a})),
         policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
       '/api/requests': body => {
@@ -115,7 +132,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
       window: {PublicKeyCredential: true, innerHeight: 800, addEventListener(event, handler) {events[event] = handler;}},
       navigator: {credentials: {get: async () => ({})}},
       localStorage: {getItem: key => stored.get(key) ?? null, setItem: (key, value) => store(key, String(value)), removeItem: key => store(key, null)},
-      FormData: class {get() {return 'A name';}},
+      FormData: class {get(name) {return typed[name] ?? 'A name';}},
       setInterval() {}, setTimeout() {}, clearTimeout() {}
     });
     // Everything the page ever showed, however briefly.
@@ -803,5 +820,109 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   failing = null;
   await page.press('refresh');
   assert.ok(page.html().includes(shownText('p0')));
+
+  // Finding a request among many. The page goes on until it has something to show.
+  const finds = () => calls('/api/find').map(([, b]) => b);
+  page = await open(1);
+  assert.doesNotMatch(page.html(), /Find or group/);
+  page = await open(9, () => {waiting[3].issuer = waiting[6].issuer = 'de<ploys';});
+  assert.match(page.html(), /<details class="finder" >/);
+  typed = {text: ' p5. ', order: 'newest'};
+  asked.length = 0;
+  await page.submit('find-form');
+  assert.deepEqual(finds(), [null, [4000000000, 8], [4000000000, 6]].map(after => ({text: 'p5.', ending: false, after})));
+  assert.deepEqual(page.rows(), ['p5']);
+  assert.ok(page.html().includes(shownText('p5')));
+  assert.match(page.html(), /At least 1 found: “p5.”\./);
+  assert.match(page.html(), /<details class="finder" open>/);
+  assert.match(page.html(), /name="text"[^>]* value="p5."/);
+  assert.equal(page.nodes.focused, 'found');
+  // Only the whole list can be declined whole.
+  assert.doesNotMatch(page.html(), /data-action="reject-all"/);
+  await page.press('more');
+  assert.deepEqual(page.rows(), ['p5']);
+  assert.match(page.html(), />1 found: /);
+  // It stays narrowed after a refresh and after an answer, and says when nothing is left.
+  await page.press('refresh');
+  assert.deepEqual(page.rows(), ['p5']);
+  vm.runInContext(`authenticate = async intent => {sent(intent); return {state: 'rejected'};}`,
+    Object.assign(page.context, {sent: intent => {waiting = waiting.filter(p => p.proposal_id !== intent.proposal_id);}}));
+  await page.press('reject', 'p5');
+  assert.deepEqual(page.rows(), []);
+  assert.match(page.html(), /Nothing that waits fits\./);
+  assert.match(page.html(), /Waiting for your say · 8/);
+  asked.length = 0;
+  await page.press('look-everywhere');
+  assert.equal(finds().length, 0);
+  assert.deepEqual(page.rows(), ['p0', 'p1']);
+  assert.equal(page.nodes.focused, 'find');
+  assert.match(page.html(), /Decline all 8/);
+  // Neither words nor an order is the whole list, and an order alone is a search.
+  typed = {text: ' ', order: 'newest'};
+  await page.submit('find-form');
+  assert.equal(finds().length, 0);
+  typed = {text: '', order: 'ending'};
+  await page.submit('find-form');
+  assert.equal(finds()[0].ending, true);
+  assert.match(page.html(), /found: Everything, soonest to expire first/);
+  assert.match(page.html(), /value="ending" selected/);
+
+  // A group is one agent and one type. Its button shows it, or declines all of it.
+  page = await open(9, () => {waiting[3].issuer = waiting[6].issuer = 'de<ploys';});
+  assert.match(page.html(), /External action for de&lt;ploys · An agent<\/button> .*Decline 2</);
+  await page.press('look', '1');
+  const agentKey = 'f'.repeat(64);
+  assert.deepEqual(finds().at(-1), {text: '', client_key: agentKey, topic: 'external:de<ploys', ending: false, after: [4000000000, 8]});
+  assert.deepEqual(page.rows(), ['p3']);
+  assert.match(page.html(), /found: External action for de&lt;ploys · An &lt;agent&gt;\./);
+  await page.press('more');
+  assert.deepEqual(page.rows(), ['p3', 'p6']);
+  const intents = [];
+  vm.runInContext(`authenticate = async intent => {sent(intent); return {state: 'rejected', declined: 2};}`,
+    Object.assign(page.context, {sent: intent => intents.push(JSON.parse(JSON.stringify(intent)))}));
+  await page.press('reject-group', '1');
+  assert.deepEqual(intents, [{purpose: 'reject_waiting', client_key: agentKey, topic: 'external:de<ploys', through: 9, list: '1.0'}]);
+  // All that show can be picked at once.
+  await page.press('more');
+  await page.press('pick-shown');
+  assert.equal(page.nodes.focused, 'reject-picked');
+  await page.press('reject-picked');
+  assert.deepEqual(intents[1], {purpose: 'reject_selected', proposal_ids: ['p3', 'p6']});
+  // Never more than one passkey check may decline.
+  vm.runInContext('data.requests = Array.from({length: 501}, (_, i) => ({...data.requests[0], proposal_id: `q${i}`})); render()', page.context);
+  assert.match(page.html(), /Pick the 500 shown/);
+  await page.press('pick-shown');
+  assert.equal(page.state('picked.size'), 500);
+  // From the agents, to what one of them asks. Nothing is picked any more.
+  await page.press('view', undefined, {view: 'agents'});
+  await page.press('look-agent', agentKey);
+  assert.deepEqual(page.rows(), ['p0', 'p1']);
+  assert.equal(page.state('picked.size'), 0);
+  agents[0].muted_until = 4000000000;
+  await page.press('view', undefined, {view: 'agents'});
+  await page.press('refresh');
+  assert.doesNotMatch(page.html(), /look-agent/);
+
+  // A list that changed since loads again. A search that fails doesn't look like an empty one.
+  page = await open(9);
+  typed = {text: 'p5.', order: 'newest'};
+  let changes = 0;
+  vm.runInContext('const ask = api; api = async (path, body) => {if (path === "/api/find") change(); return ask(path, body);}',
+    Object.assign(page.context, {change: () => {if (++changes === 2) revision = 2;}}));
+  await page.submit('find-form');
+  assert.deepEqual(page.rows(), ['p5']);
+  assert.equal(calls('/api/dashboard').length, 3);
+  failing = '/api/find';
+  await page.press('refresh');
+  assert.match(page.html(), /Your Signet didn’t load/);
+  failing = null;
+  await page.press('refresh');
+  assert.deepEqual(page.rows(), ['p5']);
+  // Signing out forgets what was looked for.
+  await page.signOut();
+  assert.doesNotMatch(page.html(), /p5/);
+  signedIn = true;
+  await page.press('refresh', undefined, {gone: true});
+  assert.deepEqual(page.rows(), ['p0', 'p1']);
   process.exitCode = 0;
 })().catch(error => {console.error(error); process.exitCode = 1;});

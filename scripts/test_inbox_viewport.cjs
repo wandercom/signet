@@ -69,6 +69,20 @@ async function drive() {
     check(decline.offsetHeight > 0 && decline.textContent === 'Decline 1 picked', at('the picked request counts'));
     check(title().textContent === 'Request 120', at('picking opens nothing'));
     check(fits(), at('the inbox fits the width'));
+    // Finding and grouping stay folded until they are wanted.
+    const finder = page().querySelector('.finder'), words = page().getElementById('find-text');
+    check(!words.checkVisibility(), at('the finder starts folded'));
+    finder.open = true;
+    check(words.checkVisibility() && page().querySelectorAll('[data-action="reject-group"]').length === 40, at('the finder opens'));
+    check(fits(), at('the groups fit the width'));
+    const list = finder.querySelector('ul');
+    check(list.scrollHeight > list.clientHeight && list.clientHeight < frame.contentWindow.innerHeight / 2, at('many groups stay in a short list'));
+    words.value = 'Request 12';
+    finder.querySelector('form').requestSubmit();
+    await until(() => title()?.textContent === 'Request 12' && page().activeElement?.id === 'found', at('the search ends'));
+    check(page().querySelectorAll('[data-pick]').length === 9 && fits(), at('the search shows what it found'));
+    page().querySelector('[data-action="look-everywhere"]').click();
+    await until(() => title()?.textContent === 'Request 0' && page().activeElement?.id === 'find', at('the whole list comes back'));
     page().querySelector('.nav [data-view="agents"]').click();
     page().querySelector('[data-action="block-review"]').click();
     for (const action of ['stop', 'mute', 'block', 'forget', 'forget-all', 'resume', 'undo']) {
@@ -130,8 +144,13 @@ const server = http.createServer(async (request, response) => {
     response.end();
   } else if (request.url === '/api/dashboard') {
     json(response, {waiting: COUNT, requests, rules: [], passkeys: [], policy_revision: 1, next: null,
-      newest: COUNT, stopped: false, undo: [], remembered: {more: true, requests: requests.slice(0, 2).map(r => ({...r, until: 4000000000}))}, agents: [{client_key: 'f'.repeat(64), agent_label: 'An agent',
+      newest: COUNT, stopped: false, groups: {more: false, groups: Array.from({length: 40}, (_, i) => ({client_key: 'f'.repeat(64),
+        agent_label: 'An agent', topic: `external:${'a-long-issuer-name'.repeat(5)}${i}`, waiting: 3}))},
+      undo: [], remembered: {more: true, requests: requests.slice(0, 2).map(r => ({...r, until: 4000000000}))}, agents: [{client_key: 'f'.repeat(64), agent_label: 'An agent',
         waiting: COUNT, newest: COUNT, blocked: false, muted_until: null}]});
+  } else if (request.url === '/api/find') {
+    const {text: words} = JSON.parse(text);
+    json(response, {policy_revision: 1, after: null, requests: requests.filter(r => r.review.title.includes(words))});
   } else if (request.url === '/api/request') {
     const found = requests.find(p => p.proposal_id === JSON.parse(text).proposal_id);
     // Slow enough that the loading state is painted.

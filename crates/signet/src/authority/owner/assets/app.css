@@ -23,3 +23,10 @@
 .stop-tile { margin-bottom:20px; }
 .tile .actions { flex-wrap:wrap; }
 @media (max-width:680px) { .row { flex:0 0 235px; scroll-snap-align:start; } .row .request { width:100%; height:100%; } }
+.finder { margin:0 4px 14px; font-size:.85rem; }
+.finder summary { cursor:pointer; padding:10px 0; color:var(--purple); }
+.finder ul { list-style:none; margin:0 0 12px; padding:0; max-height:40vh; overflow-y:auto; }
+.finder li { display:flex; align-items:center; justify-content:space-between; gap:12px; border-top:1px solid var(--line); padding:6px 0; }
+.finder .link { text-align:left; min-width:0; overflow-wrap:anywhere; }
+.finder li .secondary { flex-shrink:0; }
+.found { margin:0 4px 12px; font-size:.85rem; overflow-wrap:anywhere; }

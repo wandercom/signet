@@ -217,6 +217,7 @@ impl Fixture {
 }
 mod capacity;
 mod controls;
+mod finding;
 mod repeats;
 fn authenticator() -> Authenticator {
     WebauthnAuthenticator::new(SoftPasskey::new(true))
@@ -889,6 +890,7 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
     let open = json!({"proposal_id":proposal["proposal_id"]});
     for (path, body, field) in [
         ("/api/requests", json!({"before":1}), "requests"),
+        ("/api/find", json!({"text":"approve"}), "requests"),
         ("/api/request", open.clone(), "review"),
         ("/api/control", json!({"control":"stop_requests"}), "state"),
     ] {
@@ -1351,8 +1353,8 @@ fn a_full_inbox_opens_with_one_page_of_short_summaries() {
         .connection
         .execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4095)
-             INSERT INTO owner_proposals(id,client,revision,expires,action,review)
-             SELECT printf('%064x',i),printf('%064x',i%64),revision,expires,action,
+             INSERT INTO owner_proposals(id,client,revision,expires,topic,action,review)
+             SELECT printf('%064x',i),printf('%064x',i%64),revision,expires,topic,action,
                     json_set(review,'$.document',replace(hex(zeroblob(4096)),'0','x'))
              FROM owner_proposals,n WHERE id=?1",
             [&newest],
@@ -1372,8 +1374,8 @@ fn a_full_inbox_opens_with_one_page_of_short_summaries() {
         let connection = &f.service.authority.connection;
         connection
             .execute(
-                "INSERT INTO owner_proposals(id,client,revision,expires,action,review)
-                 SELECT ?1,client,revision,expires,action,review FROM owner_proposals WHERE id=?2",
+                "INSERT INTO owner_proposals(id,client,revision,expires,topic,action,review)
+                 SELECT ?1,client,revision,expires,topic,action,review FROM owner_proposals WHERE id=?2",
                 [dead, &newest],
             )
             .unwrap();

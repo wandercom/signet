@@ -104,6 +104,7 @@ fn a_declined_request_keeps_its_place_until_its_undo_ends() {
     inbox.control(undo(&declined)).unwrap();
     assert_eq!(inbox.listed().len(), 3);
     let everything = OwnerIntent::RejectWaiting {
+        topic: None,
         client_key: None,
         through: i64::MAX,
         list: inbox.list(),
@@ -146,6 +147,7 @@ fn a_flood_is_counted_and_sorted_without_reading_the_requests() {
         inbox::agents_sql(),
         inbox::total_sql(),
         inbox::first_page_sql(),
+        inbox::groups_sql(),
     ] {
         let mut explain = connection
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))

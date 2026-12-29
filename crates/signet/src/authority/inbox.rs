@@ -6,6 +6,15 @@ use std::{collections::BTreeMap, time::Instant};
 /// this exact expression, so listing and counting never read the requests themselves.
 pub(crate) const EXTERNAL: &str = "json_extract(action,'$.kind')='external'";
 
+/// What a request is about: `external:` and the issuer it names, or its kind for the
+/// others. The index holds it too.
+pub(crate) fn topic_sql(action: &str, review: &str) -> String {
+    format!(
+        "iif(json_extract({action},'$.kind')='external',
+            'external:'||json_extract({action},'$.issuer'),json_extract({review},'$.kind'))"
+    )
+}
+
 /// The service answers one message at a time, so every agent waits while it lists the
 /// inbox. A tenth of a second is about the longest pause that people don't notice.
 const LISTING: Duration = Duration::from_millis(100);
@@ -28,8 +37,9 @@ pub(crate) fn share(agents: usize) -> Result<u64> {
     queue::schema(&conn)?;
     conn.execute(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
-         INSERT INTO owner_proposals(id,client,revision,expires,action,review)
+         INSERT INTO owner_proposals(id,client,revision,expires,topic,action,review)
          SELECT printf('%064x',i),printf('%064x',i%?2),0,1+i%300,
+             printf('external:%064x',i),
              json_object('kind',iif(i%4,'external','rule')),
              json_object('kind','external','title','A made-up request') FROM n",
         params![SAMPLE, agents],
@@ -39,6 +49,7 @@ pub(crate) fn share(agents: usize) -> Result<u64> {
         let start = Instant::now();
         page(&conn, 0, 0, None)?;
         waiting_by_agent(&conn, 0, 0)?;
+        groups(&conn, 0, 0)?;
         fastest = fastest.min(start.elapsed());
     }
     Ok(divide(fastest, agents))
@@ -199,6 +210,129 @@ pub(crate) fn page(conn: &Connection, rev: u64, now: i64, before: Option<i64>) -
     };
     let requests: Vec<Value> = rows.into_iter().map(|(_, request)| request).collect();
     Ok(json!({"waiting":waiting,"requests":requests,"next":next,"newest":newest}))
+}
+/// Each agent's waiting requests by topic. Agents take turns, each with its biggest group
+/// first, so one that makes up many issuers can't hide another agent's groups.
+pub(crate) fn groups_sql() -> String {
+    format!(
+        "WITH listed AS MATERIALIZED (
+             SELECT client, topic FROM owner_proposals WHERE {SHOWN}),
+         grouped AS (
+             SELECT client, topic, COUNT(*) AS waiting FROM listed GROUP BY client, topic)
+         SELECT client, topic, waiting, ROW_NUMBER() OVER (
+             PARTITION BY client ORDER BY waiting DESC, topic) AS turn
+         FROM grouped ORDER BY turn, waiting DESC, client LIMIT ?3"
+    )
+}
+pub(crate) fn groups(conn: &Connection, rev: u64, now: i64) -> Result<Value> {
+    let mut groups = conn
+        .prepare(&groups_sql())?
+        .query_map(params![now, rev, INBOX_PAGE + 1], |r| {
+            Ok(
+                json!({"client_key":r.get::<_, String>(0)?,"topic":r.get::<_, String>(1)?,
+                "waiting":r.get::<_, u64>(2)?}),
+            )
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let more = groups.len() as u64 > INBOX_PAGE;
+    groups.truncate(INBOX_PAGE as usize);
+    Ok(json!({"groups":groups,"more":more}))
+}
+
+/// What the owner looks for on the list.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Find {
+    pub client_key: Option<String>,
+    pub topic: Option<String>,
+    /// Words that all have to be somewhere in the request.
+    #[serde(default)]
+    pub text: String,
+    /// Those that end soonest first, instead of the newest.
+    #[serde(default)]
+    pub ending: bool,
+    /// Where the last answer stopped: when that request ends, and its place in the list.
+    pub after: Option<(i64, i64)>,
+}
+const LONGEST_FIND: usize = 200;
+
+pub(crate) fn find_sql(ending: bool) -> String {
+    let (past, order) = if ending {
+        ("(expires,rowid)>(?5,?6)", "expires,rowid")
+    } else {
+        ("rowid<?6", "rowid DESC")
+    };
+    format!(
+        "SELECT expires,rowid FROM owner_proposals INDEXED BY owner_proposals_inbox
+         WHERE {SHOWN} AND (?3 IS NULL OR client=?3) AND (?4 IS NULL OR topic=?4)
+             AND (?5 IS NULL OR ?6 IS NULL OR {past}) ORDER BY {order}"
+    )
+}
+/// One page of the requests that fit, in the order the owner asked for.
+///
+/// Looking for words reads whole requests, so this stops after `LISTING` even when it
+/// found few or none, and says where to go on. Other messages get their turn in between.
+pub(crate) fn find<'a>(
+    conn: &Connection,
+    find: &Find,
+    names: impl Fn(&str) -> &'a str,
+    rev: u64,
+    now: i64,
+) -> Result<Value> {
+    if find.text.chars().count() > LONGEST_FIND {
+        return reject("look for something shorter");
+    }
+    let start = Instant::now();
+    let (ends, filed) = find.after.unzip();
+    let waiting = conn
+        .prepare(&find_sql(find.ending))?
+        .query_map(
+            params![now, rev, find.client_key, find.topic, ends, filed],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+        .collect::<std::result::Result<Vec<(i64, i64)>, _>>()?;
+    let text = find.text.to_lowercase();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut read = conn.prepare(&format!(
+        "SELECT id,client,{SUMMARY},iif(?2,review,'null') FROM owner_proposals WHERE rowid=?1"
+    ))?;
+    let (mut requests, mut after) = (Vec::new(), None);
+    for (place, (expires, filed)) in waiting.iter().enumerate() {
+        let (id, client, summary, review): (String, String, String, String) = read
+            .query_row(params![filed, !words.is_empty()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+        let mut all = format!("{client}\n{}", names(&client));
+        gather(&serde_json::from_str(&review)?, &mut all);
+        let all = all.to_lowercase();
+        if words.iter().all(|word| all.contains(word)) {
+            let review = summary_review(serde_json::from_str(&summary)?);
+            requests.push(
+                json!({"proposal_id":id,"client_key":client,"expires_at":expires,"review":review}),
+            );
+        }
+        if requests.len() as u64 == INBOX_PAGE || start.elapsed() > LISTING {
+            after = (place + 1 < waiting.len()).then_some((expires, filed));
+            break;
+        }
+    }
+    Ok(json!({"requests":requests,"after":after}))
+}
+/// Every text in a review, each on its own line. The names of its fields and what Signet
+/// explains in it are the same in every request, so they are left out.
+fn gather(value: &Value, all: &mut String) {
+    match value {
+        Value::String(text) => {
+            all.push('\n');
+            all.push_str(text);
+        }
+        Value::Array(items) => items.iter().for_each(|item| gather(item, all)),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(name, _)| !["effect", "meaning"].contains(&name.as_str()))
+            .for_each(|(_, field)| gather(field, all)),
+        _ => {}
+    }
 }
 /// The fields of a review that `summary_review` reads. They leave SQLite in one pass over
 /// the review, and the exact text stays there.

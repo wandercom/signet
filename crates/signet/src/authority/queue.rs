@@ -152,12 +152,13 @@ pub(crate) fn muted(conn: &Connection, client: &str, now: i64) -> Result<bool> {
 }
 
 /// The requests to decline together: one agent's, or everything on the owner's list, which
-/// leaves out muted agents. `through` is the newest one that the owner's page counted and
+/// leaves out muted agents, and of those only one topic if it is given. `through` is the newest one that the owner's page counted and
 /// `list` is the name of its list, so a request that arrived or came back after that is
 /// never declined unseen.
 pub(crate) fn waiting(
     conn: &Connection,
     client: Option<&str>,
+    topic: Option<&str>,
     through: i64,
     list: &str,
     rev: u64,
@@ -170,12 +171,13 @@ pub(crate) fn waiting(
         .prepare(
             "SELECT id FROM owner_proposals
              WHERE state='pending' AND expires>?1 AND revision=?2 AND rowid<=?4
+               AND (?5 IS NULL OR topic=?5)
                AND CASE WHEN ?3 IS NULL
                    THEN client NOT IN (SELECT client FROM queue_agents WHERE muted_until>?1)
                    ELSE client=?3 END
              ORDER BY rowid",
         )?
-        .query_map(params![now, rev, client, through], |r| r.get(0))?
+        .query_map(params![now, rev, client, through, topic], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
     Ok(ids)
 }
