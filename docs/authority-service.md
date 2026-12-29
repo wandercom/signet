@@ -123,7 +123,9 @@ signatures, missing identities, future timestamps and excessive lifetimes fail.
 
 Every payload binds `authority_id`, `client_key`, `issued_at` and `expires_at`.
 Requests and approvals have a fresh 256-bit lowercase-hex `nonce`; quotes have a
-stable 256-bit `quote_id`. Lifetimes are positive and at most 300 seconds.
+stable 256-bit `quote_id`. Lifetimes are positive and at most 300 seconds, except for a
+quote. That says how long its price holds, so it can last 30 days while the owner decides.
+A grant for it still lasts at most 300 seconds.
 Use service-clock seconds since Unix epoch. Owner approvals additionally bind
 the current `policy_revision` and the exact action. Read the Rust wire types for
 all required fields; do not infer fields from prose or natural-language requests.
@@ -177,10 +179,12 @@ control character. Existing readable-term checks also reject whitespace-only
 text and bidirectional embedding, override and isolate controls. Other terms
 retain their 4096-byte limit and single-line requirement.
 
-The optional `valid_for` field on the signed proposal command sets the inbox
-wait in seconds from acceptance by the service. For external actions the
-range is 60–86400 inclusive and the default is 300. Purchases and rule
-changes ignore this field and retain their existing expiry limits. Each
+The optional `valid_for` field on the signed proposal command asks for the inbox
+wait, in seconds from acceptance by the service. The range is 60–2592000 inclusive.
+The owner sets the longest wait [for each type](owner-approval.md#how-long-a-request-waits),
+a day unless they change it. A proposal gets the shorter of the two, and a purchase no
+longer than its quote. The reply's `expires_at` says when it ends. The owner can change
+that later, so read it again from `approval_status`. Each
 client has two queues at the current policy revision, one for external proposals
 and one for purchases and rule changes, so a full external queue never blocks the
 other kinds. [How many can wait](#how-many-requests-can-wait) says how long a queue
@@ -214,8 +218,9 @@ data there.
 
 The existing proposal challenge binds the client, action, review, expiry and
 policy revision. Only the proposing agent can poll `approval_status`. The raw
-states for this kind are `pending`, `rejected`, `expired` (including a superseded
-pending revision) and `approved`. A declined proposal reads `pending` for as long
+states for this kind are `pending`, `rejected`, `expired` and `approved`. A pending proposal
+moves on to the new revision when a rule changes, and to `expired` when a passkey is
+revoked. A declined proposal reads `pending` for as long
 as the owner can still undo the decline (30 seconds), and `rejected` after that.
 Nothing can approve it in between unless the owner undoes the decline first.
 A proposal for the same effect as the client's own last one returns that proposal
@@ -357,7 +362,9 @@ Add requires a never-used rule ID; edit/remove require the exact current version
 Removed IDs retain tombstones to prevent remove/re-add replay. Content cannot be
 changed at commit. Mutation, grant consumption, revision increment and audit record
 share one transaction. Every mutation invalidates all earlier unspent grants and
-pending approvals by advancing the global policy revision. Revoke-grant is also
+signed approvals by advancing the global policy revision. Proposals that still wait for
+the owner move on to the new one, except those about the same rule and those that
+revoke a grant. Revoke-grant is also
 an exact, owner-approved mutation; it cannot undo an already reserved purchase.
 
 There is no path from a purchase grant to rule mutation, from a rule grant to a

@@ -79,6 +79,12 @@ pub enum OwnerIntent {
     AcceptAgain {
         id: i64,
     },
+    /// Set how long requests about one topic can wait, or all those without a wait of
+    /// their own. Without `seconds`, that goes back to the usual one.
+    SetWait {
+        topic: Option<String>,
+        seconds: Option<i64>,
+    },
     ResumeRequests,
     UnmuteAgent {
         client_key: String,
@@ -613,7 +619,9 @@ impl OwnerService {
             "UPDATE owner_meta SET value='1' WHERE key='initialized'",
             [],
         )?;
+        let old = revision(&tx)?;
         let new_epoch = bump_epoch(&tx)?;
+        waits::keep(&tx, None, old, revision(&tx)?, now())?;
         audit(
             &tx,
             "owner_passkey_added",
@@ -699,6 +707,18 @@ impl OwnerService {
             }
             OwnerIntent::AcceptAgain { .. } => {
                 json!({"title":"Let this be asked again","effect":"It can come back to your list. This approves nothing."})
+            }
+            OwnerIntent::SetWait { topic, seconds } => {
+                if seconds.is_some_and(|s| !(waits::SHORTEST..=waits::LONGEST).contains(&s)) {
+                    return reject("choose 60 seconds to 30 days");
+                }
+                if topic
+                    .as_ref()
+                    .is_some_and(|t| t.is_empty() || t.len() > 128)
+                {
+                    return reject("unknown type of request");
+                }
+                json!({"title":"Change how long requests wait","topic":topic,"seconds":seconds,"effect":"Requests of this type end after that if you don't answer. This approves nothing."})
             }
             OwnerIntent::ResumeRequests => {
                 json!({"title":"Accept new requests again","effect":"Your agents can ask you again. This approves nothing."})
@@ -962,6 +982,10 @@ impl OwnerService {
                 queue::accept_again(&tx, *id)?;
                 json!({"state":"accepted_again"})
             }
+            OwnerIntent::SetWait { topic, seconds } => {
+                let changed = waits::set(&tx, topic.as_deref(), *seconds, rev, now())?;
+                json!({"state":"wait_set","changed":changed})
+            }
             OwnerIntent::ResumeRequests => {
                 queue::resume(&tx)?;
                 json!({"state":"resumed"})
@@ -1134,6 +1158,7 @@ impl OwnerService {
         for request in remembered["requests"].as_array_mut().into_iter().flatten() {
             name_agent(request, &self.config);
         }
+        let waits = waits::all(&tx)?;
         let mut refusals = queue::refusals(&tx, time)?;
         for refusal in &mut refusals {
             name_agent(refusal, &self.config);
@@ -1167,7 +1192,7 @@ impl OwnerService {
         let list = queue::list_name(&tx, time)?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"refusals":refusals,"stopped":stopped,"undo":undo,"remembered":remembered,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"refusals":refusals,"waits":waits,"stopped":stopped,"undo":undo,"remembered":remembered,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

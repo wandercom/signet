@@ -74,6 +74,10 @@ async function drive() {
     check(!what.checkVisibility(), at('the rule form starts folded'));
     always.open = true;
     check(what.checkVisibility() && fits(), at('the rule form fits the width'));
+    const wait = page().getElementById('wait-this-time');
+    check(!wait.checkVisibility(), at('the time to wait starts folded'));
+    wait.closest('details').open = true;
+    check(wait.checkVisibility() && fits(), at('the time to wait fits the width'));
     // Finding and grouping stay folded until they are wanted.
     const finder = page().querySelector('.finder'), words = page().getElementById('find-text');
     check(!words.checkVisibility(), at('the finder starts folded'));
@@ -102,6 +106,7 @@ async function drive() {
     check(fits(), at('the agents fit the width in a wider font'));
     page().querySelector('.nav [data-view="rules"]').click();
     check(page().querySelectorAll('[data-action="accept-again"]').length === 2 && fits(), at('the declined rules fit the width'));
+    check(page().querySelectorAll('[id^="wait-"] select').length === 2 && fits(), at('the times to wait fit the width'));
     results.push(name);
   }
 
@@ -153,6 +158,7 @@ const server = http.createServer(async (request, response) => {
     json(response, {waiting: COUNT, requests, rules: [], passkeys: [], policy_revision: 1, next: null,
       newest: COUNT, stopped: false, groups: {more: false, groups: Array.from({length: 40}, (_, i) => ({client_key: 'f'.repeat(64),
         agent_label: 'An agent', topic: `external:${'a-long-issuer-name'.repeat(5)}${i}`, waiting: 3}))},
+      waits: {others: 86400, topics: [{topic: `external:${'issuer'.repeat(20)}`, seconds: 600}]},
       refusals: [true, false].map((exact, id) => ({...requests[0], id, exact, topic: `external:${'issuer'.repeat(20)}`, until: null, used: 12, last_used: 1800000000})),
       undo: [], remembered: {more: true, requests: requests.slice(0, 2).map(r => ({...r, until: 4000000000}))}, agents: [{client_key: 'f'.repeat(64), agent_label: 'An agent',
         waiting: COUNT, newest: COUNT, blocked: false, muted_until: null}]});

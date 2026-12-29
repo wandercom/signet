@@ -26,6 +26,12 @@ fn sign(k: &SigningKey, domain: &str, value: &impl Serialize) -> SignedMessage {
 fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
+/// What the owner reads about the lamp: the requirements, the terms and the delivery.
+const LAMP_WORDS: [&str; 3] = [
+    "Warm light and the approved size.",
+    "One purchase; no subscription.",
+    "Approved address, standard delivery.",
+];
 struct Fixture {
     _dir: tempfile::TempDir,
     service: OwnerService,
@@ -182,11 +188,7 @@ impl Fixture {
         )
     }
     fn purchase(&mut self) -> (Value, Purchase) {
-        let words = [
-            "Warm light and the approved size.",
-            "One purchase; no subscription.",
-            "Approved address, standard delivery.",
-        ];
+        let words = LAMP_WORDS;
         let docs = words.iter().map(|s| (hash(s), s.to_string())).collect();
         let p = Purchase {
             merchant: "amazon.com".into(),
@@ -220,6 +222,7 @@ mod controls;
 mod finding;
 mod refusals;
 mod repeats;
+mod waits;
 fn authenticator() -> Authenticator {
     WebauthnAuthenticator::new(SoftPasskey::new(true))
 }

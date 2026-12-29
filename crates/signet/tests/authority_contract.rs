@@ -129,6 +129,9 @@ impl Fixture {
         });
     }
     fn quote(&self, p: Purchase) -> SignedMessage {
+        self.quote_for(p, 120)
+    }
+    fn quote_for(&self, p: Purchase, seconds: i64) -> SignedMessage {
         let now = chrono::Utc::now().timestamp();
         signed(
             &self.executor,
@@ -138,7 +141,7 @@ impl Fixture {
                 client_key: public(&self.agent),
                 quote_id: nonce(),
                 issued_at: now,
-                expires_at: now + 120,
+                expires_at: now + seconds,
                 purchase: p,
             },
         )
@@ -1042,8 +1045,9 @@ fn external_text_and_scope_are_checked_before_proposing() {
         .handle(&self::request(&f.config, &f.other, status.clone()))
         .is_err());
     assert!(f.executor(status.clone()).is_err());
+    // A change of the rules leaves the question.
     f.limit();
-    assert_eq!(f.agent(status).unwrap()["state"], "expired");
+    assert_eq!(f.agent(status).unwrap()["state"], "pending");
 }
 
 #[test]
@@ -1182,27 +1186,51 @@ fn offline_verifier_binds_every_field_and_cannot_authorize_internal_actions() {
 }
 
 #[test]
-fn external_wait_is_bounded_by_the_service_and_defaults_to_five_minutes() {
+fn a_price_can_hold_for_days_but_what_a_rule_allows_is_used_soon() {
+    const LONGEST: i64 = 30 * 86_400;
     let mut f = Fixture::new();
-    for ttl in [None, Some(59), Some(60), Some(86400), Some(86401)] {
+    f.limit();
+    let quote = f.quote_for(purchase(100), LONGEST + 1);
+    assert!(f.agent(Command::PreparePurchase { quote }).is_err());
+    let quote = f.quote_for(purchase(100), LONGEST);
+    let start = chrono::Utc::now().timestamp();
+    let allowed = f.agent(Command::PreparePurchase { quote }).unwrap();
+    assert_eq!(allowed["state"], "issued");
+    let left = allowed["expires_at"].as_i64().unwrap() - MAX_TTL;
+    assert!((start..=chrono::Utc::now().timestamp()).contains(&left));
+}
+
+#[test]
+fn a_request_waits_as_long_as_the_agent_asks_and_the_owner_allows() {
+    const DAY: i64 = 86_400;
+    let mut f = Fixture::new();
+    for (asked, waits) in [
+        (None, Some(DAY)),
+        (Some(59), None),
+        (Some(60), Some(60)),
+        (Some(DAY), Some(DAY)),
+        // Asking for more is fine. The reply says when it ends.
+        (Some(30 * DAY), Some(DAY)),
+        (Some(30 * DAY + 1), None),
+    ] {
         let mut cmd = external("local-agent", &nonce(), "Read this");
         if let Command::ProposeApproval { valid_for, .. } = &mut cmd {
-            *valid_for = ttl;
+            *valid_for = asked;
         }
         let start = chrono::Utc::now().timestamp();
         let result = f.agent(cmd);
-        let seconds = ttl.unwrap_or(300);
-        if (60..=86400).contains(&seconds) {
-            let expires = result.unwrap()["expires_at"].as_i64().unwrap();
-            assert!((start..=chrono::Utc::now().timestamp()).contains(&(expires - seconds)));
-        } else {
-            assert!(result.is_err());
-        }
+        let Some(seconds) = waits else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("from 60 seconds to 30 days"), "{error}");
+            continue;
+        };
+        let expires = result.unwrap()["expires_at"].as_i64().unwrap();
+        assert!((start..=chrono::Utc::now().timestamp()).contains(&(expires - seconds)));
     }
 }
 
 #[test]
-fn purchase_and_rule_ignore_external_wait() {
+fn a_purchase_waits_no_longer_than_its_price_and_a_rule_as_long_as_the_rest() {
     use sha2::{Digest, Sha256};
     let mut f = Fixture::new();
     let hash = hex::encode(Sha256::digest("terms"));
@@ -1219,7 +1247,7 @@ fn purchase_and_rule_ignore_external_wait() {
         .agent(Command::ProposeApproval {
             action: ApprovedAction::Purchase { quote },
             documents: [(hash, "terms".into())].into(),
-            valid_for: Some(60),
+            valid_for: None,
         })
         .unwrap();
     assert_eq!(result["expires_at"], claims.expires_at);
@@ -1237,7 +1265,7 @@ fn purchase_and_rule_ignore_external_wait() {
         })
         .unwrap();
     assert!((start..=chrono::Utc::now().timestamp())
-        .contains(&(rule["expires_at"].as_i64().unwrap() - MAX_TTL)));
+        .contains(&(rule["expires_at"].as_i64().unwrap() - 86400)));
 }
 
 #[test]

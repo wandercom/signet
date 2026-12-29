@@ -45,11 +45,11 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, refusals, list, time, typed;
+  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, refusals, waits, list, time, typed;
 
   const open = async (count, before) => {
     waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
-    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; refusals = []; list = '1.0'; typed = {}; time = Math.floor(Date.now() / 1000);
+    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; refusals = []; waits = {others: 86400, topics: []}; list = '1.0'; typed = {}; time = Math.floor(Date.now() / 1000);
     agents = [{client_key: 'f'.repeat(64), agent_label: 'An <agent>', blocked: false, muted_until: null}];
     before?.();
     return openTab();
@@ -96,7 +96,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
         agents: Object.fromEntries(agents.map(a => [a.client_key, a.agent_label])), requests: [], rules: [], passkeys: []}
         : ({waiting: listed().length, requests: summaries(listed()), rules: [], list, time,
         passkeys: [{id: 'key1', label: 'My key'}, {id: 'key2', label: 'My other key'}],
-        newest: waiting[0]?.filed ?? null, stopped, undo, remembered, refusals, groups: groups(),
+        newest: waiting[0]?.filed ?? null, stopped, undo, remembered, refusals, waits, groups: groups(),
         agents: agents.map(a => ({waiting: waiting.length, newest: waiting[0]?.filed ?? null, ...a})),
         policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
       '/api/requests': body => {
@@ -918,6 +918,64 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   assert.match(page.html(), /Every “New rule”[^]*Until you remove it[^]*\(only exactly this\)[^]*Until \d/);
   await page.press('accept-again', 'electronics');
   assert.equal(page.state('data.refusals.map(r => r.id)').join(), 'lamp');
+
+  // The owner sets how long one type waits from a request, and the rest among the rules.
+  const waitForms = () => page.html().split('<form id="wait-').slice(1).map(form => ({id: form.split('"')[0], topic: /name="topic" value="(.*?)"/.exec(form)[1],
+    label: /<label.*?>(.*?)</.exec(form)[1], times: [...form.split('</form>')[0].matchAll(/<option value="(\d*)" (selected)?>(.*?)</g)].map(m => `${m[1]}${m[2] ? '*' : ''} ${m[3]}`)}));
+  const times = ['600 10 minutes', '3600 1 hour', '86400 1 day', '259200 3 days', '604800 7 days', '2592000 30 days'];
+  const chosen = (list, s) => list.map(time => time.startsWith(`${s} `) ? time.replace(' ', '* ') : time);
+  page = await open(1, () => {waiting[0].review.issuer = 'de<ploys';});
+  assert.deepEqual(waitForms(), [{id: 'this', topic: 'external:de&lt;ploys', label: '“External action for de&lt;ploys”, from any agent', times: ['* As long as everything else (1 day)', ...times]}]);
+  for (const [topic, seconds, wanted, changed, news] of [
+    ['external:de<ploys', '604800', {topic: 'external:de<ploys', seconds: 604800}, 1, 'Saved. It also applies to 1 request that already waited. Nothing was approved.'],
+    ['external:de<ploys', '', {topic: 'external:de<ploys', seconds: null}, 0, 'Saved. Nothing was approved.'],
+    ['', '600', {topic: null, seconds: 600}, 2, 'Saved. It also applies to 2 requests that already waited. Nothing was approved.']]) {
+    if (!topic) await rulesView();
+    typed = {topic, seconds};
+    sent(page, 'wait_set', {changed});
+    asked.length = 0;
+    await page.submit(topic ? 'wait-this' : 'wait-others');
+    assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'set_wait', ...wanted});
+    assert.equal(page.nodes.notice.textContent, news);
+  }
+  // Each type with its own time is among the rules, even one that the list doesn't offer.
+  waits = {others: 259200, topics: [{topic: 'external:de<ploys', seconds: 1800}, {topic: 'purchase', seconds: 600}]};
+  await page.press('view', undefined, {view: 'inbox'});
+  await page.press('refresh');
+  const half = ['600 10 minutes', '1800* 30 minutes', ...times.slice(1)];
+  assert.deepEqual(waitForms()[0].times, [' As long as everything else (3 days)', ...half]);
+  await rulesView();
+  assert.deepEqual(waitForms(), [{id: 'others', topic: '', label: 'Everything else, from any agent', times: chosen(times, 259200)},
+    {id: '0', topic: 'external:de&lt;ploys', label: '“External action for de&lt;ploys”, from any agent', times: [' As long as everything else (3 days)', ...half]},
+    {id: '1', topic: 'purchase', label: '“One-time purchase”, from any agent', times: [' As long as everything else (3 days)', ...chosen(times, 600)]}]);
+  // How long is left reads well for minutes and for weeks.
+  page = await open(1);
+  for (const [left, says] of [[1, '0:01'], [3599, '59:59'], [3600, '1 hour'], [7199, '1 hour'], [7200, '2 hours'], [86399, '23 hours'], [86400, '1 day'], [86401, '24 hours'], [172799, '47 hours'], [172800, '2 days'], [2592000, '30 days']]) {
+    vm.runInContext(`{const until = Math.floor(serviceTime() / 1000) + ${left}; detail.expires_at = until; tick();}`, page.context);
+    assert.equal(page.nodes.expiry.textContent, `Expires in ${says}`);
+    assert.equal(page.nodes.expiry.title, new Date(page.state('detail.expires_at') * 1000).toLocaleString());
+  }
+  // In the preview, a time can be set and taken back, and a rule change leaves the other requests.
+  page = await openTab(true);
+  await page.settle();
+  for (const [topic, seconds, after] of [['', '259200', '259200 '], ['purchase', '600', '259200 purchase 600'], ['purchase', '3600', '259200 purchase 3600'], ['purchase', '', '259200 ']]) {
+    typed = {topic, seconds};
+    await page.submit('wait-this');
+    assert.equal(page.state(`data.waits.others + ' ' + data.waits.topics.map(w => w.topic + ' ' + w.seconds).join()`), after);
+  }
+  await page.press('select', 'limit');
+  await page.press('approve', 'limit');
+  assert.equal(page.state('data.requests.map(r => r.proposal_id)').join(), 'lamp,electronics');
+  await page.press('view', undefined, {view: 'passkeys'});
+  typed = {label: 'Backup'};
+  await page.submit('add-passkey');
+  assert.equal(page.state('data.requests.length'), 2);
+  // With native rings, there is no queue, and so no time to set.
+  page = await open(1, () => {waits = undefined;});
+  assert.match(page.html(), /data-action="approve"/);
+  assert.deepEqual(waitForms(), []);
+  await rulesView();
+  assert.deepEqual(waitForms(), []);
 
   // A group is one agent and one type. Its button shows it, or declines all of it.
   page = await open(9, () => {waiting[3].issuer = waiting[6].issuer = 'de<ploys';});

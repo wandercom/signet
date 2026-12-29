@@ -12,6 +12,7 @@ pub use proposals::external_document_problem;
 mod queue;
 pub mod rings;
 mod types;
+mod waits;
 pub use mcp::AuthorityMcpSession;
 pub use types::*;
 
@@ -81,11 +82,14 @@ fn verify<T: DeserializeOwned>(signed: &SignedMessage, signer: &str, domain: &st
     Ok(value)
 }
 fn lifetime(issued: i64, expires: i64, now: i64) -> Result<()> {
+    lasts(issued, expires, now, MAX_TTL)
+}
+fn lasts(issued: i64, expires: i64, now: i64, longest: i64) -> Result<()> {
     if issued < 0
         || issued > now
         || expires <= now
         || expires <= issued
-        || expires.saturating_sub(issued) > MAX_TTL
+        || expires.saturating_sub(issued) > longest
     {
         return reject("expired, future-dated or excessive lifetime");
     }
@@ -161,6 +165,7 @@ impl Authority {
         approval_results_schema(&connection)?;
         proposals::schema(&connection)?;
         queue::schema(&connection)?;
+        waits::schema(&connection)?;
         let share = inbox::share(config.agent_keys.len())?;
         Ok(Self {
             connection,
@@ -188,6 +193,7 @@ impl Authority {
         approval_results_schema(&connection)?;
         proposals::schema(&connection)?;
         queue::schema(&connection)?;
+        waits::schema(&connection)?;
         let share = inbox::share(config.agent_keys.len())?;
         Ok(Self {
             connection,
@@ -351,7 +357,9 @@ fn quote(
     now: i64,
 ) -> Result<Quote> {
     let q: Quote = verify(signed, &config.executor_key, QUOTE_DOMAIN)?;
-    lifetime(q.issued_at, q.expires_at, now)?;
+    // It says how long the price holds, so the owner can take that long to decide. What the
+    // owner or a rule then allows still has to be used within `MAX_TTL`.
+    lasts(q.issued_at, q.expires_at, now, waits::LONGEST)?;
     if q.authority_id != config.authority_id || q.client_key != client || !digest(&q.quote_id) {
         return reject("quote scope");
     }
@@ -475,7 +483,7 @@ fn dispatch(
                 tx,
                 StoredGrant {
                     client_key: r.client_key.clone(),
-                    expires_at: q.expires_at,
+                    expires_at: q.expires_at.min(now + MAX_TTL),
                     policy_revision: rev,
                     action: ApprovedAction::Purchase {
                         quote: signed.clone(),
@@ -826,6 +834,13 @@ fn commit_rule_grant(
         "UPDATE meta SET value=?1 WHERE key='revision'",
         [new_rev.to_string()],
     )?;
+    let rule = match &mutation {
+        Mutation::Add { rule_id, .. }
+        | Mutation::Edit { rule_id, .. }
+        | Mutation::Remove { rule_id, .. } => Some(rule_id.as_str()),
+        Mutation::RevokeGrant { .. } => None,
+    };
+    waits::keep(tx, rule, rev, new_rev, now)?;
     audit(
         tx,
         "rule_commit",

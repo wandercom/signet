@@ -16,6 +16,8 @@ pub(crate) fn schema(connection: &Connection) -> Result<()> {
         ("effect", "TEXT"),
         ("remembered", "INTEGER NOT NULL DEFAULT 0"),
         ("topic", "TEXT"),
+        ("arrived", "INTEGER"), // When it arrived.
+        ("asked", "INTEGER"),   // How long the agent asked it to wait.
     ] {
         let missing: bool = connection.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('owner_proposals') WHERE name=?1)",
@@ -268,15 +270,6 @@ pub(crate) fn create(
     };
     queue::accepting(tx)?;
     let client = &request.client_key;
-    let wait = if matches!(action, ApprovedAction::External { .. }) {
-        let seconds = valid_for.unwrap_or(300);
-        if !(60..=86_400).contains(&seconds) {
-            return reject("external proposal lifetime must be 60 to 86400 seconds");
-        }
-        seconds
-    } else {
-        MAX_TTL
-    };
     let effect = effect(c, client, action, now)?;
     if let Some(earlier) = earlier(tx, client, &effect, rev, now)? {
         return Ok(earlier);
@@ -289,7 +282,13 @@ pub(crate) fn create(
     if queue::refused(tx, client, &action_json, &review_json, &effect, now)? {
         return reject(queue::REFUSED);
     }
-    // External proposals can wait up to a day, so they have their own queue:
+    let topic: String = tx.query_row(
+        &format!("SELECT {}", inbox::topic_sql("?1", "?2")),
+        [&action_json, &review_json],
+        |r| r.get(0),
+    )?;
+    let expires = waits::end(tx, &topic, *valid_for, &review, now)?;
+    // External proposals have their own queue:
     // filling it never blocks this client's purchases or rule changes.
     let external = matches!(action, ApprovedAction::External { .. });
     inbox::has_room(tx, client, external, share, rev, now)?;
@@ -302,19 +301,23 @@ pub(crate) fn create(
             )?;
         }
     }
-    let expires = review
-        .get("expires_at")
-        .and_then(Value::as_i64)
-        .unwrap_or(now + wait)
-        .min(now + wait);
     let id = id();
     tx.execute(
-        &format!(
-            "INSERT INTO owner_proposals(id,client,revision,expires,action,review,effect,topic)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,{})",
-            inbox::topic_sql("?5", "?6")
-        ),
-        params![id, client, rev, expires, action_json, review_json, effect],
+        "INSERT INTO owner_proposals
+             (id,client,revision,expires,action,review,effect,topic,arrived,asked)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            id,
+            client,
+            rev,
+            expires,
+            action_json,
+            review_json,
+            effect,
+            topic,
+            now,
+            valid_for
+        ],
     )?;
     Ok(
         json!({"proposal_id":id,"state":"pending","expires_at":expires,"policy_revision":rev,"review":review}),
