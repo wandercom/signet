@@ -23,8 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enrollment invitation only after the public address is confirmed to be
   behind the login gate, and stops without showing it on an open page or when
   the invitation expires first.
-- CI runs the installer tests with ShellCheck on macOS and the owner inbox
-  escaping test.
+- CI runs the installer tests with ShellCheck on macOS, the owner inbox
+  escaping test, and a Chrome test of the inbox at desktop and phone sizes.
 - Restore cryptographic test execution under the maintainer's production-secret
   prohibition. Gitleaks scans repository content; generated test keys remain
   permitted, and denial probes exercise the local execution gate.

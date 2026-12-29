@@ -231,23 +231,47 @@ fn waiting_page(
         params![time, rev],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut rows: Vec<(i64, String)> = conn
-        .prepare(if before.is_some() {
-            "SELECT rowid,id FROM owner_proposals
-             WHERE state='pending' AND expires>?1 AND revision=?2 AND rowid<?4
-             ORDER BY rowid DESC LIMIT ?3"
-        } else {
-            "SELECT filed,id FROM (
-                 SELECT id, rowid AS filed, ROW_NUMBER() OVER (
-                     PARTITION BY client, json_extract(action,'$.kind')='external'
-                     ORDER BY rowid DESC) AS turn
-                 FROM owner_proposals WHERE state='pending' AND expires>?1 AND revision=?2)
-             WHERE ?4 IS NULL ORDER BY turn, filed DESC LIMIT ?3"
-        })?
+    // Pick the page first, then take only the fields the list shows out of SQLite,
+    // in one pass over each review. No exact text leaves the database here.
+    let picked = if before.is_some() {
+        "SELECT rowid AS filed, 0 AS turn FROM owner_proposals
+         WHERE state='pending' AND expires>?1 AND revision=?2 AND rowid<?4
+         ORDER BY rowid DESC LIMIT ?3"
+    } else {
+        "SELECT rowid AS filed, ROW_NUMBER() OVER (
+             PARTITION BY client, json_extract(action,'$.kind')='external'
+             ORDER BY rowid DESC) AS turn
+         FROM owner_proposals
+         WHERE state='pending' AND expires>?1 AND revision=?2 AND ?4 IS NULL
+         ORDER BY turn, filed DESC LIMIT ?3"
+    };
+    let mut rows: Vec<(i64, Value)> = conn
+        .prepare(&format!(
+            "SELECT filed,id,client,expires,json_extract(review,'$.kind','$.title',
+                 '$.request_digest','$.purchase.currency','$.purchase.total_minor',
+                 '$.after.kind','$.after.category')
+             FROM ({picked}) JOIN owner_proposals ON owner_proposals.rowid=filed
+             ORDER BY turn, filed DESC"
+        ))?
         .query_map(params![time, rev, INBOX_PAGE + 1, before], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
         })?
-        .collect::<std::result::Result<_, _>>()?;
+        .map(|row| {
+            let (filed, id, client, expires, review) = row?;
+            let review = summary_review(serde_json::from_str(&review)?);
+            Ok((
+                filed,
+                json!({"proposal_id":id,"agent_label":agent_label(config, &client),
+                    "client_key":client,"expires_at":expires,"review":review}),
+            ))
+        })
+        .collect::<Result<_>>()?;
     let more = rows.len() as u64 > INBOX_PAGE;
     rows.truncate(INBOX_PAGE as usize);
     let next = match before {
@@ -255,40 +279,38 @@ fn waiting_page(
         Some(_) => rows.last().map(|(filed, _)| *filed),
         None => newest.map(|filed| filed + 1),
     };
-    let requests = rows
-        .iter()
-        .map(|(_, id)| Ok(inbox_summary(&labeled(proposal(conn, id)?, config))))
-        .collect::<Result<Vec<_>>>()?;
+    let requests: Vec<Value> = rows.into_iter().map(|(_, request)| request).collect();
     Ok(json!({"waiting":waiting,"requests":requests,"next":next}))
+}
+/// The part of a review that the inbox list shows.
+fn summary_review(
+    [kind, title, request_digest, currency, total_minor, after, category]: [Value; 7],
+) -> Value {
+    let mut review = json!({"kind":kind,"title":title});
+    if kind == "external" {
+        review["request_digest"] = request_digest;
+    } else if kind == "purchase" {
+        review["purchase"] = json!({"currency":currency,"total_minor":total_minor});
+    } else if after == "require_confirmation" {
+        review["after"] = json!({"kind":after,"category":category});
+    }
+    review
+}
+/// The owner's own name for a registered agent.
+fn agent_label<'a>(config: &'a OwnerConfig, client: &str) -> &'a str {
+    config
+        .agent_labels
+        .get(client)
+        .map_or("Connected agent", String::as_str)
 }
 /// Add the owner's name for the agent and drop the machine-readable action.
 fn labeled(mut request: Value, config: &OwnerConfig) -> Value {
-    let label = request["client_key"]
-        .as_str()
-        .and_then(|client| config.agent_labels.get(client))
-        .map_or("Connected agent", String::as_str);
+    let label = agent_label(config, request["client_key"].as_str().unwrap_or_default());
     request["agent_label"] = json!(label);
     if let Some(fields) = request.as_object_mut() {
         fields.remove("action");
     }
     request
-}
-/// The bounded part of a request that the inbox list shows.
-fn inbox_summary(request: &Value) -> Value {
-    let full = &request["review"];
-    let mut review = json!({"kind":full["kind"],"title":full["title"]});
-    match full["kind"].as_str() {
-        Some("external") => review["request_digest"] = full["request_digest"].clone(),
-        Some("purchase") => {
-            review["purchase"] = json!({"currency":full["purchase"]["currency"],"total_minor":full["purchase"]["total_minor"]});
-        }
-        _ if full["after"]["kind"] == "require_confirmation" => {
-            review["after"] =
-                json!({"kind":"require_confirmation","category":full["after"]["category"]});
-        }
-        _ => {}
-    }
-    json!({"proposal_id":request["proposal_id"],"client_key":request["client_key"],"agent_label":request["agent_label"],"expires_at":request["expires_at"],"review":review})
 }
 fn proposal_digest(value: &Value) -> String {
     hex::encode(Sha256::digest(value.to_string().as_bytes()))

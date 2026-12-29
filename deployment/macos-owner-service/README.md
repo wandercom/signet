@@ -20,6 +20,10 @@ to `approve.example.com`. Signet rejects other hosts. Provide no other
 route to this port, including LAN proxies or router forwarding. Exclude
 the hostname from caching and request-body logging. Check in a signed-out
 browser that Access gates the page before Signet appears.
+Leave [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/)
+off for this application. The installer releases the invitation only when
+Access answers with its browser-login redirect. With Managed OAuth on, Access
+answers command-line requests such as the installer's with HTTP 401 instead.
 The Tunnel origin will show as down until the daemon starts. Check that
 Access requires a login before installing. Protect the connector and keep
 the Mac awake during enrollment.
@@ -72,7 +76,8 @@ appears only after earlier checks failed. Disable the route, require Access
 for the hostname, run the printed cleanup command and install again.
 
 Any other result is inconclusive: DNS that does not resolve yet, a failed
-connection, or another HTTP status. If only the enrollment endpoint gives
+connection, or another HTTP status. A 401 usually means that Managed OAuth is
+on: turn it off, as described in step 1. If only the enrollment endpoint gives
 another status (415 when the request reaches Signet), Access probably does not cover it: require Access for the whole
 hostname. The installer then keeps running and
 withholds the invitation. Every 5 seconds it prints what it is waiting for

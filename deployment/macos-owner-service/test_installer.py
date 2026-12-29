@@ -271,6 +271,15 @@ class Lifecycle(unittest.TestCase):
         self.assertNotIn("login redirect (expected)", result.stdout)
         self.assertNotIn("private-sentinel", result.stdout + result.stderr)
 
+    def test_managed_oauth_answer_names_the_setting(self):
+        root = self.tree()
+        result = self.run_fixture(root, "route", "managed-oauth", success=False)
+        self.assertIn("https://approve.example.com/ returned HTTP 401 instead of the Cloudflare Access login redirect.", result.stdout)
+        self.assertIn("turn it off in the Access application for approve.example.com.", result.stdout)
+        self.assertIn("The invitation expired at deadline", result.stderr)
+        self.assertNotIn("login redirect (expected)", result.stdout)
+        self.assertNotIn("private-sentinel", result.stdout + result.stderr)
+
     def test_route_checks_never_outlast_the_invitation(self):
         root = self.tree()
         (root / "clock").write_text("1000\n")

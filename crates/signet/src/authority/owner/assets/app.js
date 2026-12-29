@@ -3,7 +3,7 @@ const previewMode = document.body.dataset.preview === 'true';
 const app = document.getElementById('app');
 const errorBox = document.getElementById('error');
 const notice = document.getElementById('notice');
-let session = {}, data = {}, view = 'inbox', selected = null, detail = null, busy = false, revokeTarget = null;
+let session = {}, data = {}, view = 'inbox', selected = null, detail = null, opening = false, busy = false, revokeTarget = null;
 let noticeTimer;
 let nativeChallenge=null;
 let ringDemo = {rings:[], assets:[], rules:[], assignments:[]};
@@ -55,7 +55,15 @@ async function authenticate(intent) {
   return result;
 }
 async function refresh({firstEnrollment=false}={}) {
-  if(!previewMode) {session=await api('/api/session');if(session.authenticated) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}}
+  if(!previewMode) {
+    // The request on the page may be decided or gone. Take it down before asking.
+    if(session.authenticated && data.requests) {detail=null; opening=true; render();}
+    try {
+      session=await api('/api/session');
+      if(session.authenticated) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}
+    } catch(error) {opening=false; if(session.authenticated && data.requests) render(); throw error;}
+    opening=false;
+  }
   const listed=()=>data.requests?.some(p=>p.proposal_id===selected);
   // Keep the open request open when it still waits further down than the first page.
   if(selected && !previewMode && data.next && !listed()) {
@@ -65,10 +73,22 @@ async function refresh({firstEnrollment=false}={}) {
   try {await openSelected();} finally {render(firstEnrollment);}
 }
 // The list holds summaries. Load the complete review of the selected request only.
+// Until it arrives, no other request and no decision button stays on the page.
 async function openSelected() {
   detail=null;
   if(!selected || !session.authenticated) return;
-  detail=previewMode ? data.requests.find(p=>p.proposal_id===selected) : await api('/api/request',{proposal_id:selected});
+  if(previewMode) {detail=data.requests.find(p=>p.proposal_id===selected); return;}
+  opening=true;
+  try {render(); detail=await api('/api/request',{proposal_id:selected});} finally {opening=false;}
+}
+// The review sits at the top of the page, far above a row deep in a long list. After
+// a decision, the next request opens from its start, not at its buttons.
+function revealReview() {
+  const title=document.getElementById('review-title');
+  if(!title) return;
+  title.focus({preventScroll:true});
+  const {top}=title.getBoundingClientRect();
+  if(top<0 || top>window.innerHeight/2) (title.closest('.review') || title).scrollIntoView({block:'start',behavior:'instant'});
 }
 async function showMore() {
   const known=new Set(data.requests.map(p=>p.proposal_id));
@@ -113,7 +133,7 @@ function reviewCard(p) {
 function inbox() {
   if(!data.requests.length) return '<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p></section>';
   const waiting=waitingCount();
-  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waiting}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${detail?reviewCard(detail):'<section class="empty"><h2>This request isn’t open.</h2><p>Nothing was approved. Refresh to see what is waiting now.</p></section>'}</div>`;
+  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waiting}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${detail?reviewCard(detail):opening?'<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>':'<section class="empty"><h2>This request isn’t open.</h2><p>Refresh to see what is waiting now.</p></section>'}</div>`;
 }
 const waitingCount = () => data.waiting ?? data.requests.length;
 function rules() {
@@ -128,7 +148,7 @@ function authenticationScreen() {
   return `<div class="auth-layout"><div class="auth-story"><p class="eyebrow">Personal authority, simply</p><h1>Your AI.<br>Your call.</h1><p>A purchase worth making. A rule worth changing. Give the exact yes you mean, with your passkey.</p></div><section class="auth-panel"><div class="auth-seal" aria-hidden="true">S</div><h2>${enrolled?'Welcome back.':'Make this Signet yours.'}</h2><p>${enrolled?'Your passkey opens your private approval space. Signing in does not approve any requests.':'Use your private, one-time setup invitation to enroll your first passkey. Your agent cannot enroll it for you.'}</p>${enrolled?'<button type="button" class="primary" data-action="login">Continue with passkey ↗</button>':'<form id="enroll" class="form"><label for="invite">Private setup invitation</label><input id="invite" name="token" type="password" autocomplete="off" required><label for="first-label">Name this passkey</label><input id="first-label" name="label" maxlength="60" placeholder="For example, my phone" required><button type="submit" class="primary">Create my passkey ↗</button></form>'}<p class="passkey-note">Your device may use biometrics, a PIN, or another authenticator. No password is shared with your agent.</p><details class="auth-recovery"><summary>Having trouble with your passkey?</summary><p>Try another enrolled passkey. If none is available, approvals remain locked; your agent cannot bypass this step. Do not reset or restore the authority ledger without a reviewed recovery process.</p></details></section></div>`;
 }
 function render(firstEnrollment=false) {
-  app.setAttribute('aria-busy','false');
+  app.setAttribute('aria-busy',String(busy||opening));
   document.getElementById('sign-out').hidden=!session.authenticated || previewMode;
   document.getElementById('account-name').textContent=session.authenticated?'Your Signet':'Your private approval space';
   if(!session.authenticated){app.innerHTML=authenticationScreen();return;}
@@ -180,10 +200,10 @@ app.addEventListener('click',event=>{const button=event.target.closest('button[d
   if(action==='ring-examples'){loadRingExamples();render();return;}
   if(action==='ring-freeze'){const a=ringDemo.assignments.find(a=>a.id===button.dataset.id);if(a)a.state='zero';render();toast('Returned this worker to zero permissions in the preview. Started actions need reconciliation.');return;}
   if(action==='view'){view=button.dataset.view;render();[...document.querySelectorAll('[data-view]')].find(b=>b.dataset.view===view)?.focus();return;}
-  if(action==='select'){run(async()=>{selected=button.dataset.id;try{await openSelected();}finally{render();if(detail)document.getElementById('review-title')?.focus({preventScroll:true});else focusRequest(selected);}});return;}
+  if(action==='select'){run(async()=>{selected=button.dataset.id;try{const opened=openSelected();revealReview();await opened;}finally{render();if(detail)revealReview();else focusRequest(selected);}});return;}
   if(action==='revoke-review'){revokeTarget=button.dataset.id;render();return;}
   if(action==='cancel-revoke'){revokeTarget=null;render();return;}
-  run(async()=>{if(action==='refresh')await refresh();else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject')await perform({purpose:action,proposal_id:button.dataset.id});else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
+  run(async()=>{if(action==='refresh')await refresh();else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject'){await perform({purpose:action,proposal_id:button.dataset.id});revealReview();}else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
 });
 app.addEventListener('submit',event=>{event.preventDefault();const form=event.target;if(!form.reportValidity())return;const values=new FormData(form);run(async()=>{
   if(form.id.startsWith('native-')){await nativeForm(form.id,values);return;}

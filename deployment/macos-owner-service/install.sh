@@ -413,7 +413,9 @@ check_page() {
             return
         fi
         reason="$page returned HTTP $status instead of the Cloudflare Access login redirect."
-        if [[ $page != "https://$host/" ]]; then
+        if [[ $status == 401 ]]; then
+            reason="$reason If Managed OAuth is on, Access answers this way: turn it off in the Access application for $host."
+        elif [[ $page != "https://$host/" ]]; then
             # The owner page is gated, so this address probably has no gate of its own.
             reason="$reason Access may not cover enrollment. Require it for the whole hostname."
         fi

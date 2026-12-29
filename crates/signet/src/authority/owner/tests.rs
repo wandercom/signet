@@ -1381,6 +1381,63 @@ fn a_full_inbox_opens_with_one_page_of_short_summaries() {
 }
 
 #[test]
+fn each_kind_of_request_is_listed_with_only_the_fields_the_inbox_shows() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    f.authenticate(&mut auth, OwnerIntent::Login);
+    let external = f.external();
+    let purchase = f.purchase().0;
+    let rule = f.rule();
+    let limit = f.propose(
+        ApprovedAction::RuleMutation {
+            mutation: Mutation::Add {
+                rule_id: id(),
+                rule: Rule::SpendLimit {
+                    merchant: "amazon.com".into(),
+                    currency: "USD".into(),
+                    max_total_minor: 5000,
+                    requirements_digest: hash("Household essentials."),
+                },
+            },
+        },
+        BTreeMap::from([(
+            hash("Household essentials."),
+            "Household essentials.".into(),
+        )]),
+    );
+    let external = f.service.request(&f.sid, &f.csrf, &external).unwrap();
+    let title = |full: &Value| full["review"]["title"].clone();
+    let expected: Vec<Value> = [
+        (&limit, json!({"kind":"rule_add","title":title(&limit)})),
+        (
+            &rule,
+            json!({"kind":"rule_add","title":title(&rule),
+                "after":{"kind":"require_confirmation","category":"electronics"}}),
+        ),
+        (
+            &purchase,
+            json!({"kind":"purchase","title":title(&purchase),
+                "purchase":{"currency":"USD","total_minor":"7500"}}),
+        ),
+        (
+            &external,
+            json!({"kind":"external","title":title(&external),
+                "request_digest":hash("exact action")}),
+        ),
+    ]
+    .into_iter()
+    .map(|(full, review)| {
+        json!({"proposal_id":full["proposal_id"],"client_key":public(&f.agent),
+            "agent_label":"Personal agent","expires_at":full["expires_at"],"review":review})
+    })
+    .collect();
+    let page = f.service.requests(&f.sid, &f.csrf, i64::MAX).unwrap();
+    assert_eq!(page["requests"], json!(expected));
+    assert!(expected.iter().all(|r| r["review"]["title"].is_string()));
+}
+
+#[test]
 fn only_the_signed_in_owner_opens_one_waiting_request_in_full() {
     let mut f = Fixture::new();
     let mut auth = authenticator();

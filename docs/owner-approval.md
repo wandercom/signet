@@ -240,7 +240,11 @@ signer failure rollback, HTTP cookies/CSRF and MCP boundary behavior.
 
 The external CLI test uses a temporary loopback service and a software passkey.
 Run `node scripts/test_external_review.cjs` separately for the HTML escaping
-check. No browser, device or deployment was used for the external flow.
+check, and `node scripts/test_inbox_viewport.cjs` with Chrome installed (set
+`CHROME` if it isn't on the path as `google-chrome`) to check that a request
+selected far down a long inbox comes into view at desktop and phone sizes. That
+test uses made-up requests. No real device, passkey or deployment was used for
+the external flow.
 
 Earlier Chrome desktop/mobile review covers the fictional UI, keyboard interaction, overflow,
 accessible names and browser errors. Real-device passkey interoperability, an

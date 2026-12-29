@@ -44,15 +44,16 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, signedIn;
+  let waiting, revision, asked, hold, holds, failing, signedIn;
 
   const open = async count => {
-    waiting = queue(count); revision = 1; asked = []; hold = null; signedIn = true;
+    waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
     const nodes = {};
     const node = name => nodes[name] ||= {
       dataset: {}, style: {}, handlers: {}, classList: {add() {}, remove() {}, toggle() {}},
       addEventListener(event, handler) {this.handlers[event] = handler;},
-      setAttribute() {}, scrollIntoView() {}, focus() {nodes.focused = name;}
+      setAttribute() {}, scrollIntoView() {}, focus() {nodes.focused = name;},
+      closest() {return null;}, getBoundingClientRect: () => ({top: 0, bottom: 0})
     };
     const summaries = rows => rows.slice(0, PAGE);
     const answers = {
@@ -81,11 +82,12 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
       fetch: async (path, init) => {
         const body = init.body && JSON.parse(init.body);
         asked.push([path, body]);
-        if (hold && path === '/api/request') await hold;
+        if (hold && path === holds) await hold;
+        if (path === failing) return {ok: false, json: async () => ({error: 'The service is away.'})};
         const answer = answers[path]?.(body);
         return {ok: Boolean(answer), json: async () => answer || {error: 'This request no longer waits.'}};
       },
-      window: {PublicKeyCredential: true}, navigator: {credentials: {}},
+      window: {PublicKeyCredential: true, innerHeight: 800}, navigator: {credentials: {}},
       setInterval() {}, setTimeout() {}, clearTimeout() {}
     });
     vm.runInContext(js, page);
@@ -150,6 +152,9 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   let release;
   hold = new Promise(resolve => {release = resolve;});
   await page.press('select', 'p1');
+  assert.match(page.html(), /aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request/);
+  assert.doesNotMatch(page.html(), /The whole|data-action="(approve|reject)"|isn’t open/);
+  assert.equal(page.nodes.focused, 'review-title');
   await page.press('approve', 'p0');
   assert.equal(calls('/api/auth/begin').length, 0);
   release();
@@ -159,11 +164,31 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   // If the open request ends while the inbox reloads, the page says so.
   hold = new Promise(resolve => {release = resolve;});
   await page.press('refresh');
+  assert.match(page.html(), /Opening the request/);
+  assert.doesNotMatch(page.html(), /data-action="approve"/);
   waiting = [];
   release();
   await page.settle();
   assert.match(page.html(), /This request isn’t open/);
   assert.doesNotMatch(page.html(), /data-action="approve"/);
+
+  // While the inbox itself reloads, as after a decision, the earlier request and
+  // its buttons are already gone. They don't come back if the reload fails.
+  page = await open(2);
+  holds = '/api/dashboard';
+  hold = new Promise(resolve => {release = resolve;});
+  await page.press('refresh');
+  assert.match(page.html(), /Opening the request/);
+  assert.doesNotMatch(page.html(), /The whole|data-action="(approve|reject)"/);
+  failing = '/api/dashboard';
+  release();
+  await page.settle();
+  assert.match(page.html(), /This request isn’t open/);
+  assert.doesNotMatch(page.html(), /The whole|data-action="(approve|reject)"/);
+  assert.equal(page.nodes.error.textContent, 'The service is away.');
+  hold = failing = null;
+  await page.press('refresh');
+  assert.ok(page.html().includes(shownText('p0')));
 
   // After a rule change, "Show more" starts over instead of mixing two lists.
   page = await open(5);

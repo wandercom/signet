@@ -138,3 +138,6 @@ jobs:
         working-directory: deployment/cloud-bridge
       - name: Owner inbox escapes external review text
         run: node scripts/test_external_review.cjs
+      - name: Owner inbox shows the selected review at desktop and phone sizes
+        timeout-minutes: 3
+        run: node scripts/test_inbox_viewport.cjs

@@ -93,6 +93,7 @@ curl() {
         access) echo '302|https://team.cloudflareaccess.com/cdn-cgi/access/login/approve.example.com' ;;
         other) echo '302|https://outside.invalid/' ;;
         broken) echo '502|' ;;
+        managed-oauth) echo '401|' ;;
         dns) return 6 ;;
         connect) return 7 ;;
         timeout) sleep "$limit"; return 28 ;;
