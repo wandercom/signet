@@ -11,10 +11,11 @@ pub(crate) fn schema(connection: &Connection) -> Result<()> {
         expires INTEGER NOT NULL, action TEXT NOT NULL, review TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'pending', grant_id TEXT);",
     )?;
-    // Databases from before repeats were recognized don't have these two.
+    // Older databases don't have these.
     for (column, kind) in [
         ("effect", "TEXT"),
         ("remembered", "INTEGER NOT NULL DEFAULT 0"),
+        ("topic", "TEXT"),
     ] {
         let missing: bool = connection.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('owner_proposals') WHERE name=?1)",
@@ -25,12 +26,16 @@ pub(crate) fn schema(connection: &Connection) -> Result<()> {
             connection.execute_batch(&format!(
                 "ALTER TABLE owner_proposals ADD COLUMN {column} {kind}"
             ))?;
+            if column == "topic" {
+                let topic = inbox::topic_sql("action", "review");
+                connection.execute(&format!("UPDATE owner_proposals SET topic={topic}"), [])?;
+            }
         }
     }
     connection.execute_batch(&format!(
         "DROP INDEX IF EXISTS owner_proposals_waiting;
         CREATE INDEX IF NOT EXISTS owner_proposals_inbox
-            ON owner_proposals(state,revision,expires,client,{external});
+            ON owner_proposals(state,revision,expires,client,{external},topic);
         CREATE INDEX IF NOT EXISTS owner_proposals_effect ON owner_proposals(client,effect);
         CREATE INDEX IF NOT EXISTS owner_proposals_remembered
             ON owner_proposals(revision,remembered) WHERE remembered>0;
@@ -296,7 +301,22 @@ pub(crate) fn create(
         .unwrap_or(now + wait)
         .min(now + wait);
     let id = id();
-    tx.execute("INSERT INTO owner_proposals(id,client,revision,expires,action,review,effect) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![id,client,rev,expires,serde_json::to_string(action)?,serde_json::to_string(&review)?,effect])?;
+    tx.execute(
+        &format!(
+            "INSERT INTO owner_proposals(id,client,revision,expires,action,review,effect,topic)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,{})",
+            inbox::topic_sql("?5", "?6")
+        ),
+        params![
+            id,
+            client,
+            rev,
+            expires,
+            serde_json::to_string(action)?,
+            serde_json::to_string(&review)?,
+            effect
+        ],
+    )?;
     Ok(
         json!({"proposal_id":id,"state":"pending","expires_at":expires,"policy_revision":rev,"review":review}),
     )

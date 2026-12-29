@@ -85,6 +85,21 @@ for verification and replay handling.
 
 ### When there are too many requests
 
+**Find or group**, above the list, gets to the ones that matter while the rest wait:
+
+- **Words** finds the requests that hold all of them, anywhere in the full text, the
+  issuer, the shop, the agent's name or its key. Upper and lower case are the same.
+- **Those that expire soonest** puts the most urgent first, with or without words.
+- **By type and sender** counts each agent's requests by what they are about: the issuer
+  of an external request, or its kind for the others. Each group can be shown alone or
+  declined whole with one passkey check. Agents take turns here, so one that makes up
+  many issuers can't push another agent's groups out.
+
+**See what it asks**, in the **Agents** view, shows one agent's requests. The list stays
+narrowed after a refresh or an answer until **Show everything**. Every search goes through
+all that waits, not only what the page has loaded. The type and the text are what the agent
+wrote. Only the key is verified.
+
 One passkey check can decline many requests: pick them in the list, or choose
 **Decline all**. That covers the requests that the page had counted, never one that
 arrived later. Requests hidden by a mute are left out and stay hidden. If a request

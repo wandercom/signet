@@ -326,6 +326,7 @@ fn declining_everything_never_reaches_a_request_the_owner_did_not_see() {
             &dashboard["newest"]
         };
         let begin = i.begin(OwnerIntent::RejectWaiting {
+            topic: None,
             client_key,
             through: through.as_i64().unwrap(),
             list: dashboard["list"].as_str().unwrap().into(),
@@ -358,6 +359,7 @@ fn declining_everything_never_reaches_a_request_the_owner_did_not_see() {
     .unwrap();
     let list = i.list();
     let everything = |client_key| OwnerIntent::RejectWaiting {
+        topic: None,
         client_key,
         through: i64::MAX,
         list: list.clone(),
@@ -490,6 +492,7 @@ fn declining_everything_never_reaches_a_request_that_came_back_to_the_list() {
         .unwrap();
         assert_eq!(i.listed(), [seen]);
         let everything = |list| OwnerIntent::RejectWaiting {
+            topic: None,
             client_key: None,
             through: i64::MAX,
             list,
@@ -598,6 +601,7 @@ fn the_controls_need_a_signed_in_owner_and_a_registered_agent() {
     }
     for intent in [
         OwnerIntent::RejectWaiting {
+            topic: None,
             client_key: Some(stranger.clone()),
             through: i64::MAX,
             list: i.list(),

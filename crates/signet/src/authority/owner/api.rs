@@ -6,6 +6,8 @@ pub trait OwnerApi: Send {
     fn dashboard(&mut self, sid: &str, csrf: &str) -> Result<Value>;
     /// Another page of waiting requests, after the page in the dashboard.
     fn requests(&mut self, sid: &str, csrf: &str, before: i64) -> Result<Value>;
+    /// The waiting requests that fit what the owner looks for, some at a time.
+    fn find(&mut self, sid: &str, csrf: &str, find: &Find) -> Result<Value>;
     /// One waiting request with its complete review.
     fn request(&mut self, sid: &str, csrf: &str, proposal_id: &str) -> Result<Value>;
     /// Stop, mute, block or undo, without another passkey check.
@@ -50,6 +52,9 @@ impl OwnerApi for OwnerService {
     }
     fn requests(&mut self, sid: &str, csrf: &str, before: i64) -> Result<Value> {
         OwnerService::requests(self, sid, csrf, before)
+    }
+    fn find(&mut self, sid: &str, csrf: &str, find: &Find) -> Result<Value> {
+        OwnerService::find(self, sid, csrf, find)
     }
     fn request(&mut self, sid: &str, csrf: &str, proposal_id: &str) -> Result<Value> {
         OwnerService::request(self, sid, csrf, proposal_id)
@@ -133,6 +138,9 @@ impl OwnerApi for native::NativeOwnerService {
         native::NativeOwnerService::dashboard(self, sid, csrf)
     }
     fn requests(&mut self, _sid: &str, _csrf: &str, _before: i64) -> Result<Value> {
+        reject("native rings have no request inbox")
+    }
+    fn find(&mut self, _sid: &str, _csrf: &str, _find: &Find) -> Result<Value> {
         reject("native rings have no request inbox")
     }
     fn request(&mut self, _sid: &str, _csrf: &str, _proposal_id: &str) -> Result<Value> {

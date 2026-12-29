@@ -7,6 +7,7 @@ mod mcp;
 pub mod object_store;
 pub mod owner;
 mod proposals;
+pub use inbox::Find;
 pub use proposals::external_document_problem;
 mod queue;
 pub mod rings;
@@ -18,7 +19,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{fs, path::Path, time::Duration};
 

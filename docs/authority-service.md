@@ -190,7 +190,9 @@ inbox counts every waiting request and lists short summaries 128 at a time;
 so it always has the newest request in each agent's external queue and in its
 other queue, whatever other agents file. The pages after it go through every
 request that was waiting when the inbox was opened, from the newest down.
-**Refresh** shows newer ones. The inbox loads the complete review of one
+**Refresh** shows newer ones. A search reads the full text of what waits, a part at a
+time, so that other messages are answered in between however long the list is. The page
+asks on until it has something to show. The inbox loads the complete review of one
 request when the owner selects it, and shows no decision button until that
 review arrives. A refresh opens another request in its place only when the
 service answers that it no longer waits (HTTP 410), never because it failed to

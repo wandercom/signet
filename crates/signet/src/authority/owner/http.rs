@@ -159,6 +159,14 @@ async fn requests(State(state): State<Shared>, h: HeaderMap, Json(input): Json<P
         s.requests(&id, csrf(&h)?, input.before)
     })())
 }
+async fn find(State(state): State<Shared>, h: HeaderMap, Json(input): Json<Find>) -> Response {
+    reply((|| {
+        let mut s = service(&state)?;
+        origin(s.as_ref(), &h, true)?;
+        let id = sid(s.as_ref(), &h)?;
+        s.find(&id, csrf(&h)?, &input)
+    })())
+}
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selected {
@@ -358,6 +366,7 @@ pub fn router(owner: impl OwnerApi + 'static) -> Router {
         .route("/api/session", get(session))
         .route("/api/dashboard", post(dashboard))
         .route("/api/requests", post(requests))
+        .route("/api/find", post(find))
         .route("/api/request", post(request))
         .route("/api/control", post(control))
         .route("/api/enroll/begin", post(enroll))

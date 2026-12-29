@@ -59,8 +59,10 @@ pub enum OwnerIntent {
     },
     /// Decline everything on the list, or everything from one agent, up to the newest
     /// request that the page had counted. `list` is the name of the list that it counted.
+    /// With a topic, only the requests about that.
     RejectWaiting {
         client_key: Option<String>,
+        topic: Option<String>,
         through: i64,
         list: String,
     },
@@ -649,6 +651,7 @@ impl OwnerService {
             }
             OwnerIntent::RejectWaiting {
                 client_key,
+                topic,
                 through,
                 list,
             } => {
@@ -656,12 +659,13 @@ impl OwnerService {
                 if let Some(client) = client {
                     registered(&self.authority.config, client)?;
                 }
-                declines = queue::waiting(&tx, client, *through, list, rev, time)?;
+                let topic = topic.as_deref();
+                declines = queue::waiting(&tx, client, topic, *through, list, rev, time)?;
                 if declines.is_empty() {
                     return reject(NOT_WAITING);
                 }
                 json!({"title":"Decline these requests","requests":declines.len(),
-                    "agent_label":client.map(|client| agent_label(&self.config, client)),"effect":DECLINE_EFFECT})
+                    "agent_label":client.map(|client| agent_label(&self.config, client)),"topic":topic,"effect":DECLINE_EFFECT})
             }
             OwnerIntent::ResumeRequests => {
                 json!({"title":"Accept new requests again","effect":"Your agents can ask you again. This approves nothing."})
@@ -1021,6 +1025,25 @@ impl OwnerService {
         page["policy_revision"] = json!(rev);
         Ok(page)
     }
+    /// The waiting requests that fit what the owner looks for, some at a time.
+    pub fn find(&mut self, sid: &str, csrf: &str, find: &Find) -> Result<Value> {
+        self.check_session(sid, csrf, true)?;
+        let tx = self
+            .authority
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let rev = revision(&tx)?;
+        let time = now();
+        let config = &self.config;
+        let mut found = inbox::find(&tx, find, |client| agent_label(config, client), rev, time)?;
+        for request in found["requests"].as_array_mut().into_iter().flatten() {
+            name_agent(request, config);
+        }
+        found["list"] = json!(queue::list_name(&tx, time)?);
+        tx.commit()?;
+        found["policy_revision"] = json!(rev);
+        Ok(found)
+    }
     /// One waiting request with its complete review, for the owner to decide.
     pub fn request(&mut self, sid: &str, csrf: &str, proposal_id: &str) -> Result<Value> {
         self.check_session(sid, csrf, true)?;
@@ -1050,6 +1073,10 @@ impl OwnerService {
             queue::agents(&tx, &self.authority.config, self.authority.share, rev, time)?;
         for agent in &mut agents {
             name_agent(agent, &self.config);
+        }
+        let mut groups = inbox::groups(&tx, rev, time)?;
+        for group in groups["groups"].as_array_mut().into_iter().flatten() {
+            name_agent(group, &self.config);
         }
         let stopped = queue::stopped(&tx)?;
         let undo = queue::undoable_batches(&tx, rev, time)?;
@@ -1086,7 +1113,7 @@ impl OwnerService {
         let list = queue::list_name(&tx, time)?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"stopped":stopped,"undo":undo,"remembered":remembered,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"stopped":stopped,"undo":undo,"remembered":remembered,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

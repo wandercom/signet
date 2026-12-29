@@ -5,6 +5,9 @@ const errorBox = document.getElementById('error');
 const notice = document.getElementById('notice');
 let session = {}, data = {}, view = 'inbox', selected = null, detail = null, opening = false, ended = false, busy = false, revokeTarget = null;
 let picked = new Set(), blockTarget = null; // Requests picked to decline together, and the agent about to be blocked.
+// What the owner looks for in the list: words, an agent, a topic, and which come first.
+let look = null;
+const MOST_PICKED = 500; // What one passkey check declines at most.
 let noticeTimer;
 // How far this device's clock is ahead of the service's, which decides when things end.
 let ahead = 0;
@@ -92,15 +95,16 @@ async function refresh({firstEnrollment=false}={}) {
       // Signed out, so nothing is left to hide, unless another tab hid it while this one asked.
       if(!session.authenticated) {if(hidden()===before) hide(false);}
       else if(!hidden()) {data=await api('/api/dashboard',{});if(data.time)ahead=Date.now()-data.time*1000;if(data.native_rings&&view==='inbox')view='rings';}
+      if(look && data.requests) {data.requests=[]; data.next=null; if(!await loadMore()) return refresh();}
     } catch(error) {
-      opening=false;
+      opening=false; data={};
       if(session.authenticated) render(); else app.innerHTML=notLoaded;
       throw error;
     }
     opening=false;
     if(session.authenticated && !data.requests) {render(); return;}
   }
-  if(!session.authenticated) {render(); return;}
+  if(!session.authenticated) {look=null; render(); return;}
   if(previewMode) data.agents[0].waiting=data.requests.length+data.muted.length;
   const kept=selected, first=()=>data.requests[0]?.proposal_id || null;
   const listed=()=>data.requests.some(p=>p.proposal_id===selected);
@@ -174,16 +178,29 @@ function revealReview() {
   const {top}=title.getBoundingClientRect();
   if(top<0 || top>window.innerHeight/2) (title.closest('.review') || title).scrollIntoView({block:'start',behavior:'instant'});
 }
-async function showMore() {
+// Add the next requests to the list, and return them. Nothing, if the list has changed.
+async function loadMore() {
   const known=new Set(data.requests.map(p=>p.proposal_id));
   let added=[];
-  while(data.next && !added.length) {
-    const page=await api('/api/requests',{before:data.next});
-    if(page.policy_revision!==data.policy_revision || page.list!==data.list) return refresh();
+  do {
+    const page=await api(look?'/api/find':'/api/requests',look?{...look,after:data.next}:{before:data.next});
+    if(page.policy_revision!==data.policy_revision || page.list!==data.list) return null;
     added=page.requests.filter(p=>!known.has(p.proposal_id));
-    data.requests.push(...added); data.waiting=page.waiting; data.newest=page.newest; data.next=page.next;
-  }
+    data.requests.push(...added);
+    if(look) data.next=page.after; else {data.waiting=page.waiting; data.newest=page.newest; data.next=page.next;}
+  } while(data.next && !added.length);
+  return added;
+}
+async function showMore() {
+  const added=await loadMore();
+  if(!added) return refresh();
   render(); focusRequest(added[0]?.proposal_id || selected);
+}
+// Show only what the owner looks for, or everything again.
+async function lookFor(wanted) {
+  look=wanted; view='inbox'; selected=null;
+  await refresh();
+  document.getElementById(look?'found':'find')?.focus();
 }
 function focusRequest(id) {[...document.querySelectorAll('[data-action="select"]')].find(b=>b.dataset.id===id)?.focus();}
 function summary(rule) {
@@ -222,15 +239,34 @@ function requestRow(r) {
   return `<div class="row"><input type="checkbox" class="pick" data-pick="${id}" aria-label="Pick ${h(requestTitle(r))} from ${h(r.agent_label)}" ${picked.has(r.proposal_id)?'checked':''}><button type="button" class="request" data-action="select" data-id="${id}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${requestAbout(r)} · ${h(r.agent_label)}</small></button></div>`;
 }
 const pickedText = () => `Decline ${picked.size} picked`;
+const agentName = key => agentList().find(a=>a.client_key===key)?.agent_label || short(key);
+const topicLabel = topic => topic.startsWith('external:') ? `${kindLabel('external')} for ${topic.slice(9)}` : kindLabel(topic);
+// Ways to get to one request when many wait. The preview has too few to need them.
+function finder() {
+  const {groups=[],more}=data.groups||{};
+  if(previewMode || (!look && waitingCount()<2)) return '';
+  const rows=groups.map((g,i)=>`<li><button type="button" class="link" data-action="look" data-id="${i}">${h(topicLabel(g.topic))} · ${h(g.agent_label)}</button> <button type="button" class="secondary" data-action="reject-group" data-id="${i}" aria-label="Decline all ${g.waiting}: ${h(topicLabel(g.topic))} from ${h(g.agent_label)}">Decline ${g.waiting}</button></li>`).join('');
+  return `<details class="finder" ${look?'open':''}><summary id="find">Find or group</summary>
+    <form id="find-form" class="form"><label for="find-text">Words in the request, its sender or its type</label><input id="find-text" name="text" type="search" maxlength="200" autocomplete="off" value="${h(look?.text)}"><label for="find-order">Show first</label><select id="find-order" name="order"><option value="newest">The newest</option><option value="ending" ${look?.ending?'selected':''}>Those that expire soonest</option></select><button type="submit" class="secondary">Find</button></form>
+    ${rows?`<p class="label">By type and sender</p><ul>${rows}</ul>${more?'<p>There are more groups. Decline some of these to see them, or use the words above.</p>':''}`:''}</details>`;
+}
+// What the list is narrowed to, and the way back.
+function looking() {
+  if(!look) return '';
+  const what=[look.text&&`“${look.text}”`,look.topic&&topicLabel(look.topic),look.client_key&&agentName(look.client_key)].filter(Boolean).join(' · ') || 'Everything';
+  return `<p class="found" id="found" tabindex="-1">${data.next?'At least ':''}${data.requests.length} found: ${h(what)}${look.ending?', soonest to expire first':''}. <button type="button" class="link" data-action="look-everywhere">Show everything</button></p>`;
+}
 function inbox() {
   const muted=mutedCount() ? `<p class="queue-muted">${mutedCount()} more from muted agents. <button type="button" class="link" data-action="view" data-view="agents">See agents</button></p>` : '';
-  if(!data.requests.length) return `<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p>${muted}</section>`;
+  if(!data.requests.length && !look) return `<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p>${muted}</section>`;
+  const pickable=Math.min(data.requests.length,MOST_PICKED);
   const open=detail ? reviewCard(detail)
     : opening ? '<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>'
+    : !data.requests.length ? '<section class="empty"><h2>Nothing that waits fits.</h2><p>Try fewer words, or show everything again.</p></section>'
     : ended ? '<section class="empty"><h2>This request no longer waits.</h2><p>Refresh to see what is waiting now.</p></section>'
     : '<section class="empty"><h2>No request is open.</h2><p>Something didn’t load. Refresh to try again.</p></section>';
-  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waitingCount()}</p>
-    <div class="queue-tools"><button type="button" class="secondary" id="reject-picked" data-action="reject-picked" ${picked.size?'':'hidden'}>${pickedText()}</button>${waitingCount()>1?`<button type="button" class="link" data-action="reject-all">Decline all ${waitingCount()}</button>`:''}<button type="button" class="link" data-action="view" data-view="agents">Stop, mute or block</button></div>
+  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waitingCount()}</p>${finder()}${looking()}
+    <div class="queue-tools"><button type="button" class="secondary" id="reject-picked" data-action="reject-picked" ${picked.size?'':'hidden'}>${pickedText()}</button>${pickable>1?`<button type="button" class="link" data-action="pick-shown">Pick the ${pickable} shown</button>`:''}${waitingCount()>1&&!look?`<button type="button" class="link" data-action="reject-all">Decline all ${waitingCount()}</button>`:''}<button type="button" class="link" data-action="view" data-view="agents">Stop, mute or block</button></div>
     <div class="queue">${data.requests.map(requestRow).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}${muted}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${open}</div>`;
 }
 // What the owner set for each agent. Stopping, muting and blocking take effect at once.
@@ -246,7 +282,7 @@ function agentTile(agent) {
     : 'Can ask you.';
   const full=agent.full&&!agent.blocked ? '<p><strong>Too much is waiting.</strong> Its newest requests are refused until you answer some or they expire.</p>' : '';
   const actions=agent.blocked ? button('unblock','Unblock with passkey')
-    : `${agent.waiting?button('reject-agent',`Decline all ${agent.waiting}`):''}${isMuted(agent)?button('unmute','Show again with passkey')
+    : `${agent.waiting&&!isMuted(agent)&&!previewMode?button('look-agent','See what it asks'):''}${agent.waiting?button('reject-agent',`Decline all ${agent.waiting}`):''}${isMuted(agent)?button('unmute','Show again with passkey')
       :button('mute','Mute for an hour','secondary','data-seconds="3600"')+button('mute','Mute for a day','secondary','data-seconds="86400"')}${button('block-review','Block')}`;
   const confirm=blockTarget===agent.client_key ? `<div class="danger-confirm"><p>Block <strong>${h(agent.agent_label)}</strong>? ${agent.waiting?`The ${agent.waiting} it has waiting ${agent.waiting===1?'is':'are'} declined for good. `:''}Its messages are refused, even where a standing rule would allow the action. An external approval that it already received can still be used until it expires.</p><div class="actions">${button('block','Block now','primary')}<button type="button" class="secondary" data-action="cancel-block">Keep it</button></div></div>` : '';
   return `<article class="tile"><h3>${h(agent.agent_label)}</h3><p class="rule-version" title="Registered agent fingerprint">${h(short(agent.client_key))} · ${agent.waiting} waiting</p><p>${state}</p>${full}<div class="actions">${actions}</div>${confirm}</article>`;
@@ -373,6 +409,11 @@ function changeAgents(change) {
 // Each button here does one thing to one agent, to the picked requests or to all of them.
 const agentActions = {
   'reject-picked': ()=>perform({purpose:'reject_selected',proposal_ids:[...picked]}),
+  'pick-shown': async()=>{picked=new Set(data.requests.slice(0,MOST_PICKED).map(p=>p.proposal_id));render();document.getElementById('reject-picked')?.focus();},
+  'reject-group': i=>{const {client_key,topic}=data.groups.groups[i];return perform({purpose:'reject_waiting',client_key,topic,through:data.newest,list:data.list});},
+  look: i=>{const {client_key,topic}=data.groups.groups[i];return lookFor({text:'',client_key,topic,ending:Boolean(look?.ending)});},
+  'look-agent': id=>lookFor({text:'',client_key:id,ending:false}),
+  'look-everywhere': ()=>lookFor(null),
   'reject-all': ()=>perform({purpose:'reject_waiting',client_key:null,through:data.newest,list:data.list}),
   'reject-agent': id=>perform({purpose:'reject_waiting',client_key:id,through:data.agents.find(a=>a.client_key===id).newest,list:data.list}),
   stop: ()=>control({control:'stop_requests'}),
@@ -410,6 +451,7 @@ app.addEventListener('change',event=>{
 app.addEventListener('submit',event=>{event.preventDefault();const form=event.target;if(!form.reportValidity())return;const values=new FormData(form);run(async()=>{
   if(form.id.startsWith('native-')){await nativeForm(form.id,values);return;}
   if(form.id.startsWith('ring-')){saveRingPreview(form.id,values);render();return;}
+  if(form.id==='find-form'){const text=String(values.get('text')).trim(),ending=values.get('order')==='ending';await lookFor(text||ending?{text,ending}:null);return;}
   if(form.id==='add-passkey')await perform({purpose:'add_passkey',label:String(values.get('label'))});
   if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await act(()=>registerPasskey(challenge));await refresh({firstEnrollment:true});if(data.native_rings)toast('Your passkey is enrolled. Add a backup when you’re ready.');}
 });});
