@@ -189,7 +189,15 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
             .json()
             .await
             .unwrap();
-        let review = &dashboard["requests"][0];
+        assert_eq!(dashboard["requests"][0]["proposal_id"], pid);
+        let review: Value = post("request")
+            .json(&json!({"proposal_id":pid}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         let remaining = review["expires_at"].as_i64().unwrap() - chrono::Utc::now().timestamp();
         assert!((86_390..=86_400).contains(&remaining));
         assert_eq!(review["agent_label"], "Local agent");

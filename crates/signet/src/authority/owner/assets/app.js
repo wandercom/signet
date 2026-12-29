@@ -3,7 +3,7 @@ const previewMode = document.body.dataset.preview === 'true';
 const app = document.getElementById('app');
 const errorBox = document.getElementById('error');
 const notice = document.getElementById('notice');
-let session = {}, data = {}, view = 'inbox', selected = null, busy = false, revokeTarget = null;
+let session = {}, data = {}, view = 'inbox', selected = null, detail = null, busy = false, revokeTarget = null;
 let noticeTimer;
 let nativeChallenge=null;
 let ringDemo = {rings:[], assets:[], rules:[], assignments:[]};
@@ -56,9 +56,32 @@ async function authenticate(intent) {
 }
 async function refresh({firstEnrollment=false}={}) {
   if(!previewMode) {session=await api('/api/session');if(session.authenticated) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}}
-  if(!data.requests?.some(p=>p.proposal_id===selected)) selected=data.requests?.[0]?.proposal_id || null;
-  render(firstEnrollment);
+  const listed=()=>data.requests?.some(p=>p.proposal_id===selected);
+  // Keep the open request open when it still waits further down than the first page.
+  if(selected && !previewMode && data.next && !listed()) {
+    try {data.requests.push(await api('/api/request',{proposal_id:selected}));} catch {/* It no longer waits. */}
+  }
+  if(!listed()) selected=data.requests?.[0]?.proposal_id || null;
+  try {await openSelected();} finally {render(firstEnrollment);}
 }
+// The list holds summaries. Load the complete review of the selected request only.
+async function openSelected() {
+  detail=null;
+  if(!selected || !session.authenticated) return;
+  detail=previewMode ? data.requests.find(p=>p.proposal_id===selected) : await api('/api/request',{proposal_id:selected});
+}
+async function showMore() {
+  const known=new Set(data.requests.map(p=>p.proposal_id));
+  let added=[];
+  while(data.next && !added.length) {
+    const page=await api('/api/requests',{before:data.next});
+    if(page.policy_revision!==data.policy_revision) return refresh();
+    added=page.requests.filter(p=>!known.has(p.proposal_id));
+    data.requests.push(...added); data.waiting=page.waiting; data.next=page.next;
+  }
+  render(); focusRequest(added[0]?.proposal_id || selected);
+}
+function focusRequest(id) {[...document.querySelectorAll('[data-action="select"]')].find(b=>b.dataset.id===id)?.focus();}
 function summary(rule) {
   if(!rule) return '<p class="rule-title">No rule</p><p class="rule-text">No standing permission is added.</p>';
   if(rule.kind==='spend_limit') return `<p class="rule-title">Up to ${h(money(rule.currency,rule.total_minor ?? rule.max_total_minor))}</p><p class="rule-text">${h(rule.merchant)} · Per purchase</p>${rule.requirements?`<p class="rule-text">${h(rule.requirements)}</p>`:'<p class="rule-text">Full conditions are unavailable here. A change needs their exact readable text.</p>'}`;
@@ -89,9 +112,10 @@ function reviewCard(p) {
 }
 function inbox() {
   if(!data.requests.length) return '<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p></section>';
-  const p=data.requests.find(p=>p.proposal_id===selected) || data.requests[0];
-  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${data.requests.length}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===p.proposal_id}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div><p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.</p></aside>${reviewCard(p)}</div>`;
+  const waiting=waitingCount();
+  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waiting}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${detail?reviewCard(detail):'<section class="empty"><h2>This request isn’t open.</h2><p>Nothing was approved. Refresh to see what is waiting now.</p></section>'}</div>`;
 }
+const waitingCount = () => data.waiting ?? data.requests.length;
 function rules() {
   if(!data.rules.length) return '<section class="empty"><h2>A clear place to start.</h2><p>No standing rules yet. Your agent can propose one, and you decide exactly what changes.</p></section>';
   return `<div class="collection">${data.rules.map(r=>`<article class="tile"><p class="rule-version">${h(r.id)} · Version ${h(r.version)}</p>${summary(r.review || r.rule)}<p>Changes need a separate, exact approval. A one-time purchase never rewrites this rule.</p></article>`).join('')}</div>`;
@@ -117,21 +141,21 @@ function render(firstEnrollment=false) {
         <div class="actions"><button class="primary" data-action="view" data-view="passkeys">Add a backup passkey</button></div>
       </div></section>`
     : `<section class="intro"><div><p class="eyebrow">Your personal approval space</p><h1>Your call.</h1><p>Your agent can suggest. You decide what happens next.</p></div><div class="trust-note"><span class="trust-icon" aria-hidden="true">⌁</span><span>Every yes is specific.<br>Your passkey keeps it yours.</span></div></section>`;
-  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you <span class="count">${data.requests.length}</span></button>${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():passkeys()}`;
+  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you <span class="count">${waitingCount()}</span></button>${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():passkeys()}`;
   tick();
   if(needsBackup)document.getElementById('backup-warning')?.focus();
 }
-function tick(){if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=data.requests?.find(p=>p.proposal_id===selected);const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(Date.now()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"]'))button.disabled=remaining<=0||busy;}
+function tick(){if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(Date.now()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"]'))button.disabled=remaining<=0||busy;}
 function resetPreview(){
   ringDemo={rings:[{id:'zero',name:'Zero permissions',asset:null,rule:null}],assets:[],rules:[],assignments:[]};
-  session={authenticated:true,enrolled:true};view='inbox';selected='lamp';revokeTarget=null;
+  session={authenticated:true,enrolled:true};view='inbox';selected='lamp';detail=null;revokeTarget=null;
   const expires_at=Math.floor(Date.now()/1000)+300;
   const agent={agent_label:'Your personal agent',client_key:'fictional-preview-agent',expires_at};
   data={display_name:'Your account',policy_revision:4,passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
     {...agent,proposal_id:'lamp',review:{kind:'purchase',title:'The desk lamp you picked.',purchase:{merchant:'amazon.com',currency:'USD',total_minor:'7500',quantity:1,item:'Desk lamp',item_id:'Preview lamp · warm white',category:'home',requirements:'Warm light, dimmable, and the size you chose.',terms:'One purchase. No subscription or paid add-ons.',fulfillment:'Standard delivery to your approved address.'},effect:'Approve this lamp at this total, just once. Your Amazon spending limit stays USD 50.00.'}},
     {...agent,proposal_id:'electronics',review:{kind:'rule_add',title:'Ask before buying electronics.',rule_id:'electronics-confirm',before:null,after:{kind:'require_confirmation',category:'electronics'},effect:'Add this exact rule once. This does not approve a purchase.'}},
     {...agent,proposal_id:'limit',review:{kind:'rule_edit',title:'A little more room for essentials.',rule_id:'amazon-limit',expected_version:1,before:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'},after:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'8000',requirements:'Household essentials matching the item, size and delivery you chose.'},effect:'Change this one limit from USD 50.00 to USD 80.00. Other rules stay in place.'}}
-  ]};render();errorBox.hidden=true;
+  ]};detail=data.requests[0];render();errorBox.hidden=true;
 }
 async function perform(intent) {
   if(previewMode) {
@@ -156,10 +180,10 @@ app.addEventListener('click',event=>{const button=event.target.closest('button[d
   if(action==='ring-examples'){loadRingExamples();render();return;}
   if(action==='ring-freeze'){const a=ringDemo.assignments.find(a=>a.id===button.dataset.id);if(a)a.state='zero';render();toast('Returned this worker to zero permissions in the preview. Started actions need reconciliation.');return;}
   if(action==='view'){view=button.dataset.view;render();[...document.querySelectorAll('[data-view]')].find(b=>b.dataset.view===view)?.focus();return;}
-  if(action==='select'){selected=button.dataset.id;render();document.getElementById('review-title')?.focus({preventScroll:true});return;}
+  if(action==='select'){run(async()=>{selected=button.dataset.id;try{await openSelected();}finally{render();if(detail)document.getElementById('review-title')?.focus({preventScroll:true});else focusRequest(selected);}});return;}
   if(action==='revoke-review'){revokeTarget=button.dataset.id;render();return;}
   if(action==='cancel-revoke'){revokeTarget=null;render();return;}
-  run(async()=>{if(action==='refresh')await refresh();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject')await perform({purpose:action,proposal_id:button.dataset.id});else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
+  run(async()=>{if(action==='refresh')await refresh();else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject')await perform({purpose:action,proposal_id:button.dataset.id});else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
 });
 app.addEventListener('submit',event=>{event.preventDefault();const form=event.target;if(!form.reportValidity())return;const values=new FormData(form);run(async()=>{
   if(form.id.startsWith('native-')){await nativeForm(form.id,values);return;}

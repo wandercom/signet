@@ -265,7 +265,7 @@ class Lifecycle(unittest.TestCase):
         root = self.tree()
         (root / "enroll-open").touch()
         result = self.run_fixture(root, "route", "access", success=False)
-        self.assertIn("https://approve.example.com/api/enroll/begin returned HTTP 405 instead of the Cloudflare Access login redirect.", result.stdout)
+        self.assertIn("https://approve.example.com/api/enroll/begin returned HTTP 415 instead of the Cloudflare Access login redirect.", result.stdout)
         self.assertIn("Require it for the whole hostname.", result.stdout)
         self.assertIn("The invitation expired at deadline", result.stderr)
         self.assertNotIn("login redirect (expected)", result.stdout)

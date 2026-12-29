@@ -200,6 +200,96 @@ fn proposal(conn: &Connection, id: &str) -> Result<Value> {
         json!({"proposal_id":id,"client_key":client,"policy_revision":revision,"expires_at":expires,"action":serde_json::from_str::<Value>(&action)?,"review":serde_json::from_str::<Value>(&review)?,"state":state}),
     )
 }
+/// Requests listed in one page of the owner inbox. At least two per possible
+/// agent, so the first page always holds the newest request of each agent's
+/// external queue and of its other queue.
+const INBOX_PAGE: u64 = 128;
+
+/// One page of the waiting requests as short summaries, how many wait in all, and
+/// where the next page starts (null at the end).
+///
+/// A summary has only what the list shows. The exact text to approve comes from
+/// `OwnerService::request`, one request at a time, so a full inbox never loads
+/// every review.
+///
+/// The first page takes turns between queues: however many requests one agent
+/// files, it cannot push another agent's newest request off that page. The turns
+/// shift as requests come and go, so the pages after it list every waiting
+/// request from the newest down, each starting below the last one read. A
+/// request that ends between two pages then never makes another one skipped.
+/// They repeat what the first page held; the inbox drops those.
+fn waiting_page(
+    conn: &Connection,
+    config: &OwnerConfig,
+    rev: u64,
+    before: Option<i64>,
+) -> Result<Value> {
+    let time = now();
+    let (waiting, newest): (u64, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*),MAX(rowid) FROM owner_proposals
+         WHERE state='pending' AND expires>?1 AND revision=?2",
+        params![time, rev],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut rows: Vec<(i64, String)> = conn
+        .prepare(if before.is_some() {
+            "SELECT rowid,id FROM owner_proposals
+             WHERE state='pending' AND expires>?1 AND revision=?2 AND rowid<?4
+             ORDER BY rowid DESC LIMIT ?3"
+        } else {
+            "SELECT filed,id FROM (
+                 SELECT id, rowid AS filed, ROW_NUMBER() OVER (
+                     PARTITION BY client, json_extract(action,'$.kind')='external'
+                     ORDER BY rowid DESC) AS turn
+                 FROM owner_proposals WHERE state='pending' AND expires>?1 AND revision=?2)
+             WHERE ?4 IS NULL ORDER BY turn, filed DESC LIMIT ?3"
+        })?
+        .query_map(params![time, rev, INBOX_PAGE + 1, before], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let more = rows.len() as u64 > INBOX_PAGE;
+    rows.truncate(INBOX_PAGE as usize);
+    let next = match before {
+        _ if !more => None,
+        Some(_) => rows.last().map(|(filed, _)| *filed),
+        None => newest.map(|filed| filed + 1),
+    };
+    let requests = rows
+        .iter()
+        .map(|(_, id)| Ok(inbox_summary(&labeled(proposal(conn, id)?, config))))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({"waiting":waiting,"requests":requests,"next":next}))
+}
+/// Add the owner's name for the agent and drop the machine-readable action.
+fn labeled(mut request: Value, config: &OwnerConfig) -> Value {
+    let label = request["client_key"]
+        .as_str()
+        .and_then(|client| config.agent_labels.get(client))
+        .map_or("Connected agent", String::as_str);
+    request["agent_label"] = json!(label);
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("action");
+    }
+    request
+}
+/// The bounded part of a request that the inbox list shows.
+fn inbox_summary(request: &Value) -> Value {
+    let full = &request["review"];
+    let mut review = json!({"kind":full["kind"],"title":full["title"]});
+    match full["kind"].as_str() {
+        Some("external") => review["request_digest"] = full["request_digest"].clone(),
+        Some("purchase") => {
+            review["purchase"] = json!({"currency":full["purchase"]["currency"],"total_minor":full["purchase"]["total_minor"]});
+        }
+        _ if full["after"]["kind"] == "require_confirmation" => {
+            review["after"] =
+                json!({"kind":"require_confirmation","category":full["after"]["category"]});
+        }
+        _ => {}
+    }
+    json!({"proposal_id":request["proposal_id"],"client_key":request["client_key"],"agent_label":request["agent_label"],"expires_at":request["expires_at"],"review":review})
+}
 fn proposal_digest(value: &Value) -> String {
     hex::encode(Sha256::digest(value.to_string().as_bytes()))
 }
@@ -821,6 +911,30 @@ impl OwnerService {
             Ok(value)
         }
     }
+    /// The next page of the inbox list, from the `next` of the page before it.
+    pub fn requests(&mut self, sid: &str, csrf: &str, before: i64) -> Result<Value> {
+        self.check_session(sid, csrf, true)?;
+        let tx = self
+            .authority
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let rev = revision(&tx)?;
+        let mut page = waiting_page(&tx, &self.config, rev, Some(before))?;
+        tx.commit()?;
+        page["policy_revision"] = json!(rev);
+        Ok(page)
+    }
+    /// One waiting request with its complete review, for the owner to decide.
+    pub fn request(&mut self, sid: &str, csrf: &str, proposal_id: &str) -> Result<Value> {
+        self.check_session(sid, csrf, true)?;
+        let tx = self
+            .authority
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let request = live_proposal(&tx, proposal_id, revision(&tx)?, now())?;
+        tx.commit()?;
+        Ok(labeled(request, &self.config))
+    }
     pub fn dashboard(&mut self, sid: &str, csrf: &str) -> Result<Value> {
         self.check_session(sid, csrf, true)?;
         let tx = self
@@ -828,24 +942,7 @@ impl OwnerService {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let rev = revision(&tx)?;
-        // Every waiting request is listed. Admission already limits how many each
-        // client can have waiting, so a cap here would only let one client's
-        // requests push another request out of the owner's sight.
-        let ids=tx.prepare("SELECT id FROM owner_proposals WHERE state='pending' AND expires>?1 AND revision=?2 ORDER BY rowid DESC")?
-            .query_map(params![now(),rev],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
-        let mut requests = Vec::new();
-        for id in ids {
-            let mut p = proposal(&tx, &id)?;
-            let client = p["client_key"].as_str().unwrap_or_default();
-            p["agent_label"] = json!(self
-                .config
-                .agent_labels
-                .get(client)
-                .map(String::as_str)
-                .unwrap_or("Connected agent"));
-            p.as_object_mut().unwrap().remove("action");
-            requests.push(p);
-        }
+        let page = waiting_page(&tx, &self.config, rev, None)?;
         let credentials=tx.prepare("SELECT id,label,created,last_used FROM owner_credentials WHERE revoked=0 ORDER BY created,id")?.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"created_at":r.get::<_,i64>(2)?,"last_used":r.get::<_,Option<i64>>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let rules = tx
             .prepare("SELECT id,version,body FROM rules WHERE body IS NOT NULL ORDER BY id")?
@@ -874,7 +971,7 @@ impl OwnerService {
             .collect::<Result<Vec<_>>>()?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"requests":requests,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

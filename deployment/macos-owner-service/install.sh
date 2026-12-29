@@ -361,7 +361,9 @@ check_route() {
     # Disable curlrc, proxies and redirects. Never print remote content or URLs.
     # Fail safe: only a confirmed Access login gate releases the invitation.
     # Check the owner page and an enrollment endpoint, because an Access policy
-    # can cover one path of a hostname and not another.
+    # can cover one path of a hostname and not another. Ask each the way the
+    # page does: read the page, and send enrollment a POST. That POST is empty,
+    # so it holds no invitation and the service refuses it before enrollment.
     local page reason remaining pause
     while :; do
         reason=
@@ -393,10 +395,11 @@ check_route() {
 
 # Set reason (check_route's) when the page at $1 is not confirmed to be behind Access.
 check_page() {
-    local page=$1 limit=$2 response info status location result=0
+    local page=$1 limit=$2 method=() response info status location result=0
     local login='^https://[a-zA-Z0-9.-]+[.]cloudflareaccess[.]com/cdn-cgi/access/login/'
+    [[ $page == "https://$host/" ]] || method=(--data '')
     response=$(curl -q --noproxy '*' --silent --max-time "$limit" --max-filesize "$route_max_bytes" \
-        --max-redirs 0 --write-out '\n%{http_code}|%{redirect_url}' "$page") || result=$?
+        ${method[@]+"${method[@]}"} --max-redirs 0 --write-out '\n%{http_code}|%{redirect_url}' "$page") || result=$?
     if (( result == 0 )); then
         info=${response##*$'\n'}
         status=${info%%|*}

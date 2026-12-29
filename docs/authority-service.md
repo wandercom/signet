@@ -184,12 +184,15 @@ changes ignore this field and retain their existing expiry limits. Each
 client may have at most 32 pending external proposals at the current policy
 revision, counted separately from its at most 32 pending purchases and rule
 changes, so a full external queue never blocks the other kinds. The owner
-inbox lists every waiting request, so no agent can push another request out
-of sight. The list carries each request's full text, so it grows with the
-number of registered agents: about 1.3 MB for one agent at every limit. The
-agent CLI signs a 120-second transport request regardless of the inbox wait.
-The owner challenge and signed decision each retain their 120-second limit
-and cannot outlive the proposal.
+inbox counts every waiting request and lists short summaries 128 at a time;
+**Show more** loads the next ones. The first page takes turns between queues,
+so it always has the newest request in each agent's external queue and in its
+other queue, whatever other agents file. The pages after it go through every
+request that was waiting when the inbox was opened, from the newest down.
+**Refresh** shows newer ones. The inbox loads the complete review of one
+request when the owner selects it. The agent CLI signs a 120-second transport
+request regardless of the inbox wait. The owner challenge and signed decision
+each retain their 120-second limit and cannot outlive the proposal.
 
 The existing proposal challenge binds the client, action, review, expiry and
 policy revision. Only the proposing agent can poll `approval_status`. The raw

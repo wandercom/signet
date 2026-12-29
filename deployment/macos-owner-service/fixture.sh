@@ -61,6 +61,10 @@ curl() {
     fi
     [[ $1 == -q && "$*" == *"--max-redirs 0"* &&
        "$*" != *"--location"* && "$*" != *"-L"* && "$*" != *"$invitation"* ]] || return 9
+    # Enrollment is asked with an empty POST, the page with a GET.
+    if [[ $page == "https://approve.example.com/" ]]; then [[ "$*" != *"--data"* ]] || return 9
+    else [[ "$*" == *" --data  --"* ]] || return 9
+    fi
     # No public check may outlast the invitation.
     while (( $# > 1 )); do
         if [[ $1 == --max-time ]]; then limit=$2; fi
@@ -72,7 +76,7 @@ curl() {
     # The enrollment endpoint is gated like the page unless "enroll-open" is set.
     if [[ $page != "https://approve.example.com/" ]]; then
         [[ $page == "https://approve.example.com/api/enroll/begin" ]] || return 9
-        if [[ -f $root/enroll-open ]]; then echo '405|'
+        if [[ -f $root/enroll-open ]]; then echo '415|'
         else echo '302|https://team.cloudflareaccess.com/cdn-cgi/access/login/approve.example.com'
         fi
         return

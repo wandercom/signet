@@ -363,7 +363,19 @@ impl Browser {
         reply.body["requests"]
             .as_array()
             .expect("the inbox lists requests")
-            .clone()
+            .iter()
+            .map(|summary| {
+                assert!(
+                    summary["review"].get("document").is_none(),
+                    "the list holds summaries, not full texts"
+                );
+                // The page opens a request to show its complete review.
+                let id = &summary["proposal_id"];
+                let opened = self.post("/api/request", json!({"proposal_id": id}));
+                assert!(opened.ok, "a listed request opens: {}", opened.body);
+                opened.body
+            })
+            .collect()
     }
 
     /// Starts a passkey ceremony for `intent` and returns the server's

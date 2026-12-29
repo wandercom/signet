@@ -13,6 +13,8 @@ pub(crate) fn schema(connection: &Connection) -> Result<()> {
         id TEXT PRIMARY KEY, client TEXT NOT NULL, revision INTEGER NOT NULL,
         expires INTEGER NOT NULL, action TEXT NOT NULL, review TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'pending', grant_id TEXT);
+        CREATE INDEX IF NOT EXISTS owner_proposals_waiting
+            ON owner_proposals(state,revision,expires,client);
         CREATE TABLE IF NOT EXISTS external_approvals (
             proposal_id TEXT PRIMARY KEY REFERENCES owner_proposals(id), signed TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS owner_documents(digest TEXT PRIMARY KEY,body TEXT NOT NULL);",

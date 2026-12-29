@@ -890,6 +890,21 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
     )
     .await;
     assert_eq!(status, 200);
+    let open = json!({"proposal_id":proposal["proposal_id"]});
+    for (path, body, field) in [
+        ("/api/requests", json!({"before":1}), "requests"),
+        ("/api/request", open, "review"),
+    ] {
+        let (status, _, reply) = http_request(&app, "POST", path, &h, body.clone()).await;
+        assert_eq!(status, 200);
+        assert!(!reply[field].is_null());
+        // Without the CSRF token, the cookie, or our origin, nothing is shown.
+        for kept in [&h[..2], &[h[0], h[2]], &h[1..]] {
+            let (status, _, reply) = http_request(&app, "POST", path, kept, body.clone()).await;
+            assert!(status.is_client_error(), "{path} answered {status}");
+            assert!(reply[field].is_null());
+        }
+    }
     let (_, _, start) = http_request(
         &app,
         "POST",
@@ -916,6 +931,20 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
     assert_eq!(finished["state"], "committed");
     let (_, _, dashboard) = http_request(&app, "POST", "/api/dashboard", &h, json!({})).await;
     assert_eq!(dashboard["rules"].as_array().unwrap().len(), 1);
+}
+/// The macOS installer sends this empty POST to see whether the login gate covers
+/// enrollment. When the gate is missing, the service must refuse it unread.
+#[tokio::test]
+async fn an_empty_enrollment_post_is_refused_before_enrollment() {
+    use tower::ServiceExt;
+    let request = axum::http::Request::post("/api/enroll/begin")
+        .header("host", "owner.signet.test")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("content-length", "0")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let app = http::router(Fixture::new().service);
+    assert_eq!(app.oneshot(request).await.unwrap().status(), 415);
 }
 #[tokio::test]
 async fn http_transport_rejects_untrusted_origins_and_mcp_never_infers_approval() {
@@ -1244,16 +1273,155 @@ fn no_agent_can_push_another_request_out_of_the_owner_inbox() {
         f.external();
     }
     let dashboard = f.service.dashboard(&f.sid, &f.csrf).unwrap();
-    let shown: Vec<_> = dashboard["requests"]
-        .as_array()
-        .unwrap()
+    let ids = |page: &Value| -> Vec<Value> {
+        let requests = page["requests"].as_array().unwrap();
+        requests.iter().map(|r| r["proposal_id"].clone()).collect()
+    };
+    let shown = ids(&dashboard);
+    // Two agents have four queues, and the newest of each one comes first.
+    let first: Vec<_> = dashboard["requests"].as_array().unwrap()[..4]
         .iter()
-        .map(|request| request["proposal_id"].clone())
+        .map(|r| (r["client_key"].clone(), r["review"]["kind"] == "external"))
         .collect();
+    assert_eq!(
+        first.iter().collect::<std::collections::HashSet<_>>().len(),
+        4
+    );
+    let total = quiet.len() + 64 + 31;
+    assert_eq!(dashboard["waiting"], total);
+    assert!(dashboard["next"].is_null());
     for id in &quiet {
         assert!(shown.contains(id), "a waiting request is hidden");
     }
-    assert_eq!(shown.len(), quiet.len() + 64 + 31);
+    assert_eq!(shown.len(), total);
+}
+
+#[test]
+fn a_full_inbox_opens_with_one_page_of_short_summaries() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    f.authenticate(&mut auth, OwnerIntent::Login);
+    let newest = f.external();
+    // Copy it with the longest accepted text for every agent at every limit.
+    f.service
+        .authority
+        .connection
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4095)
+             INSERT INTO owner_proposals(id,client,revision,expires,action,review)
+             SELECT printf('%064x',i),printf('%064x',i%64),revision,expires,action,
+                    json_set(review,'$.document',replace(hex(zeroblob(4096)),'0','x'))
+             FROM owner_proposals,n WHERE id=?1",
+            [&newest],
+        )
+        .unwrap();
+    let dashboard = f.service.dashboard(&f.sid, &f.csrf).unwrap();
+    assert_eq!(dashboard["waiting"], 4096);
+    let requests = dashboard["requests"].as_array().unwrap();
+    assert_eq!(requests.len() as u64, INBOX_PAGE);
+    let agents: std::collections::HashSet<_> = requests.iter().map(|r| &r["client_key"]).collect();
+    assert_eq!(agents.len(), 65, "every agent is on the first page");
+    assert!(dashboard.to_string().len() < 100_000);
+    assert!(!dashboard.to_string().contains("<literal>"));
+
+    // An expired request and one from an older policy are never listed.
+    for (dead, change) in [("expires", "expires=0"), ("policy", "revision=revision-1")] {
+        let connection = &f.service.authority.connection;
+        connection
+            .execute(
+                "INSERT INTO owner_proposals(id,client,revision,expires,action,review)
+                 SELECT ?1,client,revision,expires,action,review FROM owner_proposals WHERE id=?2",
+                [dead, &newest],
+            )
+            .unwrap();
+        connection
+            .execute(
+                &format!("UPDATE owner_proposals SET {change} WHERE id=?1"),
+                [dead],
+            )
+            .unwrap();
+    }
+    let page = f.service.requests(&f.sid, &f.csrf, i64::MAX).unwrap();
+    assert_eq!(page["waiting"], 4096);
+    assert!(!page.to_string().contains("\"expires\""));
+    assert!(!page.to_string().contains("\"policy\""));
+
+    // Read on while the queue changes: after every page, a request already
+    // listed ends. Every request that still waits must turn up.
+    let id_of = |r: &Value| r["proposal_id"].as_str().unwrap().to_owned();
+    let mut shown: std::collections::HashSet<_> = requests.iter().map(id_of).collect();
+    let mut ended = std::collections::HashSet::new();
+    let mut next = dashboard["next"].clone();
+    let mut pages = 0;
+    while let Some(before) = next.as_i64() {
+        let gone = shown
+            .iter()
+            .find(|id| !ended.contains(*id))
+            .unwrap()
+            .clone();
+        f.service
+            .authority
+            .connection
+            .execute(
+                "UPDATE owner_proposals SET state='rejected' WHERE id=?1",
+                [&gone],
+            )
+            .unwrap();
+        ended.insert(gone);
+        let page = f.service.requests(&f.sid, &f.csrf, before).unwrap();
+        assert_eq!(page["waiting"], 4096 - ended.len());
+        assert!(page.to_string().len() < 100_000);
+        shown.extend(page["requests"].as_array().unwrap().iter().map(id_of));
+        next = page["next"].clone();
+        pages += 1;
+        assert!(pages <= 32, "paging must end");
+    }
+    assert_eq!(shown.len(), 4096, "a waiting request was skipped");
+}
+
+#[test]
+fn only_the_signed_in_owner_opens_one_waiting_request_in_full() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    f.authenticate(&mut auth, OwnerIntent::Login);
+    let external = f.external();
+    let rule = f.rule()["proposal_id"].as_str().unwrap().to_owned();
+    let (sid, csrf) = (f.sid.clone(), f.csrf.clone());
+    let (visitor, session) = f.service.session(None).unwrap();
+    let visitor_csrf = session["csrf"].as_str().unwrap().to_owned();
+    for (sid, csrf) in [(&visitor, &visitor_csrf), (&sid, &visitor_csrf)] {
+        assert!(f.service.request(sid, csrf, &external).is_err());
+        assert!(f.service.requests(sid, csrf, 1).is_err());
+    }
+    let opened = f.service.request(&sid, &csrf, &external).unwrap();
+    assert_eq!(
+        opened["review"]["document"],
+        "Review this action\n<literal> & terms"
+    );
+    assert_eq!(opened["agent_label"], "Personal agent");
+    assert!(opened.get("action").is_none());
+    // The ceremony shows the same review the owner opened.
+    let start = f.begin(OwnerIntent::Approve {
+        proposal_id: external.clone(),
+    });
+    assert_eq!(start["review"], opened["review"]);
+    assert!(f.service.request(&sid, &csrf, &id()).is_err());
+    f.authenticate(
+        &mut auth,
+        OwnerIntent::Reject {
+            proposal_id: external.clone(),
+        },
+    );
+    assert!(f.service.request(&sid, &csrf, &external).is_err());
+    f.authenticate(
+        &mut auth,
+        OwnerIntent::Approve {
+            proposal_id: rule.clone(),
+        },
+    );
+    assert!(f.service.request(&sid, &csrf, &rule).is_err());
 }
 
 #[test]

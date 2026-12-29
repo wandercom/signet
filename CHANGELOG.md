@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision that the executing system verifies offline and must use only once.
   External proposals can wait 60 seconds to 24 hours and have their own pending
   limit of 32 per agent, separate from purchases and rule changes. The owner
-  inbox lists every waiting request instead of the newest 32.
+  inbox counts and reaches every waiting request instead of only the newest 32.
+  It lists short summaries a page at a time, takes turns between agents, and
+  loads the full text of the request the owner selects.
 - New commands: `owner-bootstrap`, `agent-propose-external`,
   `agent-approval-status` (with `--audit` for retrieving a stored approval that
   is not usable for execution) and `external-verify`. Their errors are JSON.
