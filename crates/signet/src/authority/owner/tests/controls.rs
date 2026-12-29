@@ -45,6 +45,9 @@ impl Inbox {
     fn dashboard(&mut self) -> Value {
         self.f.service.dashboard(&self.f.sid, &self.f.csrf).unwrap()
     }
+    fn list(&mut self) -> String {
+        self.dashboard()["list"].as_str().unwrap().into()
+    }
     fn listed(&mut self) -> Vec<String> {
         let mut ids: Vec<String> = self.dashboard()["requests"]
             .as_array()
@@ -315,6 +318,7 @@ fn declining_everything_never_reaches_a_request_the_owner_did_not_see() {
         let begin = i.begin(OwnerIntent::RejectWaiting {
             client_key,
             through: through.as_i64().unwrap(),
+            list: dashboard["list"].as_str().unwrap().into(),
         });
         assert_eq!(begin["review"]["requests"], if one_agent { 1 } else { 2 });
         let during_the_check = i.external();
@@ -342,10 +346,21 @@ fn declining_everything_never_reaches_a_request_the_owner_did_not_see() {
         seconds: 3600,
     })
     .unwrap();
+    let list = i.list();
     let everything = |client_key| OwnerIntent::RejectWaiting {
         client_key,
         through: i64::MAX,
+        list: list.clone(),
     };
+    // What a mute hides can't be opened from a list that still shows it either.
+    let mut open = |id: &String| {
+        let Fixture {
+            service, sid, csrf, ..
+        } = &mut i.f;
+        service.request(sid, csrf, id)
+    };
+    open(&shown).unwrap();
+    refused(open(&hidden), NOT_WAITING);
     assert_eq!(i.confirm(everything(None))["declined"], 1);
     assert_eq!(i.state(&hidden), "pending");
     assert_eq!(i.dashboard()["agents"][1]["waiting"], 1);
@@ -421,6 +436,152 @@ fn a_decline_can_be_undone_only_until_the_agent_gets_it() {
 }
 
 #[test]
+fn declining_everything_never_reaches_a_request_that_came_back_to_the_list() {
+    let comes_back: [fn(&mut Inbox, String); 4] = [
+        // An undo in another tab.
+        |i, batch| {
+            i.control(OwnerControl::UndoDecline { batch }).unwrap();
+        },
+        // A mute that ends by itself.
+        |i, _| i.sql("UPDATE queue_agents SET muted_until=1"),
+        // The same, while another mute begins.
+        |i, _| {
+            i.sql("UPDATE queue_agents SET muted_until=1");
+            let client_key = public(&i.f.executor);
+            let agents = &mut i.f.service.authority.config.agent_keys;
+            agents.push(client_key.clone());
+            let nobody = OwnerControl::MuteAgent {
+                client_key,
+                seconds: 60,
+            };
+            i.control(nobody).unwrap();
+        },
+        // A mute that the owner ends in another tab.
+        |i, _| {
+            let client_key = public(&i.other);
+            i.confirm(OwnerIntent::UnmuteAgent { client_key });
+        },
+    ];
+    for comes_back in comes_back {
+        let mut i = Inbox::new();
+        let seen = i.external();
+        let declined = i.external();
+        let batch = i.confirm(OwnerIntent::Reject {
+            proposal_id: declined,
+        })["batch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        i.swap();
+        i.external();
+        let client_key = i.agent_key();
+        i.swap();
+        i.control(OwnerControl::MuteAgent {
+            client_key,
+            seconds: 60,
+        })
+        .unwrap();
+        assert_eq!(i.listed(), [seen]);
+        let everything = |list| OwnerIntent::RejectWaiting {
+            client_key: None,
+            through: i64::MAX,
+            list,
+        };
+        let before = i.list();
+        let more = {
+            let Fixture {
+                service, sid, csrf, ..
+            } = &mut i.f;
+            service.requests(sid, csrf, i64::MAX).unwrap()
+        };
+        assert_eq!(more["list"], json!(before));
+        let page = everything(before.clone());
+        // A new request doesn't change the name: `through` already leaves it out.
+        i.external();
+        assert_eq!(i.list(), before);
+        comes_back(&mut i, batch);
+        let listed = i.listed();
+        assert_eq!(listed.len(), 3);
+        for id in &listed {
+            let Fixture {
+                service, sid, csrf, ..
+            } = &mut i.f;
+            service.request(sid, csrf, id).unwrap();
+        }
+        let begin = {
+            let Fixture {
+                service, sid, csrf, ..
+            } = &mut i.f;
+            service.begin_authentication(sid, csrf, page)
+        };
+        refused(begin, "your list changed");
+        let list = i.list();
+        assert_eq!(i.confirm(everything(list))["declined"], 3);
+    }
+}
+
+#[test]
+fn an_undo_never_puts_a_queue_above_its_limit() {
+    let mut i = Inbox::new();
+    let last = (0..32).map(|_| i.external()).last().unwrap();
+    let done = i.confirm(OwnerIntent::Reject { proposal_id: last });
+    let another = || {
+        let text = id();
+        Command::ProposeApproval {
+            action: ApprovedAction::External {
+                issuer: "local-agent".into(),
+                request_digest: hash(&text),
+                document: hash(&text),
+            },
+            documents: BTreeMap::from([(hash(&text), text)]),
+            valid_for: None,
+        }
+    };
+    // The declined one can still come back, so its place isn't free yet.
+    refused(i.send(another()), "pending proposal limit");
+    i.control(OwnerControl::UndoDecline {
+        batch: done["batch"].as_str().unwrap().into(),
+    })
+    .unwrap();
+    assert_eq!(i.listed().len(), 32);
+    let list = i.list();
+    i.confirm(OwnerIntent::RejectWaiting {
+        client_key: None,
+        through: i64::MAX,
+        list,
+    });
+    refused(i.send(another()), "pending proposal limit");
+    i.undo_ended();
+    i.send(another()).unwrap();
+}
+
+#[test]
+fn a_block_declines_only_what_still_waits() {
+    let mut i = Inbox::new();
+    let (superseded, expired) = (i.external(), i.external());
+    i.sql(&format!(
+        "UPDATE owner_proposals SET revision=revision-1 WHERE id='{superseded}'"
+    ));
+    i.sql(&format!(
+        "UPDATE owner_proposals SET expires=1 WHERE id='{expired}'"
+    ));
+    let waiting = i.external();
+    let client_key = i.agent_key();
+    let block = OwnerControl::BlockAgent {
+        client_key: client_key.clone(),
+    };
+    assert_eq!(i.control(block).unwrap()["declined"], 1);
+    i.confirm(OwnerIntent::UnblockAgent { client_key });
+    for (id, state) in [
+        (superseded, "expired"),
+        (expired, "expired"),
+        (waiting, "rejected"),
+    ] {
+        assert_eq!(i.state(&id), state);
+    }
+}
+
+#[test]
 fn the_controls_need_a_signed_in_owner_and_a_registered_agent() {
     let mut i = Inbox::new();
     i.external();
@@ -461,6 +622,7 @@ fn the_controls_need_a_signed_in_owner_and_a_registered_agent() {
         OwnerIntent::RejectWaiting {
             client_key: Some(stranger.clone()),
             through: i64::MAX,
+            list: i.list(),
         },
         OwnerIntent::UnmuteAgent {
             client_key: stranger.clone(),

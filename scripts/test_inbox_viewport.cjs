@@ -76,6 +76,11 @@ async function drive() {
       check(Boolean(button?.offsetHeight) === !['resume', 'undo'].includes(action), at(`the ${action} button`));
     }
     check(fits(), at('the agents fit the width'));
+    // Another device's font can be wider.
+    const wider = page().createElement('style');
+    wider.textContent = '.tile button { letter-spacing: .1em; }';
+    page().head.append(wider);
+    check(fits(), at('the agents fit the width in a wider font'));
     results.push(name);
   }
 

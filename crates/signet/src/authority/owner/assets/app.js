@@ -6,6 +6,9 @@ const notice = document.getElementById('notice');
 let session = {}, data = {}, view = 'inbox', selected = null, detail = null, opening = false, ended = false, busy = false, revokeTarget = null;
 let picked = new Set(), blockTarget = null; // Requests picked to decline together, and the agent about to be blocked.
 let noticeTimer;
+// How far this device's clock is ahead of the service's, which decides when things end.
+let ahead = 0;
+const serviceTime = () => Date.now()-ahead;
 let nativeChallenge=null;
 // An unconfirmed sign-out hides everything here, in this browser's other tabs and after a
 // reload, until the owner signs out again or asks to see it.
@@ -88,7 +91,7 @@ async function refresh({firstEnrollment=false}={}) {
       session=await api('/api/session');
       // Signed out, so nothing is left to hide, unless another tab hid it while this one asked.
       if(!session.authenticated) {if(hidden()===before) hide(false);}
-      else if(!hidden()) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}
+      else if(!hidden()) {data=await api('/api/dashboard',{});if(data.time)ahead=Date.now()-data.time*1000;if(data.native_rings&&view==='inbox')view='rings';}
     } catch(error) {
       opening=false;
       if(session.authenticated) render(); else app.innerHTML=notLoaded;
@@ -98,6 +101,7 @@ async function refresh({firstEnrollment=false}={}) {
     if(session.authenticated && !data.requests) {render(); return;}
   }
   if(!session.authenticated) {render(); return;}
+  if(previewMode) data.agents[0].waiting=data.requests.length+data.muted.length;
   const kept=selected, first=()=>data.requests[0]?.proposal_id || null;
   const listed=()=>data.requests.some(p=>p.proposal_id===selected);
   if(!selected || (previewMode && !listed())) selected=first();
@@ -108,7 +112,7 @@ async function refresh({firstEnrollment=false}={}) {
       if(!error.gone) throw error;
       if(listed()) {data.requests=data.requests.filter(p=>p.proposal_id!==selected); data.waiting--;}
       selected=first();
-      if(kept) toast('The request you had open no longer waits.');
+      if(kept) toast('The request you had open is no longer in your list.');
       await openSelected();
     }
     // It can wait further down than the first page.
@@ -175,7 +179,7 @@ async function showMore() {
   let added=[];
   while(data.next && !added.length) {
     const page=await api('/api/requests',{before:data.next});
-    if(page.policy_revision!==data.policy_revision) return refresh();
+    if(page.policy_revision!==data.policy_revision || page.list!==data.list) return refresh();
     added=page.requests.filter(p=>!known.has(p.proposal_id));
     data.requests.push(...added); data.waiting=page.waiting; data.newest=page.newest; data.next=page.next;
   }
@@ -232,7 +236,9 @@ function inbox() {
 // What the owner set for each agent. Stopping, muting and blocking take effect at once.
 // Undoing them asks for a passkey.
 const isMuted = agent => Boolean(agent.muted_until);
-const mutedCount = () => (data.agents||[]).filter(isMuted).reduce((sum,agent)=>sum+agent.waiting,0);
+// With native rings, the service sends the agents' names instead, and has no request queue.
+const agentList = () => Array.isArray(data.agents) ? data.agents : [];
+const mutedCount = () => agentList().filter(isMuted).reduce((sum,agent)=>sum+agent.waiting,0);
 function agentTile(agent) {
   const id=h(agent.client_key), button=(action,text,kind='secondary',extra='')=>`<button type="button" class="${kind}" data-action="${action}" data-id="${id}" ${extra}>${text}</button>`;
   const state=agent.blocked ? 'Blocked. Everything it sends is refused.'
@@ -246,7 +252,7 @@ function agentTile(agent) {
 }
 function agents() {
   const stop=data.stopped ? '' : '<section class="tile stop-tile"><h3>Too much at once?</h3><p>Stop every agent from asking. What already waits stays in your list until you answer or it expires. Your standing rules keep working. To stop those for one agent, block it.</p><div class="actions"><button type="button" class="primary" data-action="stop">Stop new requests</button></div></section>';
-  return `${stop}<div class="collection">${data.agents.map(agentTile).join('')}</div><p class="queue-note">Each agent is the holder of one registered key. Anything that can use that key counts as the same agent.</p>`;
+  return `${stop}<div class="collection">${agentList().map(agentTile).join('')}</div><p class="queue-note">Each agent is the holder of one registered key. Anything that can use that key counts as the same agent.</p>`;
 }
 // These stay at the top of every view for as long as they are true.
 function standing() {
@@ -285,19 +291,19 @@ function render(firstEnrollment=false) {
         <div class="actions"><button class="primary" data-action="view" data-view="passkeys">Add a backup passkey</button></div>
       </div></section>`
     : `<section class="intro"><div><p class="eyebrow">Your personal approval space</p><h1>Your call.</h1><p>Your agent can suggest. You decide what happens next.</p></div><div class="trust-note"><span class="trust-icon" aria-hidden="true">⌁</span><span>Every yes is specific.<br>Your passkey keeps it yours.</span></div></section>`;
-  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you${data.requests?` <span class="count">${waitingCount()}</span>`:''}</button>${data.agents?`<button data-action="view" data-view="agents" aria-pressed="${view==='agents'}">Agents</button>`:''}${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${data.requests?standing():''}${!data.requests?(opening?loading:notLoaded):view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():view==='agents'&&data.agents?agents():passkeys()}`;
+  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you${data.requests?` <span class="count">${waitingCount()}</span>`:''}</button>${agentList().length?`<button data-action="view" data-view="agents" aria-pressed="${view==='agents'}">Agents</button>`:''}${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${data.requests?standing():''}${!data.requests?(opening?loading:notLoaded):view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():view==='agents'&&agentList().length?agents():passkeys()}`;
   tick();
   if(needsBackup)document.getElementById('backup-warning')?.focus();
 }
-function tick(){dropLateUndo();if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(Date.now()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"]'))button.disabled=remaining<=0||busy;}
+function tick(){dropLateUndo();if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(serviceTime()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"]'))button.disabled=remaining<=0||busy;}
 // An undo that ran out goes away by itself.
-function dropLateUndo() {for(const row of document.querySelectorAll('[data-undo-until]')) row.hidden=Number(row.dataset.undoUntil)*1000<=Date.now();}
+function dropLateUndo() {for(const row of document.querySelectorAll('[data-undo-until]')) row.hidden=Number(row.dataset.undoUntil)*1000<=serviceTime();}
 function resetPreview(){
   ringDemo={rings:[{id:'zero',name:'Zero permissions',asset:null,rule:null}],assets:[],rules:[],assignments:[]};
   session={authenticated:true,enrolled:true};view='inbox';selected='lamp';detail=null;revokeTarget=null;
   const expires_at=Math.floor(Date.now()/1000)+300;
   const agent={agent_label:'Your personal agent',client_key:'fictional-preview-agent',expires_at};
-  picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
+  picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],muted:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
     {...agent,proposal_id:'lamp',review:{kind:'purchase',title:'The desk lamp you picked.',purchase:{merchant:'amazon.com',currency:'USD',total_minor:'7500',quantity:1,item:'Desk lamp',item_id:'Preview lamp · warm white',category:'home',requirements:'Warm light, dimmable, and the size you chose.',terms:'One purchase. No subscription or paid add-ons.',fulfillment:'Standard delivery to your approved address.'},effect:'Approve this lamp at this total, just once. Your Amazon spending limit stays USD 50.00.'}},
     {...agent,proposal_id:'electronics',review:{kind:'rule_add',title:'Ask before buying electronics.',rule_id:'electronics-confirm',before:null,after:{kind:'require_confirmation',category:'electronics'},effect:'Add this exact rule once. This does not approve a purchase.'}},
     {...agent,proposal_id:'limit',review:{kind:'rule_edit',title:'A little more room for essentials.',rule_id:'amazon-limit',expected_version:1,before:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'},after:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'8000',requirements:'Household essentials matching the item, size and delivery you chose.'},effect:'Change this one limit from USD 50.00 to USD 80.00. Other rules stay in place.'}}
@@ -313,8 +319,8 @@ async function perform(intent) {
         data.rules.push({id:p.review.rule_id,version:(p.review.expected_version||0)+1,rule:p.review.after});data.requests=[];
         toast('Rule changed in the preview. Other pending requests need a fresh review.');
       }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased.');}
-    }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});data.requests=[];toast('Backup shown in the preview. No real credential was created.');}
-    else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
+    }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});data.requests=[];data.muted=[];toast('Backup shown in the preview. No real credential was created.');}
+    else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];data.muted=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
     else changeAgents(intent);
   }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose.startsWith('reject'))selected=null;toast(agentNews(result)||(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.'));}
   await refresh();
@@ -328,7 +334,13 @@ function agentNews(result) {
 // Takes something away from an agent, or puts declined requests back. No passkey step.
 async function control(change) {
   if(previewMode) changeAgents(change);
-  else {const result=await act(()=>finish('/api/control',change)); if(change.control==='block_agent') selected=null; toast(agentNews(result));}
+  else {
+    // A mute or a block takes the open request off the list if this agent sent it.
+    const theirs=detail && detail.client_key===change.client_key;
+    const result=await act(()=>finish('/api/control',change));
+    if(theirs) selected=null;
+    toast(agentNews(result));
+  }
   await refresh();
 }
 function changeAgents(change) {
@@ -336,19 +348,21 @@ function changeAgents(change) {
   if(what.startsWith('reject_') || what==='block_agent') {
     const gone=p=>what!=='reject_selected' || change.proposal_ids.includes(p.proposal_id);
     data.requests=data.requests.filter(p=>!gone(p));
+    // Only the agent's own button and a block reach the requests that a mute hides.
+    if(change.client_key) data.muted=[];
   }
   if(what==='stop_requests' || what==='resume_requests') data.stopped=what==='stop_requests';
   if(what==='block_agent' || what==='unblock_agent') agent.blocked=what==='block_agent';
-  if(what==='mute_agent') agent.muted_until=Math.floor(Date.now()/1000)+change.seconds;
-  if(what==='unmute_agent') agent.muted_until=null;
-  agent.waiting=data.requests.length; blockTarget=null;
+  if(what==='mute_agent') {agent.muted_until=Math.floor(Date.now()/1000)+change.seconds;data.muted=data.requests;data.requests=[];}
+  if(what==='unmute_agent') {agent.muted_until=null;data.requests=data.muted;data.muted=[];}
+  blockTarget=null;
   toast('Changed in the preview only.');
 }
 // Each button here does one thing to one agent, to the picked requests or to all of them.
 const agentActions = {
   'reject-picked': ()=>perform({purpose:'reject_selected',proposal_ids:[...picked]}),
-  'reject-all': ()=>perform({purpose:'reject_waiting',client_key:null,through:data.newest}),
-  'reject-agent': id=>perform({purpose:'reject_waiting',client_key:id,through:data.agents.find(a=>a.client_key===id).newest}),
+  'reject-all': ()=>perform({purpose:'reject_waiting',client_key:null,through:data.newest,list:data.list}),
+  'reject-agent': id=>perform({purpose:'reject_waiting',client_key:id,through:data.agents.find(a=>a.client_key===id).newest,list:data.list}),
   stop: ()=>control({control:'stop_requests'}),
   resume: ()=>perform({purpose:'resume_requests'}),
   mute: (id,button)=>control({control:'mute_agent',client_key:id,seconds:Number(button.dataset.seconds)}),

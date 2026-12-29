@@ -45,17 +45,17 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo;
+  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, list, time;
 
   const open = async (count, before) => {
     waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
-    stored = new Map(); tabs = []; native = stopped = false; undo = [];
+    stored = new Map(); tabs = []; native = stopped = false; undo = []; list = '1.0'; time = Math.floor(Date.now() / 1000);
     agents = [{client_key: 'f'.repeat(64), agent_label: 'An <agent>', blocked: false, muted_until: null}];
     before?.();
     return openTab();
   };
   // Another tab, or the same one after a reload: nothing carries over but what the browser stored.
-  const openTab = async () => {
+  const openTab = async (preview = false) => {
     const events = {};
     tabs.push(events);
     const store = (key, value) => {
@@ -71,20 +71,24 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
       closest() {return null;}, getBoundingClientRect: () => ({top: 0, bottom: 0})
     };
     const summaries = rows => rows.slice(0, PAGE);
+    // As the service does, leave out what a muted agent asked.
+    const listed = () => waiting.filter(p => !agents.some(a => a.client_key === p.client_key && a.muted_until));
     const answers = {
       '/api/session': () => ({authenticated: signedIn, enrolled: true, csrf: 'c'}),
-      '/api/dashboard': () => ({waiting: waiting.length, requests: summaries(waiting), rules: [],
+      '/api/dashboard': () => native ? {native_rings: true, policy_revision: revision, catalog: {rings: {}, rules: {}, assets: {}}, assignments: [],
+        agents: Object.fromEntries(agents.map(a => [a.client_key, a.agent_label])), requests: [], rules: [], passkeys: []}
+        : ({waiting: listed().length, requests: summaries(listed()), rules: [], list, time,
         passkeys: [{id: 'key1', label: 'My key'}, {id: 'key2', label: 'My other key'}],
         newest: waiting[0]?.filed ?? null, stopped, undo,
-        agents: native ? undefined : agents.map(a => ({waiting: waiting.length, newest: waiting[0]?.filed ?? null, ...a})),
-        native_rings: native, policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
+        agents: agents.map(a => ({waiting: waiting.length, newest: waiting[0]?.filed ?? null, ...a})),
+        policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
       '/api/requests': body => {
-        const rows = waiting.filter(p => p.filed < body.before);
-        return {waiting: waiting.length, requests: summaries(rows), policy_revision: revision, newest: waiting[0]?.filed ?? null,
+        const rows = listed().filter(p => p.filed < body.before);
+        return {list, waiting: listed().length, requests: summaries(rows), policy_revision: revision, newest: waiting[0]?.filed ?? null,
           next: rows.length > PAGE ? rows[PAGE - 1].filed : null};
       },
       '/api/request': body => {
-        const found = waiting.find(p => p.proposal_id === body.proposal_id);
+        const found = listed().find(p => p.proposal_id === body.proposal_id);
         return found && {...found, review: {...found.review, document: textOf(found.proposal_id)}};
       },
       '/api/auth/finish': () => answered,
@@ -93,7 +97,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     };
     const page = vm.createContext({
       document: {
-        body: {dataset: {preview: 'false'}}, getElementById: node,
+        body: {dataset: {preview: String(preview)}}, getElementById: node,
         // The rows the last render put on the page.
         querySelectorAll: selector => selector !== '[data-action="select"]' ? []
           : [...node('app').innerHTML.matchAll(/data-action="select" data-id="([^"]*)"/g)]
@@ -195,7 +199,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   await page.press('select', 'p2');
   assert.equal(page.state('selected'), 'p0');
   assert.ok(page.html().includes(shownText('p0')) && !page.rows().includes('p2'));
-  assert.equal(page.nodes.notice.textContent, 'The request you had open no longer waits.');
+  assert.equal(page.nodes.notice.textContent, 'The request you had open is no longer in your list.');
   assert.equal(page.nodes.error.hidden, true);
   assert.equal(page.nodes.focused, 'review-title');
   // If it doesn't load, the old list doesn't come back.
@@ -232,7 +236,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   release();
   await page.settle();
   assert.match(page.html(), /You’re all clear/);
-  assert.equal(page.nodes.notice.textContent, 'The request you had open no longer waits.');
+  assert.equal(page.nodes.notice.textContent, 'The request you had open is no longer in your list.');
 
   // After a decision the next request opens from its start, without asking for the
   // decided one.
@@ -276,8 +280,15 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     assert.equal(page.nodes['sign-out'].hidden, false);
     failing = null;
     native = change === 'ring';
+    if (native) waiting = [];
     await page.press('refresh');
-    if (change === 'ring') assert.match(page.html(), /Rings, rules and assets/);
+    if (change === 'ring') {
+      assert.match(page.html(), /Rings, rules and assets/);
+      // Native rings have no request queue, so there is nothing to stop, mute or block.
+      assert.doesNotMatch(page.html(), /data-view="agents"/);
+      await page.press('view', undefined, {view: 'inbox'});
+      assert.match(page.html(), /all clear/);
+    }
     assert.doesNotMatch(page.html(), /didn’t load|An old change|danger-confirm/);
   }
 
@@ -421,7 +432,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   await page.press('approve', 'p0');
   await other.settle();
   assert.deepEqual(other.rows(), ['p1', 'p2']);
-  assert.equal(other.nodes.notice.textContent, 'The request you had open no longer waits.');
+  assert.equal(other.nodes.notice.textContent, 'The request you had open is no longer in your list.');
   hold = new Promise(resolve => {release = resolve;});
   await other.press('select', 'p2');
   holds = null;
@@ -478,7 +489,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     vm.runInContext(`authenticate = async () => (signIn(), {state: 'signed_in'})`, Object.assign(page.context, {signIn: () => {signedIn = true;}}));
     await page.press('login');
     assert.equal(page.state('selected'), ends ? 'p0' : 'p1');
-    assert.equal(page.nodes.notice.textContent, ends ? 'The request you had open no longer waits.' : 'Passkey verified.');
+    assert.equal(page.nodes.notice.textContent, ends ? 'The request you had open is no longer in your list.' : 'Passkey verified.');
   }
   // One passkey check declines the requests that were picked, and nothing else.
   const key = 'f'.repeat(64);
@@ -548,8 +559,68 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     sent(page, 'rejected', {declined: 6});
     asked.length = 0;
     await page.press(button, id);
-    assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'reject_waiting', client_key, through: id ? 5 : 6});
+    assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'reject_waiting', client_key, through: id ? 5 : 6, list});
   }
+
+  // A request that came back to the list, by an undo or because a mute ended, loads the
+  // whole list again, so that "Decline all" never counts one that the page didn't show.
+  page = await open(5);
+  waiting.splice(1, 0, {...waiting[0], filed: 4.5, proposal_id: 'back'});
+  list = '2.0';
+  asked.length = 0;
+  await page.press('more');
+  assert.equal(calls('/api/dashboard').length, 1);
+  assert.deepEqual(page.rows(), ['p0', 'back']);
+  assert.match(page.html(), /Waiting for your say · 6/);
+
+  // Muting the agent whose request is open closes that request, and opens the next one's.
+  for (const others of [0, 1]) {
+    page = await open(3, () => {
+      agents.push({client_key: 'e'.repeat(64), agent_label: 'Another', blocked: false, muted_until: null});
+      if (others) waiting[1].client_key = agents[1].client_key;
+    });
+    assert.ok(page.html().includes(shownText('p0')));
+    await page.press('view', undefined, {view: 'agents'});
+    answered = {state: 'muted'};
+    agents[0].muted_until = 4000000000;
+    await page.press('mute', key);
+    await page.press('view', undefined, {view: 'inbox'});
+    assert.ok(!page.html().includes(shownText('p0')));
+    assert.equal(page.html().includes(shownText('p1')), Boolean(others));
+    assert.deepEqual(page.rows(), others ? ['p1'] : []);
+  }
+
+  // The service's clock decides when an undo and a request end, not this device's.
+  for (const off of [-3600, 3600]) {
+    page = await open(1, () => {time += off; waiting[0].expires_at = time + 90;});
+    const [ending, over] = [30, -5].map(left => ({dataset: {undoUntil: String(time + left)}, hidden: false}));
+    page.context.document.querySelectorAll = selector => selector === '[data-undo-until]' ? [ending, over] : [];
+    vm.runInContext('tick()', page.context);
+    assert.deepEqual([ending.hidden, over.hidden], [false, true]);
+    assert.match(page.nodes.expiry.textContent, /^Expires in 1:[23]\d$/);
+  }
+
+  // The preview hides what a muted agent asked, as the service does.
+  page = await openTab(true);
+  await page.settle();
+  const demo = page.state('data.agents[0].client_key');
+  const agentsView = () => page.press('view', undefined, {view: 'agents'});
+  assert.equal(page.rows().length, 3);
+  await agentsView();
+  await page.press('mute', demo);
+  assert.match(page.html(), /Decline all 3/);
+  await page.press('view', undefined, {view: 'inbox'});
+  assert.deepEqual(page.rows(), []);
+  assert.match(page.html(), /3 more from muted agents/);
+  assert.doesNotMatch(page.html(), /id="review-title"/);
+  await agentsView();
+  await page.press('unmute', demo);
+  assert.equal(page.state('data.requests.length'), 3);
+  await page.press('mute', demo);
+  await page.press('reject-agent', demo);
+  assert.doesNotMatch(page.html(), /Decline all/);
+  await page.press('unmute', demo);
+  assert.equal(page.state('data.requests.length'), 0);
 
   // Stopping, muting and blocking are one press, and only blocking asks once more.
   // Giving anything back goes through the passkey.
@@ -635,7 +706,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     Object.assign(page.context, {end: () => {waiting = waiting.filter(p => p.proposal_id !== 'p0');}}));
   await page.press('approve', 'p0');
   assert.equal(page.nodes.error.textContent, 'already handled');
-  assert.equal(page.nodes.notice.textContent, 'The request you had open no longer waits.');
+  assert.equal(page.nodes.notice.textContent, 'The request you had open is no longer in your list.');
   assert.ok(page.html().includes(shownText('p1')) && !page.html().includes(shownText('p0')));
   // If the reload fails too, the old list doesn't stay.
   failing = '/api/dashboard';

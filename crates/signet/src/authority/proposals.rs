@@ -201,11 +201,14 @@ pub(crate) fn create(
         MAX_TTL
     };
     // External proposals can wait up to a day, so they have their own pending
-    // limit: filling it never blocks this client's purchases or rule changes.
+    // limit: filling it never blocks this client's purchases or rule changes. A declined
+    // one counts until its undo ends, so an undo never puts a queue above the limit.
     let external = matches!(action, ApprovedAction::External { .. });
     let count: u64 = tx.query_row(
         "SELECT COUNT(*) FROM owner_proposals
-         WHERE client=?1 AND state='pending' AND expires>?2 AND revision=?3
+         WHERE client=?1 AND expires>?2 AND revision=?3
+           AND (state='pending' OR EXISTS(SELECT 1 FROM queue_declines
+                WHERE proposal_id=id AND undo_until>?2))
            AND (json_extract(action,'$.kind')='external')=?4",
         params![client, now, rev, external],
         |r| r.get(0),

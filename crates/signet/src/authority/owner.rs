@@ -58,10 +58,11 @@ pub enum OwnerIntent {
         proposal_ids: Vec<String>,
     },
     /// Decline everything on the list, or everything from one agent, up to the newest
-    /// request that the page had counted.
+    /// request that the page had counted. `list` is the name of the list that it counted.
     RejectWaiting {
         client_key: Option<String>,
         through: i64,
+        list: String,
     },
     ResumeRequests,
     UnmuteAgent {
@@ -728,12 +729,13 @@ impl OwnerService {
             OwnerIntent::RejectWaiting {
                 client_key,
                 through,
+                list,
             } => {
                 let client = client_key.as_deref();
                 if let Some(client) = client {
                     registered(&self.authority.config, client)?;
                 }
-                declines = queue::waiting(&tx, client, *through, rev, time)?;
+                declines = queue::waiting(&tx, client, *through, list, rev, time)?;
                 if declines.is_empty() {
                     return reject(NOT_WAITING);
                 }
@@ -1061,7 +1063,7 @@ impl OwnerService {
             }
             OwnerControl::BlockAgent { client_key } => {
                 let client = registered(&self.authority.config, client_key)?;
-                json!({"state":"blocked","declined":queue::block(&tx, client)?})
+                json!({"state":"blocked","declined":queue::block(&tx, client, revision(&tx)?, time)?})
             }
             OwnerControl::UndoDecline { batch } => {
                 json!({"state":"undone","restored":queue::undo(&tx, batch, revision(&tx)?, time)?})
@@ -1080,6 +1082,7 @@ impl OwnerService {
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let rev = revision(&tx)?;
         let mut page = waiting_page(&tx, &self.config, rev, Some(before))?;
+        page["list"] = json!(queue::list_name(&tx, now())?);
         tx.commit()?;
         page["policy_revision"] = json!(rev);
         Ok(page)
@@ -1091,7 +1094,12 @@ impl OwnerService {
             .authority
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let request = live_proposal(&tx, proposal_id, revision(&tx)?, now())?;
+        let time = now();
+        let request = live_proposal(&tx, proposal_id, revision(&tx)?, time)?;
+        let client = request["client_key"].as_str().unwrap_or_default();
+        if queue::muted(&tx, client, time)? {
+            return reject(NOT_WAITING);
+        }
         tx.commit()?;
         Ok(labeled(request, &self.config))
     }
@@ -1140,9 +1148,10 @@ impl OwnerService {
                 Ok(json!({"id":id,"version":version,"rule":rule_json,"review":review}))
             })
             .collect::<Result<Vec<_>>>()?;
+        let list = queue::list_name(&tx, time)?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"agents":agents,"stopped":stopped,"undo":undo,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"stopped":stopped,"undo":undo,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

@@ -54,6 +54,27 @@ pub(crate) fn resume(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Names the owner's list as it is now. A request that was hidden or declined comes back
+/// to the list only through an undo, which is counted, or when a mute ends, which leaves
+/// fewer mutes until a new one is counted. So each changes the name, and a page that knows
+/// the name can't decline a request that it never showed.
+pub(crate) fn list_name(conn: &Connection, now: i64) -> Result<String> {
+    Ok(conn.query_row(
+        "SELECT (SELECT COALESCE(MAX(value),0) FROM meta WHERE key='list_changes') || '.' ||
+             (SELECT COUNT(*) FROM queue_agents WHERE muted_until>?1)",
+        [now],
+        |r| r.get(0),
+    )?)
+}
+fn list_changed(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES ('list_changes','1')
+         ON CONFLICT(key) DO UPDATE SET value=CAST(value+1 AS TEXT)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Refuses a blocked agent. Its own messages all fail, and so does spending a grant
 /// that it was given before the block.
 pub(crate) fn not_blocked(conn: &Connection, client: &str) -> Result<()> {
@@ -68,7 +89,7 @@ pub(crate) fn not_blocked(conn: &Connection, client: &str) -> Result<()> {
     Ok(())
 }
 /// Blocks an agent and declines everything it has waiting, for good. Returns how many.
-pub(crate) fn block(tx: &Transaction<'_>, client: &str) -> Result<usize> {
+pub(crate) fn block(tx: &Transaction<'_>, client: &str, rev: u64, now: i64) -> Result<usize> {
     tx.execute(
         "INSERT INTO queue_agents(client,blocked) VALUES (?1,1)
          ON CONFLICT(client) DO UPDATE SET blocked=1",
@@ -80,8 +101,9 @@ pub(crate) fn block(tx: &Transaction<'_>, client: &str) -> Result<usize> {
         [client],
     )?;
     Ok(tx.execute(
-        "UPDATE owner_proposals SET state='rejected' WHERE client=?1 AND state='pending'",
-        [client],
+        "UPDATE owner_proposals SET state='rejected'
+         WHERE client=?1 AND state='pending' AND expires>?2 AND revision=?3",
+        params![client, now, rev],
     )?)
 }
 pub(crate) fn unblock(tx: &Transaction<'_>, client: &str) -> Result<()> {
@@ -100,6 +122,7 @@ pub(crate) fn mute(tx: &Transaction<'_>, client: &str, seconds: i64, now: i64) -
     if !(60..=MUTE_SECONDS).contains(&seconds) {
         return reject("a mute lasts from one minute to 30 days");
     }
+    list_changed(tx)?;
     Ok(tx.query_row(
         "INSERT INTO queue_agents(client,muted_until) VALUES (?1,?2)
          ON CONFLICT(client) DO UPDATE SET muted_until=MAX(muted_until,excluded.muted_until)
@@ -118,17 +141,29 @@ pub(crate) fn unmute(tx: &Transaction<'_>, client: &str, now: i64) -> Result<()>
     }
     Ok(())
 }
+pub(crate) fn muted(conn: &Connection, client: &str, now: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_agents WHERE client=?1 AND muted_until>?2)",
+        params![client, now],
+        |r| r.get(0),
+    )?)
+}
 
 /// The requests to decline together: one agent's, or everything on the owner's list, which
-/// leaves out muted agents. `through` is the newest one that the owner's page counted, so
-/// a request that arrived after that is never declined unseen.
+/// leaves out muted agents. `through` is the newest one that the owner's page counted and
+/// `list` is the name of its list, so a request that arrived or came back after that is
+/// never declined unseen.
 pub(crate) fn waiting(
     conn: &Connection,
     client: Option<&str>,
     through: i64,
+    list: &str,
     rev: u64,
     now: i64,
 ) -> Result<Vec<String>> {
+    if list_name(conn, now)? != list {
+        return reject("your list changed after this page loaded it");
+    }
     let ids = conn
         .prepare(
             "SELECT id FROM owner_proposals
@@ -201,6 +236,7 @@ pub(crate) fn undo(tx: &Transaction<'_>, batch: &str, rev: u64, now: i64) -> Res
     if restored == 0 {
         return reject("too late to undo: the agent may already have the answer");
     }
+    list_changed(tx)?;
     Ok(restored)
 }
 /// Declines that can still be undone, newest first.

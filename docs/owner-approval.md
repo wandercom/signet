@@ -87,12 +87,15 @@ for verification and replay handling.
 
 One passkey check can decline many requests: pick them in the list, or choose
 **Decline all**. That covers the requests that the page had counted, never one that
-arrived later. Requests hidden by a mute are left out and stay hidden.
+arrived later. Requests hidden by a mute are left out and stay hidden. If a request
+came back to the list since the page loaded, because of an undo or because a mute
+ended, nothing is declined and the page loads the new list.
 
 For 30 seconds after any decline, **Undo** puts the requests back in the list. It
 needs no passkey, because it only makes them wait again until the time at which
 they would have expired anyway. Until those 30 seconds are over, the agent sees
-the request as still pending, so an undo never takes back an answer that it has.
+the request as still pending, so an undo never takes back an answer that it has. The
+declined requests keep counting toward the agent's limit for those 30 seconds.
 
 The **Agents** view shows each registered agent with what it has waiting:
 
@@ -100,7 +103,7 @@ The **Agents** view shows each registered agent with what it has waiting:
 | --- | --- | --- |
 | **Stop new requests** | Refuses every new request, from every agent. What already waits stays. Standing rules keep working. | No |
 | **Accept requests again** | Ends the stop. | Yes |
-| **Mute** | Hides one agent's requests from the list for an hour or a day. They still count for that agent, and expire as usual. | No |
+| **Mute** | Hides one agent's requests from the list for an hour or a day, and closes one that is open. They still count for that agent, and expire as usual. | No |
 | **Show again** | Ends the mute early. | Yes |
 | **Block** | Refuses every message from one agent, also where a standing rule would allow the action. Declines what it has waiting, without an undo. A purchase grant that it already has can't be reserved. | No |
 | **Unblock** | Lets the agent ask again. What was declined stays declined. | Yes |

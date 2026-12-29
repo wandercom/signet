@@ -183,7 +183,8 @@ range is 60–86400 inclusive and the default is 300. Purchases and rule
 changes ignore this field and retain their existing expiry limits. Each
 client may have at most 32 pending external proposals at the current policy
 revision, counted separately from its at most 32 pending purchases and rule
-changes, so a full external queue never blocks the other kinds. The owner
+changes, so a full external queue never blocks the other kinds. A declined one
+counts until its undo ends. The owner
 inbox counts every waiting request and lists short summaries 128 at a time;
 **Show more** loads the next ones. The first page takes turns between queues,
 so it always has the newest request in each agent's external queue and in its
