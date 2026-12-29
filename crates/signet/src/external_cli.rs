@@ -653,7 +653,7 @@ fn own_key(key_file: &Path) -> Result<String> {
     if !key_file.try_exists()? {
         let parent = fs::symlink_metadata(directory(key_file))?;
         if !parent.is_dir() || parent.permissions().mode() & 0o7777 != 0o700 {
-            return Err(Rejected("agent key requires mode 0600 in a 0700 directory").into());
+            return Err(Rejected("agent key requires mode 0600 in a 0700 directory"));
         }
         // Whole or not at all, and never over a key that came in the meantime. It stays if
         // the agent is refused: another run may be registering it, and the next one uses it.
