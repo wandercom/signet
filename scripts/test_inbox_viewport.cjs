@@ -96,7 +96,7 @@ server.listen(0, '127.0.0.1', () => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'signet-inbox-'));
   const chrome = spawn(process.env.CHROME || 'google-chrome', ['--headless=new', '--no-first-run',
     '--disable-gpu', `--user-data-dir=${profile}`, '--window-size=1400,1000',
-    `http://127.0.0.1:${server.address().port}/test`], {stdio: ['ignore', 'ignore', 'pipe']});
+    `http://127.0.0.1:${server.address().port}/test`], {stdio: ['ignore', 'ignore', 'pipe'], detached: true});
   let log = '';
   chrome.stderr.on('data', chunk => {log += chunk;});
   chrome.on('error', error => finish({error: `Chrome did not start: ${error.message}`}));
@@ -104,15 +104,18 @@ server.listen(0, '127.0.0.1', () => {
   const timer = setTimeout(() => finish({error: `no result in 60 seconds\n${log}`}), 60_000);
   outcome.then(result => {
     clearTimeout(timer);
-    const clean = () => fs.rmSync(profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
+    // Chrome's helpers can still be writing here for a moment. A temporary folder
+    // left behind says nothing about the page, so it never fails the test.
+    const clean = () => fs.rm(profile, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}, () => {});
     if (chrome.pid === undefined || chrome.exitCode !== null || chrome.signalCode !== null) clean();
     else {
       chrome.once('exit', clean);
-      chrome.kill('SIGKILL');
+      process.kill(-chrome.pid, 'SIGKILL');
     }
     chrome.stderr.destroy();
     server.close();
     server.closeAllConnections();
     assert.deepEqual(result, {sizes: ['desktop', 'phone']});
+    console.log('The selected review comes into view at desktop and phone sizes.');
   }).catch(error => {console.error(error); process.exitCode = 1;});
 });
