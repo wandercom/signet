@@ -269,6 +269,11 @@ fn revoking_a_grant_ends_the_other_requests_to_revoke_one() {
         assert_eq!(request["expires_at"], ends);
         assert_eq!(request["review"]["expires_at"], ends);
     }
+    // The list says which grant each one is about.
+    let requests = i.dashboard()["requests"].take();
+    let listed: Vec<_> = requests.as_array().unwrap().iter().rev().collect();
+    let about: Vec<_> = listed.iter().map(|r| &r["review"]["grant_id"]).collect();
+    assert_eq!(json!(about), json!(grants));
     i.set_wait(None, Some(3 * DAY));
     let status = i.call(Command::ApprovalStatus {
         proposal_id: name(&first),

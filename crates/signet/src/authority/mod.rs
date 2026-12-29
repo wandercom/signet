@@ -658,17 +658,13 @@ fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation, now: i64) -> Res
             expected_version,
         } => (rule_id, Some(*expected_version), None),
         Mutation::RevokeGrant { grant_id } => {
-            if tx
-                // One that has ended needs no revoking, and doing it would end the others.
-                .query_row(
-                    "SELECT 1 FROM grants WHERE id=?1 AND json_extract(body,'$.expires_at')>?2",
-                    params![grant_id, now],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_none()
-            {
-                return reject("unknown or ended revocation target");
+            // One that is spent or has ended needs no revoking, and doing it would end the others.
+            let sql = "SELECT EXISTS(SELECT 1 FROM grants WHERE id=?1 AND consumed=0 AND revoked=0
+                 AND json_extract(body,'$.expires_at')>?2 AND json_extract(body,'$.policy_revision')=?3)";
+            if !tx.query_row(sql, params![grant_id, now, revision(tx)?], |r| {
+                r.get::<_, bool>(0)
+            })? {
+                return reject("unknown, spent or ended revocation target");
             }
             return Ok(());
         }
@@ -692,7 +688,7 @@ fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation, now: i64) -> Res
     }
     Ok(())
 }
-/// Returns when what the change adds starts, if not at once.
+/// Returns when all that the changes of this rule add has started, if not at once.
 fn apply_mutation(tx: &Transaction<'_>, m: &Mutation, now: i64) -> Result<Option<i64>> {
     let (id, new) = match m {
         Mutation::Add { rule_id, rule } | Mutation::Edit { rule_id, rule, .. } => {
@@ -704,16 +700,19 @@ fn apply_mutation(tx: &Transaction<'_>, m: &Mutation, now: i64) -> Result<Option
             return Ok(None);
         }
     };
-    let old: Option<String> = tx
-        .query_row("SELECT body FROM rules WHERE id=?1", [id], |r| r.get(0))
+    // Version 0 is the time before the rule.
+    let (was, old): (u64, Option<String>) = tx
+        .query_row("SELECT version,body FROM rules WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?
-        .flatten();
+        .unwrap_or_default();
     tx.execute(
         "INSERT INTO rules VALUES (?1,1,?2)
          ON CONFLICT(id) DO UPDATE SET version=version+1,body=excluded.body",
         params![id, new],
     )?;
-    changes::note(tx, id, old, new.as_deref(), now)
+    changes::note(tx, id, was, old, new.as_deref(), now)
 }
 fn same_reorder(a: &Purchase, b: &Purchase) -> bool {
     let mut a = a.clone();
@@ -721,70 +720,71 @@ fn same_reorder(a: &Purchase, b: &Purchase) -> bool {
     a == *b
 }
 /// Why the owner has to decide this purchase, or nothing if the rules allow it: those that
-/// count now, and also those from before each change that still waits.
+/// the owner sees now, and with them each earlier version that still counts.
 fn needs_approval(tx: &Transaction<'_>, p: &Purchase, now: i64) -> Result<Option<&'static str>> {
-    let rules = tx
-        .prepare("SELECT body FROM rules WHERE body IS NOT NULL ORDER BY id")?
-        .query_map([], |r| r.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
-    let reason = ask_under(tx, rules, p)?;
+    let rules = changes::rules(tx, now)?;
+    let seen: Vec<_> = rules.iter().map(|versions| &versions[..1]).collect();
+    let reason = ask_under(tx, &seen, p)?;
     if reason.is_some() {
         return Ok(reason);
     }
-    let Some(before) = changes::rules_before(tx, now)? else {
-        return Ok(None);
-    };
-    Ok(ask_under(tx, before, p)?.map(|_| "a rule change that allows this has not started yet"))
+    let all: Vec<_> = rules.iter().map(Vec::as_slice).collect();
+    Ok(ask_under(tx, &all, p)?.map(|_| "a rule change that allows this has not started yet"))
 }
+/// Any version of any rule can keep the purchase back. To allow it, one rule has to do that
+/// in all its versions, so that a rule on its way out can't stand in for one on its way in.
 fn ask_under(
     tx: &Transaction<'_>,
-    rules: Vec<String>,
+    rules: &[&[Option<Rule>]],
     p: &Purchase,
 ) -> Result<Option<&'static str>> {
-    let mut ceiling: Option<u64> = None;
+    let mut ceiling = u64::MAX;
+    let (mut limited, mut reordered) = (false, false);
     let mut reorders = Vec::new();
-    for body in rules {
-        match serde_json::from_str::<Rule>(&body)? {
-            Rule::RequireConfirmation { category }
-                if category.is_none() || category.as_ref() == Some(&p.category) =>
-            {
-                return Ok(Some("confirmation rule"))
-            }
-            Rule::SpendLimit {
-                merchant,
-                currency,
-                requirements_digest,
-                max_total_minor,
-            } if merchant == p.merchant
-                && currency == p.currency
-                && requirements_digest == p.requirements_digest =>
-            {
-                ceiling = Some(ceiling.map_or(max_total_minor, |old| old.min(max_total_minor)));
-            }
-            Rule::Reorder { receipt_id } => {
-                let prior = receipt(tx, &receipt_id)?;
-                // Matching item cannot bypass its recurring conditions via a general limit.
-                if prior.item_id == p.item_id {
-                    reorders.push(prior);
+    for versions in rules {
+        let (mut limits, mut repeats) = (0, 0);
+        for rule in versions.iter().flatten() {
+            match rule {
+                Rule::RequireConfirmation { category }
+                    if category.is_none() || category.as_ref() == Some(&p.category) =>
+                {
+                    return Ok(Some("confirmation rule"))
                 }
+                Rule::SpendLimit {
+                    merchant,
+                    currency,
+                    requirements_digest,
+                    max_total_minor,
+                } if *merchant == p.merchant
+                    && *currency == p.currency
+                    && *requirements_digest == p.requirements_digest =>
+                {
+                    ceiling = ceiling.min(*max_total_minor);
+                    limits += 1;
+                }
+                Rule::Reorder { receipt_id } => {
+                    let prior = receipt(tx, receipt_id)?;
+                    // Matching item cannot bypass its recurring conditions via a general limit.
+                    if prior.item_id == p.item_id {
+                        reorders.push(prior);
+                        repeats += 1;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        limited |= limits == versions.len();
+        reordered |= repeats == versions.len();
+    }
+    for prior in reorders {
+        if !same_reorder(&prior, p) || p.total_minor > prior.total_minor {
+            return Ok(Some(
+                "reorder exceeds approved baseline or changes conditions",
+            ));
         }
     }
-    if !reorders.is_empty() {
-        for prior in reorders {
-            if !same_reorder(&prior, p) || p.total_minor > prior.total_minor {
-                return Ok(Some(
-                    "reorder exceeds approved baseline or changes conditions",
-                ));
-            }
-        }
-        return Ok(None);
-    }
-    Ok(match ceiling {
-        Some(limit) if p.total_minor <= limit => None,
-        _ => Some("no matching standing allowance"),
-    })
+    let allowed = reordered || (limited && p.total_minor <= ceiling);
+    Ok((!allowed).then_some("no matching standing allowance"))
 }
 
 fn spend_owner_nonce(tx: &Transaction<'_>, nonce: &str) -> Result<()> {

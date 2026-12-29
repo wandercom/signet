@@ -85,9 +85,12 @@ pub enum OwnerIntent {
         topic: Option<String>,
         seconds: Option<i64>,
     },
-    /// Put a rule back as it was before a change that still waits to count in full.
+    /// Put a rule back as it was before the changes that still wait to count in full: from
+    /// the `version` that the owner sees now, `to` the one shown as the rule from before.
     PutRuleBack {
         rule_id: String,
+        version: u64,
+        to: u64,
     },
     /// Set how long a change of a rule waits before it allows more.
     SetRuleDelay {
@@ -839,8 +842,12 @@ impl OwnerService {
                 }
                 json!({"title":"Change how long requests wait","topic":topic,"seconds":seconds,"effect":"Requests of this type end after that if you don't answer. This approves nothing."})
             }
-            OwnerIntent::PutRuleBack { rule_id } => {
-                let was = changes::before(&tx, rule_id, time)?;
+            OwnerIntent::PutRuleBack {
+                rule_id,
+                version,
+                to,
+            } => {
+                let was = changes::seen(&tx, rule_id, *version, *to, time)?;
                 let was = was.map(|rule| rule_for_review(&tx, &rule)).transpose()?;
                 json!({"title":"Put this rule back","rule_id":rule_id,"after":was.flatten(),"effect":"The rule is again as it was before the change, at once. This approves nothing."})
             }
@@ -1060,8 +1067,12 @@ impl OwnerService {
                 let changed = waits::set(&tx, topic.as_deref(), *seconds, rev, now())?;
                 json!({"state":"wait_set","changed":changed})
             }
-            OwnerIntent::PutRuleBack { rule_id } => {
-                changes::put_back(&tx, rule_id, now())?;
+            OwnerIntent::PutRuleBack {
+                rule_id,
+                version,
+                to,
+            } => {
+                changes::put_back(&tx, rule_id, *version, *to, now())?;
                 let revision = next_revision(&tx, Some(rule_id), rev, now())?;
                 json!({"state":"put_back","policy_revision":revision})
             }
@@ -1261,7 +1272,7 @@ impl OwnerService {
         let rules = tx
             .prepare(
                 "SELECT id,version,body FROM rules WHERE body IS NOT NULL OR id IN
-                     (SELECT rule_id FROM rule_changes WHERE until>?1) ORDER BY id",
+                     (SELECT rule_id FROM earlier_rules WHERE until>?1) ORDER BY id",
             )?
             .query_map([time], |r| {
                 Ok((
@@ -1275,10 +1286,10 @@ impl OwnerService {
             .map(|(id, version, body)| {
                 let change = match starts.get(&id) {
                     Some(from) => {
-                        let was = changes::before(&tx, &id, time)?;
+                        let (to, was) = changes::before(&tx, &id, time)?;
                         let new = was.is_none();
                         let was = was.map(|rule| rule_for_review(&tx, &rule)).transpose()?;
-                        json!({"from":from,"new":new,"before":was.flatten()})
+                        json!({"from":from,"new":new,"before":was.flatten(),"to":to})
                     }
                     None => Value::Null,
                 };
