@@ -62,8 +62,11 @@ checked Access and the Tunnel. The dry run skips the prompt automatically.
 After the local checks the installer requests the public HTTPS page without
 credentials or redirects. An Access login redirect is expected. It confirms
 the gate, while phone sign-in tests the origin. If the owner page appears
-directly, check your Access rules before entering the invitation. For DNS,
-connection or other HTTP failures, fix the route before the printed deadline.
+directly, anyone can reach enrollment. The installer then stops with an
+error and withholds the invitation and enrollment steps. Disable the route,
+require Access for the hostname, run the printed cleanup command and install
+again. For DNS, connection or other HTTP failures, the invitation is still
+shown. Fix the route before the printed deadline.
 The clock starts at bootstrap, so use the printed local time even if startup
 was slow.
 
@@ -78,6 +81,8 @@ was slow.
    Use the real install output for absolute paths. The agent calls the local
    `/api/agent` endpoint with the public Host header and the configured issuer.
    The inbox URL opens the public HTTPS page.
+4. Provision a separate verification pin for the issuer that performs
+   approved effects, as described in [Pin trust for the executing issuer](#pin-trust-for-the-executing-issuer).
 
 If every passkey is lost, the page still says **Welcome back** and offers
 **Continue with passkey**. Your device cannot supply an enrolled credential.
@@ -86,6 +91,43 @@ approved.” Even an open session needs a passkey for approvals. There is no
 email reset or agent override. The only way forward is a new authority.
 Reconcile outstanding actions, retire the old authority and follow the
 rotation procedure below.
+
+## Pin trust for the executing issuer
+
+The printed `trust_config` is the agent's own copy in
+`~/.config/signet-agent`. The login user owns it, so any agent process can
+replace it, and the `verified` field from agent status proves nothing to
+anyone else. Use it only for proposing and polling.
+
+The system that acts on an approval must check it with trust data the agent
+cannot change.
+
+1. Run the issuer under an account other than the login user, or as a root
+   service. Anything running as the login user can modify that user's files
+   and processes.
+2. As an administrator, copy the service's trust configuration into a
+   directory the login user cannot write, owned by root or the issuer's
+   account. For example, with your own destination path:
+
+   ```sh
+   sudo install -d -o root -g wheel -m 0755 /path/to/issuer/pins
+   sudo install -o root -g wheel -m 0644 \
+     /usr/local/var/signet-owner/service/trust.json /path/to/issuer/pins/trust.json
+   ```
+
+   Every parent directory must also be unwritable by the login user. Never
+   copy from `~/.config/signet-agent`.
+3. Compare its SHA-256 with the service copy, using `shasum -a 256` on both
+   files as root. Record the digest with the issuer's configuration.
+4. Verify every approval with that pin before any effect, for example
+   `signet external-verify --trust-config /path/to/issuer/pins/trust.json`.
+   Equivalently, pin the owner public key, authority ID and agent client key
+   from that file in the issuer's own protected configuration. Then enforce
+   one-time use as described in the
+   [authority service guide](../../docs/authority-service.md).
+
+Repeat this after every reinstallation or rotation. A new authority has new
+keys, and approvals from the old one must stop verifying.
 
 ## What changes
 
@@ -171,9 +213,15 @@ The same fresh start is required if the invitation expires before first enrollme
 
 ## Local tests
 
-Run `python3 -B deployment/macos-owner-service/test_installer.py -v` from
-the repository root. Run as a regular user. The tests parse the preview, plist and
-agent configuration and check Bash syntax. A temporary tree exercises
+From the repository root, as a regular user, run every installer test.
+
+```sh
+python3 -B -m unittest discover -s deployment/macos-owner-service -p 'test_*.py' -v
+```
+
+The tests parse the preview, plist and agent configuration, check the
+issuer and label options and check Bash syntax. A temporary tree exercises
 installation failures and cleanup with simulated account, launchd, network
-and privilege operations. The tests call the deletion functions on fixture
-files only. ShellCheck runs when available.
+and privilege operations. Those lifecycle fixtures need macOS because they
+use BSD `stat -f` and `ls -e`. The tests call the deletion functions on
+fixture files only. ShellCheck runs when available.

@@ -17,7 +17,7 @@ uninstaller=$here/uninstall.sh
 if [[ $operation == uninstall ]]; then source "$here/uninstall.sh"; fi
 
 terminal_check() { :; }
-show_invitation() { [[ ${#invitation} == 64 ]]; }
+show_invitation() { [[ ${#invitation} == 64 ]]; say "Fixture invitation shown"; }
 chown() {
     if [[ ${stop:-} == receipt && $2 == "$code" ]]; then exit 12; fi
 }
@@ -36,11 +36,14 @@ pgrep() {
     return 1
 }
 curl() {
-    if [[ $operation != route ]]; then [[ $stop != timeout ]]; return; fi
+    # An install with stop "anonymous" reaches the owner page without Access.
+    if [[ $operation != route && ( $stop != anonymous || ${!#} != "https://approve.example.com/" ) ]]; then
+        [[ $stop != timeout ]]; return
+    fi
     [[ $1 == -q && ${!#} == "https://approve.example.com/" && "$*" == *"--max-redirs 0"* &&
        "$*" != *"--location"* && "$*" != *"-L"* && "$*" != *"$invitation"* ]] || return 9
     case $stop in
-        page) cat "$here/../../crates/signet/src/authority/owner/assets/index.html"; echo '200|' ;;
+        page|anonymous) cat "$here/../../crates/signet/src/authority/owner/assets/index.html"; echo '200|' ;;
         access) echo '302|https://team.cloudflareaccess.com/cdn-cgi/access/login/approve.example.com' ;;
         other) echo '302|https://outside.invalid/' ;;
         broken) echo '502|' ;;

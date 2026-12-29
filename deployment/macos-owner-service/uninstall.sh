@@ -32,7 +32,7 @@ trusted_dir() {
     [[ -d $path && ! -L $path && -O $path ]] || fail "Expected a root-owned directory at $path"
     mode=$(stat -f %Lp "$path")
     acl=$(ls -lde "$path")
-    (( (8#$mode & 022) == 0 )) && [[ $acl != *" allow "* ]] || fail "Unsafe permissions or ACL on $path"
+    { (( (8#$mode & 022) == 0 )) && [[ $acl != *" allow "* ]]; } || fail "Unsafe permissions or ACL on $path"
 }
 
 present() { [[ -e $1 || -L $1 ]]; }

@@ -5,7 +5,7 @@ use rand::{rngs::OsRng, RngCore};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use signet::authority::{
-    owner::{file_signer, OwnerConfig, OwnerService},
+    owner::{self, file_signer, OwnerConfig, OwnerService},
     *,
 };
 use std::{
@@ -71,6 +71,10 @@ pub enum ExternalCommand {
         agent: Agent,
         #[arg(long)]
         proposal_id: String,
+        /// Retrieve the stored signed approval for audit, even after it expired.
+        /// The result is marked audit-only and must never be used for execution.
+        #[arg(long)]
+        audit: bool,
     },
     /// Create a private SQLite owner directory and print a single enrollment invitation
     OwnerBootstrap {
@@ -202,13 +206,44 @@ impl ExternalCommand {
                     action,
                     documents: BTreeMap::from([(document, body)]),
                 };
-                agent.send(command).await
+                agent.send(command, false).await
             }
-            Self::AgentApprovalStatus { agent, proposal_id } => {
-                agent.send(Command::ApprovalStatus { proposal_id }).await
+            Self::AgentApprovalStatus {
+                agent,
+                proposal_id,
+                audit,
+            } => {
+                agent
+                    .send(Command::ApprovalStatus { proposal_id }, audit)
+                    .await
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn seed(path: &Path) -> Result<String> {
+    let mut bytes = Zeroizing::new([0_u8; 32]);
+    OsRng.fill_bytes(&mut *bytes);
+    write_private(path, &*bytes)?;
+    Ok(hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&bytes)
+            .verifying_key()
+            .to_bytes(),
+    ))
 }
 
 #[cfg(unix)]
@@ -219,28 +254,25 @@ fn bootstrap(
     display_name: String,
     agent_label: String,
 ) -> Result<Value> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    fn write(path: &Path, data: &[u8]) -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        Ok(())
-    }
-    fn seed(path: &Path) -> Result<String> {
-        let mut bytes = Zeroizing::new([0_u8; 32]);
-        OsRng.fill_bytes(&mut *bytes);
-        write(path, &*bytes)?;
-        Ok(hex::encode(
-            ed25519_dalek::SigningKey::from_bytes(&bytes)
-                .verifying_key()
-                .to_bytes(),
-        ))
-    }
+    use std::os::unix::fs::DirBuilderExt;
+    // Refuse invalid owner settings before anything is created.
+    owner::validate_settings(&rp_id, &origin, &display_name, [agent_label.as_str()])?;
     fs::DirBuilder::new().mode(0o700).create(dir)?;
+    // The directory is new and ours: remove it on any later failure so nothing is
+    // left behind and a retry can reuse the path.
+    populate(dir, rp_id, origin, display_name, agent_label).inspect_err(|_| {
+        let _ = fs::remove_dir_all(dir);
+    })
+}
+
+#[cfg(unix)]
+fn populate(
+    dir: &Path,
+    rp_id: String,
+    origin: String,
+    display_name: String,
+    agent_label: String,
+) -> Result<Value> {
     let owner = dir.join("owner.seed");
     let agent = seed(&dir.join("agent.seed"))?;
     let trust = AuthorityConfig {
@@ -261,8 +293,8 @@ fn bootstrap(
     };
     let authority = Authority::create(&dir.join("authority.sqlite"), trust.clone())?;
     OwnerService::open(authority, file_signer::load(&owner)?, config.clone())?;
-    write(&dir.join("trust.json"), &serde_json::to_vec_pretty(&trust)?)?;
-    write(
+    write_private(&dir.join("trust.json"), &serde_json::to_vec_pretty(&trust)?)?;
+    write_private(
         &dir.join("owner.json"),
         &serde_json::to_vec_pretty(&config)?,
     )?;
@@ -312,8 +344,34 @@ fn digest(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Verify a stored approval as of its own issue time, so an expired approval can
+/// still be checked for audit. Never use the result to authorize execution.
+fn audit(
+    scope: &Scope,
+    trust: &AuthorityConfig,
+    client: &str,
+    approval: &SignedMessage,
+) -> Result<Value> {
+    let claimed: OwnerApproval = URL_SAFE_NO_PAD
+        .decode(&approval.payload)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or(Rejected("invalid approval payload"))?;
+    // Signature, authority, client, issuer and digest are all still checked.
+    let facts = scope.verify(trust, client, approval, claimed.issued_at)?;
+    Ok(json!({
+        "ok":true,
+        "state":"approved",
+        "audit_only":true,
+        "usable_for_execution":false,
+        "expired":facts.expires_at <= now(),
+        "approval":approval,
+        "facts":facts,
+    }))
+}
+
 impl Agent {
-    async fn send(&self, command: Command) -> Result<Value> {
+    async fn send(&self, command: Command, audit_only: bool) -> Result<Value> {
         let url = endpoint(&self.endpoint)?;
         let trust = self.scope.trust()?;
         let key = file_signer::load_agent(&self.agent_key_file)?;
@@ -363,6 +421,13 @@ impl Agent {
             return Err(Rejected("wrong proposal ID"));
         }
         match state {
+            "approved" if audit_only => {
+                let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
+                audit(&self.scope, &trust, &client, &approval)
+            }
+            "pending" | "expired" | "rejected" if audit_only => {
+                Ok(json!({"ok":true,"state":state,"audit_only":true,"usable_for_execution":false}))
+            }
             "approved" => {
                 let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
                 let verified = self.scope.verify(&trust, &client, &approval, now())?;

@@ -5,6 +5,8 @@ pub const OWNER_DOMAIN: &str = "signet.owner-approval.v1";
 pub const CLIENT_DOMAIN: &str = "signet.authority-request.v1";
 pub const QUOTE_DOMAIN: &str = "signet.executor-quote.v1";
 pub const MAX_TTL: i64 = 300;
+/// Longest lifetime of a signed external owner decision, counted from its `issued_at`.
+pub const EXTERNAL_DECISION_TTL: i64 = 120;
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

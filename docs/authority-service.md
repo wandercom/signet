@@ -236,14 +236,24 @@ host` without exposing the service response.
 Commands print one JSON object. Success gives `ok: true` and exit 0. Failure
 gives `ok: false` with an error and exit 1. Proposing returns `proposal_id`.
 Polling returns `state` and, only after successful verification of an approved
-response, `approval` and `verified`. The offline command opens no database
+response, `approval` and `verified`.
+
+To retrieve a stored approval for audit, including after its signature
+expired, add `--audit` to `agent-approval-status`. The result is marked
+`audit_only: true` and `usable_for_execution: false`, and includes `expired`.
+For an approved proposal it also returns the original `approval` and its
+`facts`, checked at the approval's own `issued_at`. The signature, authority,
+client, issuer and request digest are still verified. It never returns
+`verified`, and an executor must never accept an audit result as
+authorization. Polling without `--audit` is unchanged and refuses an expired
+approval. The offline command opens no database
 or signer. Pass `--client-key HEX` to select a registered agent. It is required
 when the trusted configuration names multiple agents.
 
 For an audit, add `--at UNIX_SECONDS` to `external-verify` with the independently
 recorded time of use. The check requires `issued_at <= at < expires_at` and
 still enforces the maximum signed lifetime. Omitting the flag checks the
-current time. Agent status always uses the current time. Historical validity
+current time. Agent status uses the current time, except with `--audit`. Historical validity
 does not prove when the issuer received or acted on the approval.
 
 The library function

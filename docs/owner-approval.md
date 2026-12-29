@@ -156,8 +156,12 @@ and `authority.sqlite`. It initializes and pins both configurations. The single
 JSON response contains the one-time `invitation` and Unix `expires_at`, 15
 minutes after creation. Deliver the invitation privately and enter it on the
 trusted enrollment page. Only its hash is stored. Do not log the output.
-An interrupted bootstrap can leave a partial directory. Inspect it before
-starting again in a fresh directory.
+Bootstrap checks the origin, relying-party ID and labels before it creates
+anything, so a rejected configuration, such as an origin that is not an exact
+HTTPS origin, leaves no files and you can retry at the same path. If a later
+step fails, bootstrap removes the directory it created. A bootstrap interrupted by a crash
+or signal can still leave a partial directory. Inspect it before starting
+again in a fresh directory.
 
 For real use the directory belongs under a separate service account. Provision
 the agent and executor seeds privately to their respective accounts and keep

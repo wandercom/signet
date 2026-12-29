@@ -219,6 +219,12 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
                 &(facts["expires_at"].as_i64().unwrap() - facts["issued_at"].as_i64().unwrap())
             ));
             assert_eq!(cli(&dir, &args, &[], true), result);
+            let audit = cli(&dir, &[&args[..], &["--audit"]].concat(), &[], true);
+            assert_eq!(audit["audit_only"], true);
+            assert_eq!(audit["usable_for_execution"], false);
+            assert_eq!(audit["expired"], false);
+            assert_eq!(audit["approval"], result["approval"]);
+            assert_eq!(audit["facts"], result["verified"]);
             assert_eq!(
                 result["verified"]["document"],
                 hex::encode(Sha256::digest(body))
@@ -384,4 +390,230 @@ async fn public_origin_host_is_checked_on_both_loopback_agent_commands() {
         "pending"
     );
     server.abort();
+}
+
+#[test]
+fn invalid_owner_origin_leaves_nothing_behind_and_the_path_can_be_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let args = |origin| {
+        [
+            "owner-bootstrap",
+            "--dir",
+            "service",
+            "--origin",
+            origin,
+            "--rp-id",
+            "example.test",
+            "--display-name",
+            "Test owner",
+            "--agent-label",
+            "Local agent",
+        ]
+    };
+    for origin in [
+        "http://owner.example.test",
+        "https://owner.example.test/path",
+    ] {
+        cli(tmp.path(), &args(origin), &[], false);
+        assert!(
+            !tmp.path().join("service").exists(),
+            "{origin} left files behind"
+        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+    let created = cli(tmp.path(), &args("https://owner.example.test"), &[], true);
+    assert!(created["invitation"].is_string());
+    assert!(tmp.path().join("service/owner.json").exists());
+}
+
+#[test]
+fn owner_settings_are_checked_before_any_file_is_created() {
+    // Validation must run first: with an invalid origin the command reports the
+    // origin, not a file error, and never touches the target path.
+    let tmp = tempfile::tempdir().unwrap();
+    let bootstrap = |origin, label| {
+        cli(
+            tmp.path(),
+            &[
+                "owner-bootstrap",
+                "--dir",
+                "service",
+                "--origin",
+                origin,
+                "--rp-id",
+                "example.test",
+                "--display-name",
+                "Test owner",
+                "--agent-label",
+                label,
+            ],
+            &[],
+            false,
+        )
+    };
+    fs::create_dir(tmp.path().join("service")).unwrap();
+    fs::write(tmp.path().join("service/keep"), b"operator data").unwrap();
+    let refused = bootstrap("http://owner.example.test", "Local agent");
+    assert!(
+        refused["error"].as_str().unwrap().contains("origin"),
+        "expected an origin error before any file operation, got {}",
+        refused["error"]
+    );
+    let refused = bootstrap("https://owner.example.test", "");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("owner configuration"),
+        "expected a label error before any file operation, got {}",
+        refused["error"]
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("service/keep")).unwrap(),
+        b"operator data"
+    );
+    assert_eq!(fs::read_dir(tmp.path().join("service")).unwrap().count(), 1);
+}
+
+#[test]
+fn json_diagnostics_follow_the_selected_subcommand_not_any_matching_argument() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_signet"))
+            .current_dir(tmp.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["authority-init", "external-verify"][..],
+        &["authority-init", "--bogus", "owner-bootstrap"],
+        &["-c", "external-verify", "authority-init", "--bogus"],
+        &["--config", "agent-approval-status", "authority-init", "--x"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}");
+    }
+    for args in [
+        &["external-verify", "--bogus"][..],
+        &["-v", "agent-approval-status", "--bogus"],
+        &["-vc", "x.toml", "owner-bootstrap"],
+        &["-cx.toml", "agent-propose-external"],
+        &["--config=x.toml", "--verbose", "external-verify"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            v,
+            json!({"ok":false,"error":"invalid command arguments"}),
+            "{args:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_retrieval_returns_an_expired_approval_marked_unusable() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ed25519_dalek::Signer;
+    use signet::authority::{
+        signing_bytes, ApprovedAction, AuthorityConfig, OwnerApproval, SignedMessage, OWNER_DOMAIN,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    bootstrap(tmp.path(), "https://owner.example.test", "example.test");
+    let dir = tmp.path().join("service");
+    let trust: AuthorityConfig =
+        serde_json::from_slice(&fs::read(dir.join("trust.json")).unwrap()).unwrap();
+    let seed: [u8; 32] = fs::read(dir.join("owner.seed"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let owner = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let digest = "a".repeat(64);
+    let document = hex::encode(Sha256::digest(b"Review"));
+    let issued = chrono::Utc::now().timestamp() - 1_000;
+    let payload = serde_json::to_vec(&OwnerApproval {
+        authority_id: trust.authority_id.clone(),
+        client_key: trust.agent_keys[0].clone(),
+        nonce: "d".repeat(64),
+        issued_at: issued,
+        expires_at: issued + 120,
+        policy_revision: 0,
+        action: ApprovedAction::External {
+            issuer: "local-agent".into(),
+            request_digest: digest.clone(),
+            document: document.clone(),
+        },
+    })
+    .unwrap();
+    let approval = SignedMessage {
+        payload: URL_SAFE_NO_PAD.encode(&payload),
+        signature: hex::encode(
+            owner
+                .sign(&signing_bytes(OWNER_DOMAIN, &payload))
+                .to_bytes(),
+        ),
+    };
+    let mut forged = approval.clone();
+    forged.signature = format!("{}0", &forged.signature[..forged.signature.len() - 1]);
+    if forged.signature == approval.signature {
+        forged.signature = format!("{}1", &forged.signature[..forged.signature.len() - 1]);
+    }
+    let pid = "c".repeat(64);
+    for (stored, valid) in [(approval.clone(), true), (forged, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://127.0.0.1:{}/api/agent",
+            listener.local_addr().unwrap().port()
+        );
+        let reply = json!({"proposal_id":pid,"state":"approved","grant_id":null,"approval":stored});
+        let router = axum::Router::new().route(
+            "/api/agent",
+            axum::routing::post(move || async move { axum::Json(reply) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let poll = [
+            "agent-approval-status",
+            "--proposal-id",
+            &pid,
+            "--endpoint",
+            &endpoint,
+            "--trust-config",
+            "trust.json",
+            "--agent-key-file",
+            "agent.seed",
+            "--issuer",
+            "local-agent",
+            "--request-digest",
+            &digest,
+        ];
+        // Ordinary polling keeps refusing an expired approval.
+        let refused = cli(&dir, &poll, &[], false);
+        assert!(refused["error"].as_str().unwrap().contains("lifetime") || !valid);
+        let audit = [&poll[..], &["--audit"]].concat();
+        if valid {
+            let result = cli(&dir, &audit, &[], true);
+            assert_eq!(result["audit_only"], true);
+            assert_eq!(result["usable_for_execution"], false);
+            assert_eq!(result["expired"], true);
+            assert_eq!(result["state"], "approved");
+            assert!(result.get("verified").is_none());
+            assert_eq!(result["approval"], json!(approval));
+            assert_eq!(result["facts"]["issued_at"], issued);
+            assert_eq!(result["facts"]["document"], document);
+            let other = "b".repeat(64);
+            let mut wrong = audit.clone();
+            wrong[12] = &other;
+            cli(&dir, &wrong, &[], false);
+        } else {
+            assert!(cli(&dir, &audit, &[], false)["error"]
+                .as_str()
+                .unwrap()
+                .contains("signature"));
+        }
+        server.abort();
+    }
 }

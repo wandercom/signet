@@ -172,8 +172,9 @@ pub(crate) fn create(
         MAX_TTL
     };
     let count: u64 = tx.query_row(
-        "SELECT COUNT(*) FROM owner_proposals WHERE client=?1 AND state='pending' AND expires>?2",
-        params![client, now],
+        "SELECT COUNT(*) FROM owner_proposals
+         WHERE client=?1 AND state='pending' AND expires>?2 AND revision=?3",
+        params![client, now, rev],
         |r| r.get(0),
     )?;
     if count >= 32 {

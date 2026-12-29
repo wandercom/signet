@@ -1239,3 +1239,57 @@ fn purchase_and_rule_ignore_external_wait() {
     assert!((start..=chrono::Utc::now().timestamp())
         .contains(&(rule["expires_at"].as_i64().unwrap() - MAX_TTL)));
 }
+
+#[test]
+fn offline_verifier_enforces_the_external_decision_limit() {
+    let f = Fixture::new();
+    let c = f.config.clone();
+    let client = public(&f.agent);
+    let digest = nonce();
+    let approval = f.approval(ApprovedAction::External {
+        issuer: "local-agent".into(),
+        request_digest: digest.clone(),
+        document: nonce(),
+    });
+    let mut claims: OwnerApproval =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&approval.payload).unwrap()).unwrap();
+    let issued = claims.issued_at;
+    for (lifetime, accepted) in [
+        (EXTERNAL_DECISION_TTL, true),
+        (EXTERNAL_DECISION_TTL + 1, false),
+        (MAX_TTL, false),
+    ] {
+        claims.expires_at = issued + lifetime;
+        let result = verify_external_approval(
+            &signed(&f.owner, OWNER_DOMAIN, &claims),
+            &c.owner_key,
+            &c.authority_id,
+            &client,
+            "local-agent",
+            &digest,
+            issued + 1,
+        );
+        assert_eq!(result.is_ok(), accepted, "lifetime {lifetime}");
+    }
+}
+
+#[test]
+fn invalidated_proposals_do_not_occupy_the_pending_quota() {
+    let mut f = Fixture::new();
+    for _ in 0..32 {
+        f.agent(external("local-agent", &nonce(), "Read this"))
+            .unwrap();
+    }
+    assert!(f
+        .agent(external("local-agent", &nonce(), "Read this"))
+        .is_err());
+    // Advancing the policy revision invalidates every pending proposal.
+    f.limit();
+    for _ in 0..32 {
+        f.agent(external("local-agent", &nonce(), "Read this"))
+            .unwrap();
+    }
+    assert!(f
+        .agent(external("local-agent", &nonce(), "Read this"))
+        .is_err());
+}

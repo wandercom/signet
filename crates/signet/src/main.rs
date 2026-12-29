@@ -276,19 +276,7 @@ fn load_config(path: Option<&PathBuf>) -> Result<RootConfig, RootError> {
 #[tokio::main]
 async fn main() {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
-        if error.use_stderr()
-            && std::env::args_os().skip(1).any(|arg| {
-                matches!(
-                    arg.to_str(),
-                    Some(
-                        "external-verify"
-                            | "agent-propose-external"
-                            | "agent-approval-status"
-                            | "owner-bootstrap"
-                    )
-                )
-            })
-        {
+        if error.use_stderr() && external_subcommand(std::env::args_os().skip(1)) {
             println!(
                 "{}",
                 serde_json::json!({"ok":false,"error":"invalid command arguments"})
@@ -304,6 +292,58 @@ async fn main() {
         error!("{}", e);
         std::process::exit(1);
     }
+}
+
+/// Whether the subcommand clap selects (the first positional after the global
+/// options) is one of the JSON external commands. A later argument that merely
+/// matches one of their names must not change legacy diagnostics or exit status.
+fn external_subcommand(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else {
+            return false;
+        };
+        match arg {
+            "--verbose" => continue,
+            "--config" => {
+                args.next();
+                continue;
+            }
+            _ if arg.starts_with("--config=") => continue,
+            _ if arg.starts_with("--") => return false,
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                // A cluster of short global flags such as -v, -vc FILE or -cFILE.
+                let mut flags = arg[1..].chars();
+                loop {
+                    match flags.next() {
+                        Some('v') => continue,
+                        Some('c') => {
+                            if flags.as_str().is_empty() {
+                                args.next();
+                            }
+                            break;
+                        }
+                        None => break,
+                        Some(_) => return false,
+                    }
+                }
+            }
+            _ => return is_external_name(std::ffi::OsStr::new(arg)),
+        }
+    }
+    false
+}
+
+fn is_external_name(arg: &std::ffi::OsStr) -> bool {
+    matches!(
+        arg.to_str(),
+        Some(
+            "external-verify"
+                | "agent-propose-external"
+                | "agent-approval-status"
+                | "owner-bootstrap"
+        )
+    )
 }
 
 async fn run(cli: Cli) -> Result<(), RootError> {

@@ -21,7 +21,7 @@ parse_args() {
             --dry-run) dry=1; shift; continue ;;
             --help) usage; exit 0 ;;
             --hostname|--display-name|--binary|--agent-label|--issuer|--agent-user|--port|--service-user)
-                (( $# >= 2 )) && [[ -n $2 && $2 != --* && $2 != *[[:cntrl:]]* ]] || fail "Missing or invalid value for $1"
+                { (( $# >= 2 )) && [[ -n $2 && $2 != --* && $2 != *[[:cntrl:]]* ]]; } || fail "Missing or invalid value for $1"
                 case "$1" in
                     --hostname) host=$2 ;;
                     --display-name) display=$2 ;;
@@ -42,10 +42,10 @@ parse_args() {
     if (( ! dry && EUID != 0 )); then fail "Run with sudo or use --dry-run"; fi
     if (( dry )) && [[ -z $agent ]]; then agent=$(id -un); fi
     dns_label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
-    dns_pattern="^($dns_label[.])+$dns_label$"
+    dns_pattern="^(${dns_label}[.])+${dns_label}\$"
     [[ $host =~ $dns_pattern && ${#host} -le 253 && ${host##*.} =~ [a-zA-Z] ]] || fail "Expected a DNS hostname without scheme or port"
-    host=$(printf '%s' "$host" | tr 'A-Z' 'a-z')
-    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail "Invalid TCP port"
+    host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+    { [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )); } || fail "Invalid TCP port"
     for name in "$agent" "$role"; do
         [[ $name =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,30}$ ]] || fail "Invalid account name or missing --agent-user"
     done
@@ -72,7 +72,7 @@ trusted_dir() {
     [[ -d $path && ! -L $path && -O $path ]] || fail "Expected a root-owned directory at $path"
     mode=$(stat -f %Lp "$path")
     acl=$(ls -lde "$path")
-    (( (8#$mode & 022) == 0 )) && [[ $acl != *" allow "* ]] || fail "Unsafe permissions or ACL on $path"
+    { (( (8#$mode & 022) == 0 )) && [[ $acl != *" allow "* ]]; } || fail "Unsafe permissions or ACL on $path"
 }
 absent() { [[ ! -e $1 && ! -L $1 ]] || fail "Refusing existing path $1"; }
 as_user() {
@@ -313,7 +313,7 @@ verify_isolation() {
 confirm_host() {
     local answer
     printf 'Type %s to continue: ' "$host" >&2
-    IFS= read -r answer && [[ $answer == "$host" ]] || fail "Hostname not confirmed"
+    { IFS= read -r answer && [[ $answer == "$host" ]]; } || fail "Hostname not confirmed"
 }
 
 check_route() {
@@ -328,8 +328,8 @@ check_route() {
         location=${info#*|}
         if [[ $status == 200 && $response == *'<title>Your Signet '* &&
               $response == *'<body data-preview="false">'* ]]; then
-            say "Reached the Signet owner page at https://$host/. Check why Access allowed an anonymous request before enrolling."
-            return
+            # Never reveal the invitation while anyone can reach the enrollment page.
+            fail "Anonymous request reached the Signet owner page at https://$host/. The invitation is withheld. Disable the route, require Cloudflare Access for $host, discard this installation and install again."
         fi
         if [[ $status == 30[12378] && ( $location =~ $login || $location == "https://$host/cdn-cgi/access/login/"* ) ]]; then
             say "Cloudflare Access stopped the request at its login redirect (expected). Sign in on the phone to check the origin."
@@ -387,6 +387,7 @@ install_steps() {
     say "1. Open https://$host/ on your phone and enroll before the invitation expires."
     say "2. Add a backup passkey now. Losing the only passkey locks you out permanently."
     say "3. Add this signet block to the configuration of the agent that will request approvals."
+    say "   Its trust_config is the agent's own writable copy, for proposing and polling only. The issuer that performs approved effects must verify each approval against its own pinned copy of $service/trust.json in a location $agent cannot modify (see README)."
     printf '  "signet": {\n    "bin": "%s",\n    "endpoint": "%s/api/agent",\n    "host": "%s",\n    "trust_config": "%s/trust.json",\n    "agent_key_file": "%s/agent.seed",\n    "issuer": "%s",\n    "inbox_url": "https://%s/"\n  }\n' \
         "$bin" "$url" "$host" "$identity" "$identity" "$issuer" "$host"
     if (( ! dry )); then

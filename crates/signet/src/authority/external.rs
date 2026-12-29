@@ -66,6 +66,9 @@ pub fn verify_external_approval(
         return reject("invalid owner nonce");
     }
     lifetime(a.issued_at, a.expires_at, now)?;
+    if a.expires_at.saturating_sub(a.issued_at) > EXTERNAL_DECISION_TTL {
+        return reject("external decision lifetime exceeds limit");
+    }
     Ok(ExternalApprovalFacts {
         nonce: a.nonce,
         issued_at: a.issued_at,

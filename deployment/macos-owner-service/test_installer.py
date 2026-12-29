@@ -8,9 +8,12 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 
 HERE = Path(__file__).resolve().parent
+# Temporary-tree fixtures call BSD stat and ls options that exist only on macOS.
+MACOS = sys.platform == "darwin"
 SCRIPTS = [HERE / "install.sh", HERE / "uninstall.sh"]
 
 
@@ -94,6 +97,7 @@ class InstallerTest(unittest.TestCase):
                 self.assertNotEqual(plan(flag, value).returncode, 0)
 
     @unittest.skipIf(os.geteuid() == 0, "temporary tree tests must run unprivileged")
+    @unittest.skipUnless(MACOS, "temporary tree tests use macOS BSD utilities")
     def test_delete_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "data"
@@ -127,6 +131,7 @@ class InstallerTest(unittest.TestCase):
 
 
 @unittest.skipIf(os.geteuid() == 0, "fixtures must run unprivileged")
+@unittest.skipUnless(MACOS, "fixtures use macOS BSD utilities")
 class Lifecycle(unittest.TestCase):
     def run_fixture(self, root, *args, success=True):
         result = subprocess.run(["/bin/bash", "-p", HERE / "fixture.sh", root, *args],
@@ -153,8 +158,10 @@ class Lifecycle(unittest.TestCase):
         root = self.tree()
         self.run_fixture(root, "confirm", "approve.example.com")
         self.run_fixture(root, "confirm", "wrong.example.com", success=False)
-        for case, expected in [("page", "Reached the Signet owner page"),
-                               ("access", "login redirect (expected)"),
+        anonymous = self.run_fixture(root, "route", "page", success=False)
+        self.assertIn("Anonymous request reached the Signet owner page", anonymous.stderr)
+        self.assertNotIn("private-sentinel", anonymous.stdout + anonymous.stderr)
+        for case, expected in [("access", "login redirect (expected)"),
                                ("other", "HTTP 302"), ("broken", "HTTP 502"),
                                ("dns", "Could not resolve"), ("connect", "Could not connect")]:
             with self.subTest(case=case):
@@ -162,9 +169,20 @@ class Lifecycle(unittest.TestCase):
                 self.assertIn(expected, out)
                 self.assertNotIn("private-sentinel", out)
                 self.assertNotIn("outside.invalid", out)
-                if case not in ("page", "access"):
+                if case != "access":
                     self.assertIn("Enrollment cannot work", out)
                     self.assertIn("deadline", out)
+
+    def test_anonymous_access_withholds_invitation(self):
+        root = self.tree()
+        result = self.run_fixture(root, "install", "anonymous", success=False)
+        output = result.stdout + result.stderr
+        self.assertIn("Anonymous request reached the Signet owner page", result.stderr)
+        self.assertIn("uninstall.sh --delete-data approve.example.com", result.stderr)
+        for withheld in ("Fixture invitation shown", "on your phone", "backup passkey", '"signet"'):
+            self.assertNotIn(withheld, output)
+        self.run_fixture(root, "uninstall", "--delete-data", "approve.example.com")
+        self.assert_removed(root)
 
     def test_prefixes(self):
         for stop in ["/Groups/_signetowner/GeneratedUID", "/Groups/_signetowner/PrimaryGroupID",

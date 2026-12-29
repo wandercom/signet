@@ -107,6 +107,37 @@ fn now() -> i64 {
 fn valid_label(value: &str) -> bool {
     text(value) && value.len() <= 60
 }
+fn check_origin(rp_id: &str, origin: &str) -> Result<Url> {
+    let parsed =
+        Url::parse(origin).map_err(|_| AuthorityError::Rejected("invalid owner origin"))?;
+    if parsed.origin().ascii_serialization() != origin
+        || parsed.username() != ""
+        || parsed.password().is_some()
+        || !(parsed.scheme() == "https"
+            || (parsed.scheme() == "http"
+                && parsed.host_str() == Some("localhost")
+                && rp_id == "localhost"))
+    {
+        return reject("exact HTTPS origin required; HTTP allowed only for localhost development");
+    }
+    Ok(parsed)
+}
+/// Checks the operator-chosen owner settings that do not depend on keys or storage,
+/// using the same rules as [`OwnerService::open`], so callers can refuse them before
+/// creating any files.
+pub fn validate_settings<'a>(
+    rp_id: &str,
+    origin: &str,
+    display_name: &str,
+    agent_labels: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    if !valid_label(display_name) || agent_labels.into_iter().any(|name| !valid_label(name)) {
+        return reject("owner configuration or signer mismatch");
+    }
+    let parsed = check_origin(rp_id, origin)?;
+    WebauthnBuilder::new(rp_id, &parsed).map_err(webauthn_error)?;
+    Ok(())
+}
 fn bump_epoch(tx: &Transaction<'_>) -> Result<u64> {
     let next = epoch(tx)?
         .checked_add(1)
@@ -190,20 +221,7 @@ impl OwnerService {
         {
             return reject("owner configuration or signer mismatch");
         }
-        let origin = Url::parse(&config.origin)
-            .map_err(|_| AuthorityError::Rejected("invalid owner origin"))?;
-        if origin.origin().ascii_serialization() != config.origin
-            || origin.username() != ""
-            || origin.password().is_some()
-            || !(origin.scheme() == "https"
-                || (origin.scheme() == "http"
-                    && origin.host_str() == Some("localhost")
-                    && config.rp_id == "localhost"))
-        {
-            return reject(
-                "exact HTTPS origin required; HTTP allowed only for localhost development",
-            );
-        }
+        let origin = check_origin(&config.rp_id, &config.origin)?;
         let webauthn = WebauthnBuilder::new(&config.rp_id, &origin)
             .map_err(webauthn_error)?
             .rp_name("Signet")
@@ -657,15 +675,17 @@ impl OwnerService {
                         .ok_or(AuthorityError::Rejected("proposal client"))?;
                     let action: ApprovedAction = serde_json::from_value(p["action"].clone())?;
                     let mutation = matches!(action, ApprovedAction::RuleMutation { .. });
+                    // One clock read: expiry is measured from the exact signed issuance time.
+                    let issued_at = now();
                     let claims = OwnerApproval {
                         authority_id: self.authority.config.authority_id.clone(),
                         client_key: client.into(),
                         nonce: id(),
-                        issued_at: now(),
+                        issued_at,
                         expires_at: p["expires_at"]
                             .as_i64()
                             .unwrap_or(0)
-                            .min(now() + CHALLENGE_TTL),
+                            .min(issued_at + EXTERNAL_DECISION_TTL.min(CHALLENGE_TTL)),
                         policy_revision: rev,
                         action,
                     };
