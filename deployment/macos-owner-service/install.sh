@@ -106,7 +106,7 @@ preflight() {
     (( login_id >= 500 )) || fail "A login user is required"
     agent_home=$(dscl . -read "/Users/$agent" NFSHomeDirectory)
     agent_home=${agent_home#NFSHomeDirectory: }
-    [[ $agent_home == /* && $agent_home != / && $agent_home != *[[:cntrl:]]* && $agent_home != *'"'* && $agent_home != *'\'* ]] || fail "Unsupported login home path"
+    [[ $agent_home == /* && $agent_home != / && $agent_home != *[[:cntrl:]]* && $agent_home != *'"'* && $agent_home != *\\* ]] || fail "Unsupported login home path"
     # shellcheck disable=SC2016 # Expanded in the login user shell.
     as_user "$agent" /bin/bash -p -c '
         [[ -d $1 && ! -L $1 && -O $1 && ! -L $1/.config &&
