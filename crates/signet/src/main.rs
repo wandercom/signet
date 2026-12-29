@@ -297,28 +297,28 @@ async fn main() {
 /// Whether the subcommand clap selects (the first positional after the global
 /// options) is one of the JSON external commands. A later argument that merely
 /// matches one of their names must not change legacy diagnostics or exit status.
+/// Arguments are compared as raw bytes so a global option whose value is not
+/// valid UTF-8 (such as `-c<path>` or `--config=<path>`) is still skipped.
 fn external_subcommand(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        let Some(arg) = arg.to_str() else {
-            return false;
-        };
+        let arg = arg.as_encoded_bytes();
         match arg {
-            "--verbose" => continue,
-            "--config" => {
+            b"--verbose" => continue,
+            b"--config" => {
                 args.next();
                 continue;
             }
-            _ if arg.starts_with("--config=") => continue,
-            _ if arg.starts_with("--") => return false,
-            _ if arg.starts_with('-') && arg.len() > 1 => {
+            _ if arg.starts_with(b"--config=") => continue,
+            _ if arg.starts_with(b"--") => return false,
+            [b'-', flags @ ..] if !flags.is_empty() => {
                 // A cluster of short global flags such as -v, -vc FILE or -cFILE.
-                let mut flags = arg[1..].chars();
+                let mut flags = flags.iter();
                 loop {
                     match flags.next() {
-                        Some('v') => continue,
-                        Some('c') => {
-                            if flags.as_str().is_empty() {
+                        Some(b'v') => continue,
+                        Some(b'c') => {
+                            if flags.as_slice().is_empty() {
                                 args.next();
                             }
                             break;
@@ -328,21 +328,19 @@ fn external_subcommand(args: impl IntoIterator<Item = std::ffi::OsString>) -> bo
                     }
                 }
             }
-            _ => return is_external_name(std::ffi::OsStr::new(arg)),
+            _ => return is_external_name(arg),
         }
     }
     false
 }
 
-fn is_external_name(arg: &std::ffi::OsStr) -> bool {
+fn is_external_name(arg: &[u8]) -> bool {
     matches!(
-        arg.to_str(),
-        Some(
-            "external-verify"
-                | "agent-propose-external"
-                | "agent-approval-status"
-                | "owner-bootstrap"
-        )
+        arg,
+        b"external-verify"
+            | b"agent-propose-external"
+            | b"agent-approval-status"
+            | b"owner-bootstrap"
     )
 }
 

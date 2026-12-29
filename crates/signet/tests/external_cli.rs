@@ -145,7 +145,23 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
     ];
     let propose = [&["agent-propose-external", "--document", "-"][..], &common].concat();
     cli(&dir, &propose, &[0xff], false);
-    cli(&dir, &propose, b"two\nlines\twith tab", false);
+    // The CLI names the problem before signing instead of sending a document
+    // the service would refuse with a generic error.
+    let control = "document contains a control character other than a newline";
+    for (document, problem) in [
+        (&b"two\nlines\twith tab"[..], control),
+        (b"carriage\r\nreturn", control),
+        (b" \n\t ", "document is empty or only whitespace"),
+        (
+            "Pay \u{202e}evil".as_bytes(),
+            "document contains a bidirectional formatting character",
+        ),
+    ] {
+        assert_eq!(
+            cli(&dir, &propose, document, false)["error"],
+            format!("authorization rejected: {problem}")
+        );
+    }
     for seconds in ["59", "86401"] {
         cli(
             &dir,
@@ -515,6 +531,43 @@ fn json_diagnostics_follow_the_selected_subcommand_not_any_matching_argument() {
     }
 }
 
+#[test]
+fn json_diagnostics_survive_a_config_path_that_is_not_utf8() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let arg = |prefix: &[u8]| {
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(b"conf\xff\xfe.toml");
+        OsString::from_vec(bytes)
+    };
+    for config in [arg(b"-c"), arg(b"-vc"), arg(b"--config=")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_signet"))
+            .current_dir(tmp.path())
+            .arg(&config)
+            .args(["external-verify", "--bogus"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{config:?}");
+        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            v,
+            json!({"ok":false,"error":"invalid command arguments"}),
+            "{config:?}"
+        );
+    }
+    // A legacy command keeps clap's own diagnostics with the same option.
+    let output = Command::new(env!("CARGO_BIN_EXE_signet"))
+        .current_dir(tmp.path())
+        .arg(arg(b"-c"))
+        .args(["authority-init", "--bogus"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn audit_retrieval_returns_an_expired_approval_marked_unusable() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -613,6 +666,55 @@ async fn audit_retrieval_returns_an_expired_approval_marked_unusable() {
                 .as_str()
                 .unwrap()
                 .contains("signature"));
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_a_purchase_or_rule_proposal_says_it_is_not_an_external_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    bootstrap(tmp.path(), "https://owner.example.test", "example.test");
+    let dir = tmp.path().join("service");
+    let pid = "c".repeat(64);
+    let digest = "a".repeat(64);
+    let replies = [
+        // An approved purchase carries its grant, not a signed external approval.
+        json!({"proposal_id":pid,"state":"approved","grant_id":"e".repeat(64),"expires_at":0}),
+        // An approved rule change is committed.
+        json!({"proposal_id":pid,"state":"committed","grant_id":null,"expires_at":0}),
+    ];
+    for reply in replies {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://127.0.0.1:{}/api/agent",
+            listener.local_addr().unwrap().port()
+        );
+        let router = axum::Router::new().route(
+            "/api/agent",
+            axum::routing::post(move || async move { axum::Json(reply) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let poll = [
+            "agent-approval-status",
+            "--proposal-id",
+            &pid,
+            "--endpoint",
+            &endpoint,
+            "--trust-config",
+            "trust.json",
+            "--agent-key-file",
+            "agent.seed",
+            "--issuer",
+            "local-agent",
+            "--request-digest",
+            &digest,
+        ];
+        for args in [poll.to_vec(), [&poll[..], &["--audit"]].concat()] {
+            assert_eq!(
+                cli(&dir, &args, &[], false)["error"],
+                "authorization rejected: proposal is not an external approval"
+            );
         }
         server.abort();
     }

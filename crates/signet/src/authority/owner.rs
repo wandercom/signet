@@ -17,6 +17,16 @@ mod tests;
 const CHALLENGE_TTL: i64 = 120;
 const SESSION_TTL: i64 = 900;
 
+/// The longest an owner decision for this action may stay valid once signed.
+/// Only external decisions carry the external verifier's limit; purchase and rule
+/// approvals keep the owner ceremony's own limit.
+fn decision_lifetime(action: &ApprovedAction) -> i64 {
+    match action {
+        ApprovedAction::External { .. } => EXTERNAL_DECISION_TTL,
+        ApprovedAction::Purchase { .. } | ApprovedAction::RuleMutation { .. } => CHALLENGE_TTL,
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerConfig {
@@ -685,7 +695,7 @@ impl OwnerService {
                         expires_at: p["expires_at"]
                             .as_i64()
                             .unwrap_or(0)
-                            .min(issued_at + EXTERNAL_DECISION_TTL.min(CHALLENGE_TTL)),
+                            .min(issued_at + decision_lifetime(&action)),
                         policy_revision: rev,
                         action,
                     };

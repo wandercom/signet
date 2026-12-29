@@ -6,6 +6,7 @@ mod mcp;
 pub mod object_store;
 pub mod owner;
 mod proposals;
+pub use proposals::external_document_problem;
 pub mod rings;
 mod types;
 pub use mcp::AuthorityMcpSession;

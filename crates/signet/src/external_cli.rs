@@ -156,8 +156,38 @@ impl Scope {
     }
 }
 
+/// An external command failure. Its message is the `error` of the JSON result.
+#[derive(Debug, thiserror::Error)]
+pub enum ExternalError {
+    #[error(transparent)]
+    Authority(#[from] AuthorityError),
+    /// A failed bootstrap whose own rollback also failed: both are reported, so
+    /// the operator knows the path still holds partial files to remove by hand.
+    #[error(
+        "{original}; cleanup of the incomplete directory {} also failed ({cleanup}): remove it before retrying",
+        dir.display()
+    )]
+    Cleanup {
+        original: AuthorityError,
+        dir: PathBuf,
+        cleanup: io::Error,
+    },
+}
+
+impl From<serde_json::Error> for ExternalError {
+    fn from(error: serde_json::Error) -> Self {
+        AuthorityError::from(error).into()
+    }
+}
+
+impl From<io::Error> for ExternalError {
+    fn from(error: io::Error) -> Self {
+        AuthorityError::from(error).into()
+    }
+}
+
 impl ExternalCommand {
-    pub async fn run(self) -> Result<Value> {
+    pub async fn run(self) -> std::result::Result<Value, ExternalError> {
         match self {
             Self::OwnerBootstrap {
                 dir,
@@ -176,7 +206,7 @@ impl ExternalCommand {
                 let client = match (client_key.as_deref(), trust.agent_keys.as_slice()) {
                     (Some(key), _) => key,
                     (None, [key]) => key,
-                    _ => return Err(Rejected("specify --client-key for multiple agents")),
+                    _ => return Err(Rejected("specify --client-key for multiple agents").into()),
                 };
                 let signed = serde_json::from_slice(&input(&approval, MAX_MESSAGE)?)?;
                 let mut facts = serde_json::to_value(scope.verify(
@@ -195,6 +225,9 @@ impl ExternalCommand {
             } => {
                 let body = String::from_utf8(input(&document, 8192)?)
                     .map_err(|_| Rejected("document must be UTF-8"))?;
+                if let Some(problem) = external_document_problem(&body) {
+                    return Err(Rejected(problem).into());
+                }
                 let document = hex::encode(Sha256::digest(body.as_bytes()));
                 let action = ApprovedAction::External {
                     issuer: agent.scope.issuer.clone(),
@@ -206,17 +239,15 @@ impl ExternalCommand {
                     action,
                     documents: BTreeMap::from([(document, body)]),
                 };
-                agent.send(command, false).await
+                Ok(agent.send(command, false).await?)
             }
             Self::AgentApprovalStatus {
                 agent,
                 proposal_id,
                 audit,
-            } => {
-                agent
-                    .send(Command::ApprovalStatus { proposal_id }, audit)
-                    .await
-            }
+            } => Ok(agent
+                .send(Command::ApprovalStatus { proposal_id }, audit)
+                .await?),
         }
     }
 }
@@ -253,15 +284,31 @@ fn bootstrap(
     origin: String,
     display_name: String,
     agent_label: String,
-) -> Result<Value> {
+) -> std::result::Result<Value, ExternalError> {
     use std::os::unix::fs::DirBuilderExt;
     // Refuse invalid owner settings before anything is created.
     owner::validate_settings(&rp_id, &origin, &display_name, [agent_label.as_str()])?;
     fs::DirBuilder::new().mode(0o700).create(dir)?;
-    // The directory is new and ours: remove it on any later failure so nothing is
-    // left behind and a retry can reuse the path.
-    populate(dir, rp_id, origin, display_name, agent_label).inspect_err(|_| {
-        let _ = fs::remove_dir_all(dir);
+    fill_new_dir(dir, |dir| {
+        populate(dir, rp_id, origin, display_name, agent_label)
+    })
+}
+
+/// Fill a directory this command has just created. The directory is new and
+/// ours: on any failure remove it so nothing is left behind and a retry can
+/// reuse the path. If that removal fails too, report it with the original error.
+#[cfg(unix)]
+fn fill_new_dir<T>(
+    dir: &Path,
+    fill: impl FnOnce(&Path) -> Result<T>,
+) -> std::result::Result<T, ExternalError> {
+    fill(dir).map_err(|original| match fs::remove_dir_all(dir) {
+        Ok(()) => original.into(),
+        Err(cleanup) => ExternalError::Cleanup {
+            original,
+            dir: dir.to_owned(),
+            cleanup,
+        },
     })
 }
 
@@ -304,8 +351,14 @@ fn populate(
 }
 
 #[cfg(not(unix))]
-fn bootstrap(_: &Path, _: String, _: String, _: String, _: String) -> Result<Value> {
-    Err(Rejected("private file backend unavailable"))
+fn bootstrap(
+    _: &Path,
+    _: String,
+    _: String,
+    _: String,
+    _: String,
+) -> std::result::Result<Value, ExternalError> {
+    Err(Rejected("private file backend unavailable").into())
 }
 
 fn endpoint(value: &str) -> Result<reqwest::Url> {
@@ -420,6 +473,14 @@ impl Agent {
         if id != expected {
             return Err(Rejected("wrong proposal ID"));
         }
+        // Purchase and rule proposals end with a grant or a committed rule change,
+        // never with a signed external approval.
+        if state == "committed"
+            || (state == "approved"
+                && (result["approval"].is_null() || !result["grant_id"].is_null()))
+        {
+            return Err(Rejected("proposal is not an external approval"));
+        }
         match state {
             "approved" if audit_only => {
                 let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
@@ -519,6 +580,47 @@ mod tests {
         ] {
             assert!(request_host(&local, host).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_bootstrap_cleanup_is_reported_with_the_original_error() {
+        use super::{fill_new_dir, ExternalError, Rejected};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        // A clean rollback leaves nothing behind and keeps the original error alone.
+        let dir = tmp.path().join("clean");
+        fs::create_dir(&dir).unwrap();
+        let error = fill_new_dir::<()>(&dir, |dir| {
+            fs::write(dir.join("partial"), b"x")?;
+            Err(Rejected("later step failed"))
+        })
+        .unwrap_err();
+        assert!(matches!(error, ExternalError::Authority(_)), "{error}");
+        assert!(!dir.exists());
+        // A later step fails and the partial files cannot be removed: say both.
+        let dir = tmp.path().join("stuck");
+        fs::create_dir(&dir).unwrap();
+        let locked = dir.join("locked");
+        let error = fill_new_dir::<()>(&dir, |_| {
+            fs::create_dir(&locked)?;
+            fs::write(locked.join("partial"), b"x")?;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o500))?;
+            Err(Rejected("later step failed"))
+        })
+        .unwrap_err();
+        let removed = !dir.exists();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).ok();
+        if removed {
+            // Only a superuser can remove files from a read-only directory.
+            eprintln!("skipped: permissions do not restrict this user");
+            return;
+        }
+        let message = error.to_string();
+        assert!(matches!(error, ExternalError::Cleanup { .. }), "{message}");
+        assert!(message.contains("later step failed"), "{message}");
+        assert!(message.contains("cleanup"), "{message}");
+        assert!(message.contains(&dir.display().to_string()), "{message}");
     }
 
     #[test]

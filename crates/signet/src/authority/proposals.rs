@@ -3,6 +3,10 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// Pending proposals per client and revision, counted separately for external
+/// proposals and for purchases and rule changes.
+const PENDING_LIMIT: u64 = 32;
+
 pub(crate) fn schema(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS owner_proposals (
@@ -14,6 +18,34 @@ pub(crate) fn schema(connection: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS owner_documents(digest TEXT PRIMARY KEY,body TEXT NOT NULL);",
     )?;
     Ok(())
+}
+
+/// Why signet refuses an external approval document, if it does. Agents check
+/// before signing so the refusal names the problem.
+pub fn external_document_problem(body: &str) -> Option<&'static str> {
+    review_text_problem(body, true)
+}
+
+/// External documents may hold newlines and up to 8192 bytes; other review
+/// texts are single lines of up to 4096 bytes.
+fn review_text_problem(body: &str, external: bool) -> Option<&'static str> {
+    if body.trim().is_empty() {
+        Some("document is empty or only whitespace")
+    } else if body.len() > if external { 8192 } else { 4096 } {
+        Some("document is too long")
+    } else if body
+        .chars()
+        .any(|c| c.is_control() && !(external && c == '\n'))
+    {
+        Some("document contains a control character other than a newline")
+    } else if body
+        .chars()
+        .any(|c| ('\u{202a}'..='\u{202e}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c))
+    {
+        Some("document contains a bidirectional formatting character")
+    } else {
+        None
+    }
 }
 pub(crate) fn review(
     tx: &Transaction<'_>,
@@ -29,13 +61,7 @@ pub(crate) fn review(
     for (hash, body) in documents {
         let external_text =
             matches!(action, ApprovedAction::External { document, .. } if document == hash);
-        if body.trim().is_empty()
-            || body.len() > if external_text { 8192 } else { 4096 }
-            || body.chars().any(|c| {
-                (c.is_control() && !(external_text && c == '\n'))
-                    || ('\u{202a}'..='\u{202e}').contains(&c)
-                    || ('\u{2066}'..='\u{2069}').contains(&c)
-            })
+        if review_text_problem(body, external_text).is_some()
             || hex::encode(Sha256::digest(body.as_bytes())) != *hash
         {
             return reject("review text does not match signed digest");
@@ -171,13 +197,17 @@ pub(crate) fn create(
     } else {
         MAX_TTL
     };
+    // External proposals can wait up to a day, so they have their own pending
+    // limit: filling it never blocks this client's purchases or rule changes.
+    let external = matches!(action, ApprovedAction::External { .. });
     let count: u64 = tx.query_row(
         "SELECT COUNT(*) FROM owner_proposals
-         WHERE client=?1 AND state='pending' AND expires>?2 AND revision=?3",
-        params![client, now, rev],
+         WHERE client=?1 AND state='pending' AND expires>?2 AND revision=?3
+           AND (json_extract(action,'$.kind')='external')=?4",
+        params![client, now, rev, external],
         |r| r.get(0),
     )?;
-    if count >= 32 {
+    if count >= PENDING_LIMIT {
         return reject("pending proposal limit");
     }
     let review = review(tx, c, client, action, documents, now)?;

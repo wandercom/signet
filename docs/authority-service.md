@@ -168,7 +168,9 @@ use that name throughout the examples below.
 ```
 
 An issuer has 1–64 ASCII lowercase letters, digits or hyphens. It is an
-agent-supplied claim. The issuer defines the request digest. The document
+agent-supplied claim. The macOS installer also refuses an issuer that starts
+with a hyphen, because it passes the value as a separate argument; on the
+command line use `--issuer=-name` for such an issuer. The issuer defines the request digest. The document
 digest is SHA-256 of the supplied UTF-8 bytes, including any final newline.
 The referenced document must contain 1–8192 bytes. LF is the only allowed
 control character. Existing readable-term checks also reject whitespace-only
@@ -178,7 +180,10 @@ retain their 4096-byte limit and single-line requirement.
 The optional `valid_for` field on the signed proposal command sets the inbox
 wait in seconds from acceptance by the service. For external actions the
 range is 60–86400 inclusive and the default is 300. Purchases and rule
-changes ignore this field and retain their existing expiry limits. The
+changes ignore this field and retain their existing expiry limits. Each
+client may have at most 32 pending external proposals at the current policy
+revision, counted separately from its at most 32 pending purchases and rule
+changes, so a full external queue never blocks the other kinds. The
 agent CLI signs a 120-second transport request regardless of the inbox wait.
 The owner challenge and signed decision each retain their 120-second limit
 and cannot outlive the proposal.
@@ -240,9 +245,12 @@ response, `approval` and `verified`.
 
 To retrieve a stored approval for audit, including after its signature
 expired, add `--audit` to `agent-approval-status`. The result is marked
-`audit_only: true` and `usable_for_execution: false`, and includes `expired`.
-For an approved proposal it also returns the original `approval` and its
-`facts`, checked at the approval's own `issued_at`. The signature, authority,
+`audit_only: true` and `usable_for_execution: false` and gives the proposal
+`state`. Only when `state` is `approved` does it also include `expired`,
+which says whether the signed approval's lifetime has passed, and return the
+original `approval` and its `facts`, checked at the approval's own
+`issued_at`. For a `pending`, `rejected` or `expired` proposal the result has
+no `expired` field, `approval` or `facts`. The signature, authority,
 client, issuer and request digest are still verified. It never returns
 `verified`, and an executor must never accept an audit result as
 authorization. Polling without `--audit` is unchanged and refuses an expired
@@ -265,7 +273,7 @@ A purchase or rule approval cannot verify as external.
 
 **The requesting system must enforce one-time use.** Compare the returned
 document digest with the bytes intended for review. Require an outstanding
-request with the expected issuer, audience and digest. Atomically record the
+request with the expected issuer, authority, client key and request digest. Atomically record the
 nonce and reserve that request once before performing any effect. A stateless
 offline check cannot see later revocations, policy changes or prior use. The
 proposal ID and status string are transport metadata. Only the signed facts

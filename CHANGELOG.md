@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- External owner approvals: an agent can ask the owner to approve an action
+  that another system will carry out. The owner reviews the exact request in
+  the inbox and approves with a passkey; the approval is a signed, 120-second
+  decision that the executing system verifies offline and must use only once.
+  External proposals can wait 60 seconds to 24 hours and have their own pending
+  limit of 32 per agent, separate from purchases and rule changes.
+- New commands: `owner-bootstrap`, `agent-propose-external`,
+  `agent-approval-status` (with `--audit` for retrieving a stored approval that
+  is not usable for execution) and `external-verify`. Their errors are JSON.
+- macOS owner-service installer and uninstaller. The installer shows the
+  enrollment invitation only after the public address is confirmed to be
+  behind the login gate, and stops without showing it on an open page or when
+  the invitation expires first.
+- CI runs the installer tests with ShellCheck on macOS and the owner inbox
+  escaping test.
 - Restore cryptographic test execution under the maintainer's production-secret
   prohibition. Gitleaks scans repository content; generated test keys remain
   permitted, and denial probes exercise the local execution gate.

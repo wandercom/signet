@@ -1192,3 +1192,29 @@ fn external_decision_is_atomic_and_recoverable_after_restart() {
     );
     assert!(poll(Command::SubmitApproval { approval }).is_err());
 }
+
+/// Pins which limit each action uses. Both limits are 120 seconds today, so
+/// this cannot detect a wrong choice until they differ; it guards the mapping
+/// for when one of them changes.
+#[test]
+fn only_external_decisions_take_the_external_lifetime() {
+    let message = SignedMessage {
+        payload: String::new(),
+        signature: String::new(),
+    };
+    let external = ApprovedAction::External {
+        issuer: "issuer".into(),
+        request_digest: hash("request"),
+        document: hash("document"),
+    };
+    let purchase = ApprovedAction::Purchase { quote: message };
+    let rule = ApprovedAction::RuleMutation {
+        mutation: Mutation::Remove {
+            rule_id: "rule".into(),
+            expected_version: 1,
+        },
+    };
+    assert_eq!(decision_lifetime(&external), EXTERNAL_DECISION_TTL);
+    assert_eq!(decision_lifetime(&purchase), CHALLENGE_TTL);
+    assert_eq!(decision_lifetime(&rule), CHALLENGE_TTL);
+}
