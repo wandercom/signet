@@ -228,13 +228,33 @@ function reviewCard(p) {
     ? `<div class="price">${h(money(r.purchase.currency,r.purchase.total_minor))}</div><p class="price-note">Total, including required charges</p>${facts(r.purchase)}`
     : r.kind==='grant_revoke'
       ? `<p class="rule-version">Permission ${h(short(r.grant_id))}</p><p>${h(r.target.item || 'The exact pending permission')}</p>${r.target.merchant ? `<p class="rule-title">${h(money(r.target.currency,r.target.total_minor))}</p>${facts(r.target)}` : `<details><summary>Exact permission being revoked</summary><pre>${h(JSON.stringify(r.target,null,2))}</pre></details>`}`
-      : `<div class="before-after"><div class="change-card"><p class="label">Right now</p>${summary(r.before)}</div><div class="change-card after"><p class="label">After your approval</p>${summary(r.after)}</div></div><p class="rule-version">Rule: ${h(r.rule_id)}${r.expected_version ? ' · Current version '+h(r.expected_version) : ' · New addition'}</p>`;
+      : `<div class="before-after"><div class="change-card"><p class="label">Right now</p>${summary(r.before)}</div><div class="change-card after"><p class="label">After your approval</p>${summary(r.after)}</div></div><p class="rule-version">Rule: ${h(r.rule_id)}${r.expected_version ? ' · Current version '+h(r.expected_version) : ' · New addition'}</p>${ruleStart()}`;
   return `<article class="review" aria-labelledby="review-title"><div class="review-top"><span class="tag">${h(kindLabel(r.kind))}</span><span class="expiry" id="expiry"></span></div><h2 id="review-title" tabindex="-1">${h(r.title)}</h2><p class="agent-line">Requested by ${h(p.agent_label)} · <span title="Registered agent fingerprint">${h(short(p.client_key))}</span></p>${content}<div class="unchanged"><strong>${r.kind==='purchase'?'Just this purchase.':r.kind==='external'?'Signed external approval.':'One exact change.'}</strong>${h(r.effect)}</div><div class="actions"><button type="button" class="primary" data-action="approve" data-id="${h(p.proposal_id)}">${previewMode?'Preview approval':'Approve with passkey'} <span aria-hidden="true">↗</span></button><button type="button" class="secondary" data-action="reject" data-id="${h(p.proposal_id)}"> ${r.kind==='external'?'Decline':'Not now'}</button></div>${declineAlways(r)}${waitFor(r)}<p class="passkey-note">${previewMode?'Preview only. No passkey is used and nothing is purchased.':'Your device will ask you to verify. It may use a fingerprint, face, PIN or another authenticator. Signing authority stays with Signet.'}</p></article>`;
 }
 const topicOf = review => review.kind==='external' ? 'external:'+review.issuer : review.kind;
 // Turns the open request into a rule that declines it from now on.
 function declineAlways(r) {
   return `<details class="always"><summary>Decline this every time</summary><form id="always-form" class="form"><label for="always-what">What to decline without asking you</label><select id="always-what" name="what"><option value="exact">Only exactly this</option><option value="topic">Every “${h(topicLabel(topicOf(r)))}” from this agent</option></select><p class="field-help">With “only exactly this”, you’re asked again as soon as anything it would do changes. New words alone don’t count.</p><label for="always-days">For how long</label><select id="always-days" name="days"><option value="1">A day</option><option value="7">A week</option><option value="30" selected>30 days</option><option value="">Until I remove it</option></select><button type="submit" class="secondary">${previewMode?'Preview this rule':'Decline every time with passkey'}</button></form></details>`;
+}
+// What a changed rule adds starts later, so that the owner can still stop it.
+const clock = seconds => h(new Date(seconds*1000).toLocaleString());
+const ruleStart = () => data.rule_delay?.seconds ? `<p class="field-help">What this takes away counts at once. What it adds starts ${lasting(data.rule_delay.seconds)} after your yes, and you can stop it until then.</p>` : '';
+const DELAYS = [0,3600,86400,172800,604800,2592000];
+const delayed = seconds => seconds ? lasting(seconds) : 'At once';
+function ruleDelay() {
+  if(!data.rule_delay) return '';
+  const {seconds,next}=data.rule_delay, chosen=next ? next.seconds : seconds;
+  const times=[...new Set([...DELAYS,chosen])].sort((a,b)=>a-b).map(s=>`<option value="${s}" ${s===chosen?'selected':''}>${delayed(s)}</option>`).join('');
+  return `<section class="tile refusals"><h3>When a changed rule may allow more</h3><p>What a change takes away counts at once. What it adds waits this long. Until then, your agent asks you, and you can put the rule back.</p>${next?`<p>Until ${clock(next.from)}, it is still ${lasting(seconds)}.</p>`:''}<form id="delay-form" class="form"><label for="delay-time">Wait before it allows more</label><select id="delay-time" name="seconds">${times}</select><button type="submit" class="secondary">${previewMode?'Preview this time':'Set with passkey'}</button></form></section>`;
+}
+// A change that still waits, with the rule as it was and a way back to it.
+function ruleChange(r) {
+  const c=r.change;
+  if(!c) return '';
+  const what=c.new ? 'This rule is new. What it allows still needs your yes' : !r.rule ? 'You removed this rule. What it kept back still needs your yes'
+    : 'You changed this rule. What it takes away already counts, and what it adds still needs your yes';
+  const before=c.new||!r.rule ? '' : `<details class="always"><summary>As it was before</summary>${c.before?summary(c.before):'<p class="rule-text">The earlier text is unavailable here.</p>'}</details>`;
+  return `<p><strong>${what}, until ${clock(c.from)}.</strong></p>${before}<button type="button" class="secondary" data-action="put-back" data-id="${h(r.id)}" aria-label="${c.new?'Remove':'Put back'}: ${h(r.id)}">${c.new?'Remove it again':'Put it back'}, with passkey</button>`;
 }
 // How long questions of one type wait for an answer. Some matter for days, some for minutes.
 const WAITS = [600,3600,86400,259200,604800,2592000];
@@ -339,7 +359,7 @@ const notLoaded='<section class="empty"><h2>Your Signet didn’t load.</h2><p>Tr
 const stillHidden=()=>`<section class="empty"><h2>You may still be signed in.</h2><p>Your requests stay hidden ${hiddenHere?'on this page until you close or reload it. This browser doesn’t let Signet hide them elsewhere, so other tabs may still show them':'in this browser'}.</p><div class="actions"><button type="button" class="primary" id="sign-out-again" data-action="sign-out">Sign out again</button><button type="button" class="secondary" data-action="show">Show my requests</button></div></section>`;
 const waitingCount = () => data.waiting ?? data.requests.length;
 function rules() {
-  return standingRules()+declinedAlways()+waits();
+  return standingRules()+declinedAlways()+ruleDelay()+waits();
 }
 // What an agent gets a no to without the owner being asked.
 function declinedAlways() {
@@ -354,7 +374,7 @@ function declinedAlways() {
 }
 function standingRules() {
   if(!data.rules.length) return '<section class="empty"><h2>A clear place to start.</h2><p>No standing rules yet. Your agent can propose one, and you decide exactly what changes.</p></section>';
-  return `<div class="collection">${data.rules.map(r=>`<article class="tile"><p class="rule-version">${h(r.id)} · Version ${h(r.version)}</p>${summary(r.review || r.rule)}<p>Changes need a separate, exact approval. A one-time purchase never rewrites this rule.</p></article>`).join('')}</div>`;
+  return `<div class="collection">${data.rules.map(r=>`<article class="tile"><p class="rule-version">${h(r.id)} · Version ${h(r.version)}</p>${r.rule||r.change.before ? summary(r.review || r.rule || r.change.before) : '<p class="rule-title">A removed rule</p>'}${ruleChange(r)}<p>Changes need a separate, exact approval. A one-time purchase never rewrites this rule.</p></article>`).join('')}</div>`;
 }
 function passkeys() {
   return `<div class="security-grid"><section class="tile"><p class="eyebrow">Your ways in</p><h2>Passkeys, kept personal.</h2><p>Use any enrolled passkey to sign in. Each approval still asks you to verify again.</p>${data.passkeys.map(k=>`<div class="key-row"><div><strong>${h(k.label)}</strong><p>${k.last_used?'Used '+h(new Date(k.last_used*1000).toLocaleDateString()):'Ready when you need it'}</p></div><button class="quiet" data-action="revoke-review" data-id="${h(k.id)}" ${data.passkeys.length<2?'disabled title="Add a backup before removing your last passkey"':''}>Remove</button></div>${revokeTarget===k.id?`<div class="danger-confirm"><p>Remove <strong>${h(k.label)}</strong>? Verify with a different passkey. Pending approvals will expire.</p><div class="actions"><button class="primary" data-action="revoke" data-id="${h(k.id)}">${previewMode?'Preview removal':'Verify and remove'}</button><button class="secondary" data-action="cancel-revoke">Keep it</button></div></div>`:''}`).join('')}<form id="add-passkey" class="form"><label for="passkey-label">Name a backup passkey</label><input id="passkey-label" name="label" maxlength="60" required placeholder="For example, my security key" autocomplete="off"><button type="submit" class="primary">${previewMode?'Preview adding a backup':'Add a backup passkey'}</button></form></section><aside class="recovery"><p class="eyebrow">Keep a second way in</p><h3>Your agent can’t reset your access.</h3><p>Add a backup before you need it. Removing a passkey requires another enrolled passkey, and the last one cannot be removed here.</p><p>If you lose every passkey, approvals stay locked. There is no email link or agent override that silently gives access back.</p><small>Recovery requires a reviewed new authority and reconciliation of outstanding actions.</small></aside></div>`;
@@ -392,7 +412,7 @@ function resetPreview(){
   session={authenticated:true,enrolled:true};view='inbox';selected='lamp';detail=null;revokeTarget=null;
   const expires_at=Math.floor(Date.now()/1000)+86400;
   const agent={agent_label:'Your personal agent',client_key:'fictional-preview-agent',expires_at};
-  picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],remembered:{requests:[],more:false},uncollected:{requests:[],more:false},refusals:[],waits:{others:86400,topics:[]},muted:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
+  picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],remembered:{requests:[],more:false},uncollected:{requests:[],more:false},refusals:[],rule_delay:{seconds:172800,next:null},waits:{others:86400,topics:[]},muted:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
     {...agent,proposal_id:'lamp',review:{kind:'purchase',title:'The desk lamp you picked.',purchase:{merchant:'amazon.com',currency:'USD',total_minor:'7500',quantity:1,item:'Desk lamp',item_id:'Preview lamp · warm white',category:'home',requirements:'Warm light, dimmable, and the size you chose.',terms:'One purchase. No subscription or paid add-ons.',fulfillment:'Standard delivery to your approved address.'},effect:'Approve this lamp at this total, just once. Your Amazon spending limit stays USD 50.00.'}},
     {...agent,proposal_id:'electronics',review:{kind:'rule_add',title:'Ask before buying electronics.',rule_id:'electronics-confirm',before:null,after:{kind:'require_confirmation',category:'electronics'},effect:'Add this exact rule once. This does not approve a purchase.'}},
     {...agent,proposal_id:'limit',review:{kind:'rule_edit',title:'A little more room for essentials.',rule_id:'amazon-limit',expected_version:1,before:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'},after:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'8000',requirements:'Household essentials matching the item, size and delivery you chose.'},effect:'Change this one limit from USD 50.00 to USD 80.00. Other rules stay in place.'}}
@@ -405,13 +425,14 @@ async function perform(intent) {
       if(!p||p.expires_at<=Date.now()/1000)throw new Error('This preview request expired. Reset to explore again.');
       if(intent.purpose==='approve'&&p.review.kind.startsWith('rule_')) {
         if(p.review.kind==='rule_edit') data.rules=data.rules.filter(r=>r.id!==p.review.rule_id);
-        data.rules.push({id:p.review.rule_id,version:(p.review.expected_version||0)+1,rule:p.review.after});data.requests=data.requests.filter(r=>r.review.rule_id!==p.review.rule_id);data.uncollected.requests=[];
+        data.rules.push({id:p.review.rule_id,version:(p.review.expected_version||0)+1,rule:p.review.after,
+          change:{from:Math.floor(Date.now()/1000)+data.rule_delay.seconds,new:!p.review.before,before:p.review.before}});data.requests=data.requests.filter(r=>r.review.rule_id!==p.review.rule_id);data.uncollected.requests=[];
         toast('Rule changed in the preview. Your other requests still wait.');
       }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);if(intent.purpose==='reject')rememberInPreview([p]);else data.uncollected.requests.push({...p,until:p.expires_at});toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased, and you can take it back.');}
     }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});toast('Backup shown in the preview. No real credential was created.');}
     else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];data.muted=[];data.uncollected.requests=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
     else changeAgents(intent);
-  }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose.startsWith('reject'))selected=null;toast(agentNews(result)||(result.state==='approved'?`Approved once. It’s there for the agent until ${new Date(result.collect_by*1000).toLocaleString()}, and you can take it back until the agent collects it.`:result.state==='committed'?'Your exact rule change is now active.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.'));}
+  }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose.startsWith('reject'))selected=null;toast(agentNews(result)||(result.state==='approved'?`Approved once. It’s there for the agent until ${new Date(result.collect_by*1000).toLocaleString()}, and you can take it back until the agent collects it.`:result.state==='committed'?result.allows_more_from?`The rule is changed. What it takes away counts now, and what it adds starts ${new Date(result.allows_more_from*1000).toLocaleString()}.`:'Your exact rule change is now active.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.'));}
   await refresh();
 }
 const plural = (count,word) => `${count} ${word}${count===1?'':'s'}`;
@@ -421,6 +442,8 @@ function agentNews(result) {
     blocked:`Blocked.${result.declined?` ${plural(result.declined,'request')} declined.`:''}`,rejected:`${plural(result.declined||1,'request')} declined. ${result.every_time?'From now on, that happens without asking you.':'Asking again gets the same no for an hour.'}`,
     taken_back:'Taken back. The request waits for you again, and nothing is approved.',
     wait_set:`Saved.${result.changed?` It also applies to ${plural(result.changed,'request')} that already waited.`:''} Nothing was approved.`,
+    put_back:'The rule is as it was before the change. Nothing was approved.',
+    rule_delay_set:`Saved. ${result.from?`The shorter time starts ${new Date(result.from*1000).toLocaleString()}.`:'It counts for each change from now on.'}`,
     accepted_again:'Removed. If the agent asks again, you’ll see it. Nothing was approved.',
     forgotten:`${plural(result.forgotten,'request')} can be asked again. Nothing was approved.`}[result.state];
 }
@@ -459,6 +482,11 @@ function changeAgents(change) {
     data.waits.topics=data.waits.topics.filter(w=>w.topic!==change.topic);
     if(!change.topic) data.waits.others=change.seconds; else if(change.seconds) data.waits.topics.push({topic:change.topic,seconds:change.seconds});
   }
+  if(what==='put_rule_back') data.rules=data.rules.flatMap(r=>r.id!==change.rule_id ? [r] : r.change.new ? [] : [{...r,version:r.version+1,rule:r.change.before,change:null}]);
+  if(what==='set_rule_delay') {
+    const now=data.rule_delay.seconds;
+    data.rule_delay=change.seconds<now ? {seconds:now,next:{seconds:change.seconds,from:Math.floor(Date.now()/1000)+now}} : {seconds:change.seconds,next:null};
+  }
   if(what==='take_back') {
     data.requests.unshift(data.uncollected.requests.find(r=>r.proposal_id===change.proposal_id));
     data.uncollected.requests=data.uncollected.requests.filter(r=>r.proposal_id!==change.proposal_id);
@@ -485,6 +513,7 @@ const agentActions = {
   unblock: id=>perform({purpose:'unblock_agent',client_key:id}),
   forget: id=>perform({purpose:'forget_declined',proposal_id:id}),
   'accept-again': id=>perform({purpose:'accept_again',id:previewMode?id:Number(id)}),
+  'put-back': id=>perform({purpose:'put_rule_back',rule_id:id}),
   'forget-all': ()=>perform({purpose:'forget_declined',proposal_id:null}),
   undo: id=>control({control:'undo_decline',batch:id}),
   'take-back': id=>control({control:'take_back',proposal_id:id})
@@ -517,6 +546,7 @@ app.addEventListener('submit',event=>{event.preventDefault();const form=event.ta
   if(form.id==='find-form'){const text=String(values.get('text')).trim(),ending=values.get('order')==='ending';await lookFor(text||ending?{text,ending}:null);return;}
   if(form.id==='always-form'){const days=Number(values.get('days'))||null;await perform({purpose:'reject_always',proposal_id:detail.proposal_id,exact:values.get('what')==='exact',days});revealReview();return;}
   if(form.id.startsWith('wait-')){await perform({purpose:'set_wait',topic:values.get('topic')||null,seconds:Number(values.get('seconds'))||null});return;}
+  if(form.id==='delay-form'){await perform({purpose:'set_rule_delay',seconds:Number(values.get('seconds'))});return;}
   if(form.id==='add-passkey')await perform({purpose:'add_passkey',label:String(values.get('label'))});
   if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await act(()=>registerPasskey(challenge));await refresh({firstEnrollment:true});if(data.native_rings)toast('Your passkey is enrolled. Add a backup when you’re ready.');}
 });});

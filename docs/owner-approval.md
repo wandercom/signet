@@ -108,9 +108,36 @@ end with it, because they show the rule as it was, and so do requests to revoke 
 because the change already ends every unspent grant. Adding a passkey leaves them too.
 Removing one ends every request that waits, in case someone else used it.
 
+### When a changed rule starts to allow more
+
+A rule lets an agent buy without asking you, so a mistake in one, or a yes given in a
+hurry, could cost more than one purchase. After you approve a change of a rule:
+
+- **What it takes away** counts at once: a lower limit, a rule to always ask first, or the
+  removal of a rule that allowed something.
+- **What it adds** starts two days later: a higher limit, a new rule that allows something,
+  or the removal of one that kept something back.
+
+Until then, a purchase that only the change allows comes to you as a request, so your
+agent never waits two days for something that you want today. **Your rules** shows each
+change that waits, when it starts and the rule as it was before. **Put it back** undoes the
+change with a passkey check and counts at once.
+
+Signet doesn't judge which changes allow more. Until a change starts, a purchase has to fit
+the rules as they were and as they are now. If you change the same rule again before then,
+it is still measured from the rule that you started with, and never starts sooner. Going
+back to that rule counts at once.
+
+**When a changed rule may allow more**, in **Your rules**, sets the time, from none to 30
+days. A longer time counts at once. A shorter one starts only after the time that counts
+now, because otherwise it would be a way around it.
+
+The wait is for rules only. A purchase or an external request that you approve is one exact
+thing, and doesn't wait.
+
 ### After you approve
 
-A rule change counts at once. A purchase or an external approval is there for the agent
+The previous section says when a rule change counts. A purchase or an external approval is there for the agent
 to collect, because it may be busy or away when you answer. Nothing is signed until the
 agent asks for the answer. Then it has at most two minutes to use it, and asking again
 gives the same answer and no more time. The agent has to come before the time at which

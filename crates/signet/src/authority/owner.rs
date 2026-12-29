@@ -85,6 +85,14 @@ pub enum OwnerIntent {
         topic: Option<String>,
         seconds: Option<i64>,
     },
+    /// Put a rule back as it was before a change that still waits to count in full.
+    PutRuleBack {
+        rule_id: String,
+    },
+    /// Set how long a change of a rule waits before it allows more.
+    SetRuleDelay {
+        seconds: i64,
+    },
     ResumeRequests,
     UnmuteAgent {
         client_key: String,
@@ -359,6 +367,12 @@ fn decide(
         signature: hex::encode(signature),
     };
     Ok(Decision { claims, signed })
+}
+
+/// The rule in words that the owner can read, where its exact text is still there.
+fn rule_for_review(tx: &Transaction<'_>, rule: &Rule) -> Result<Option<Value>> {
+    let documents = proposals::saved_documents(tx, rule)?;
+    Ok(proposals::rule_review(tx, rule, &documents).ok())
 }
 
 impl OwnerService {
@@ -825,6 +839,17 @@ impl OwnerService {
                 }
                 json!({"title":"Change how long requests wait","topic":topic,"seconds":seconds,"effect":"Requests of this type end after that if you don't answer. This approves nothing."})
             }
+            OwnerIntent::PutRuleBack { rule_id } => {
+                let was = changes::before(&tx, rule_id, time)?;
+                let was = was.map(|rule| rule_for_review(&tx, &rule)).transpose()?;
+                json!({"title":"Put this rule back","rule_id":rule_id,"after":was.flatten(),"effect":"The rule is again as it was before the change, at once. This approves nothing."})
+            }
+            OwnerIntent::SetRuleDelay { seconds } => {
+                if !(0..=changes::LONGEST).contains(seconds) {
+                    return reject("choose up to 30 days");
+                }
+                json!({"title":"Change when a rule may allow more","seconds":seconds,"effect":"What a changed rule takes away always counts at once. A shorter time starts only after the time that counts now."})
+            }
             OwnerIntent::ResumeRequests => {
                 json!({"title":"Accept new requests again","effect":"Your agents can ask you again. This approves nothing."})
             }
@@ -1035,6 +1060,15 @@ impl OwnerService {
                 let changed = waits::set(&tx, topic.as_deref(), *seconds, rev, now())?;
                 json!({"state":"wait_set","changed":changed})
             }
+            OwnerIntent::PutRuleBack { rule_id } => {
+                changes::put_back(&tx, rule_id, now())?;
+                let revision = next_revision(&tx, Some(rule_id), rev, now())?;
+                json!({"state":"put_back","policy_revision":revision})
+            }
+            OwnerIntent::SetRuleDelay { seconds } => {
+                let from = changes::set_delay(&tx, *seconds, now())?;
+                json!({"state":"rule_delay_set","from":from})
+            }
             OwnerIntent::ResumeRequests => {
                 queue::resume(&tx)?;
                 json!({"state":"resumed"})
@@ -1216,26 +1250,43 @@ impl OwnerService {
             name_agent(request, &self.config);
         }
         let waits = waits::all(&tx)?;
+        let rule_delay = changes::delay(&tx, time)?;
         let mut refusals = queue::refusals(&tx, time)?;
         for refusal in &mut refusals {
             name_agent(refusal, &self.config);
         }
         let credentials=tx.prepare("SELECT id,label,created,last_used FROM owner_credentials WHERE revoked=0 ORDER BY created,id")?.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"created_at":r.get::<_,i64>(2)?,"last_used":r.get::<_,Option<i64>>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let starts = changes::starts(&tx, time)?;
+        // A removed rule stays in view while what its removal allows waits.
         let rules = tx
-            .prepare("SELECT id,version,body FROM rules WHERE body IS NOT NULL ORDER BY id")?
-            .query_map([], |r| {
+            .prepare(
+                "SELECT id,version,body FROM rules WHERE body IS NOT NULL OR id IN
+                     (SELECT rule_id FROM rule_changes WHERE until>?1) ORDER BY id",
+            )?
+            .query_map([time], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, u64>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(2)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?
             .into_iter()
             .map(|(id, version, body)| {
+                let change = match starts.get(&id) {
+                    Some(from) => {
+                        let was = changes::before(&tx, &id, time)?;
+                        let new = was.is_none();
+                        let was = was.map(|rule| rule_for_review(&tx, &rule)).transpose()?;
+                        json!({"from":from,"new":new,"before":was.flatten()})
+                    }
+                    None => Value::Null,
+                };
+                let Some(body) = body else {
+                    return Ok(json!({"id":id,"version":version,"rule":null,"review":null,"change":change}));
+                };
                 let rule: Rule = serde_json::from_str(&body)?;
-                let docs = proposals::saved_documents(&tx, &rule)?;
-                let review = proposals::rule_review(&tx, &rule, &docs).ok();
+                let review = rule_for_review(&tx, &rule)?;
                 let mut rule_json = serde_json::to_value(&rule)?;
                 if let Rule::SpendLimit {
                     max_total_minor, ..
@@ -1243,13 +1294,13 @@ impl OwnerService {
                 {
                     rule_json["max_total_minor"] = json!(max_total_minor.to_string());
                 }
-                Ok(json!({"id":id,"version":version,"rule":rule_json,"review":review}))
+                Ok(json!({"id":id,"version":version,"rule":rule_json,"review":review,"change":change}))
             })
             .collect::<Result<Vec<_>>>()?;
         let list = queue::list_name(&tx, time)?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"refusals":refusals,"waits":waits,"stopped":stopped,"undo":undo,"remembered":remembered,"uncollected":uncollected,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"refusals":refusals,"waits":waits,"rule_delay":rule_delay,"stopped":stopped,"undo":undo,"remembered":remembered,"uncollected":uncollected,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

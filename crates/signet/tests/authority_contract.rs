@@ -110,12 +110,38 @@ impl Fixture {
             .unwrap()
             .into()
     }
-    fn mutate(&mut self, m: Mutation) {
+    /// Changes a rule. Returns when what the change adds starts.
+    fn change(&mut self, m: Mutation) -> Option<i64> {
         let grant_id = self.submit(ApprovedAction::RuleMutation { mutation: m });
-        self.revision = self.agent(Command::CommitMutation { grant_id }).unwrap()
-            ["policy_revision"]
-            .as_u64()
-            .unwrap();
+        let done = self.agent(Command::CommitMutation { grant_id }).unwrap();
+        self.revision = done["policy_revision"].as_u64().unwrap();
+        done["allows_more_from"].as_i64()
+    }
+    /// Lets the time pass that a change waits before it allows more.
+    fn start(&self, rule_id: &str) {
+        let db = rusqlite::Connection::open(&self.path).unwrap();
+        let sql = "UPDATE rule_changes SET until=unixepoch() WHERE rule_id=?1";
+        assert_eq!(db.execute(sql, [rule_id]).unwrap(), 1);
+    }
+    /// Changes a rule, and lets all of it count.
+    fn mutate(&mut self, m: Mutation) {
+        let rule_id = match &m {
+            Mutation::Add { rule_id, .. }
+            | Mutation::Edit { rule_id, .. }
+            | Mutation::Remove { rule_id, .. } => rule_id.clone(),
+            Mutation::RevokeGrant { .. } => String::new(),
+        };
+        if self.change(m).is_some() {
+            self.start(&rule_id);
+        }
+    }
+    fn state(&mut self, total: u64) -> &'static str {
+        let answer = self.prepare(purchase(total));
+        match answer["reason"].as_str() {
+            None => "allowed",
+            Some("a rule change that allows this has not started yet") => "later",
+            Some(_) => "asks",
+        }
     }
     fn limit(&mut self) {
         self.mutate(Mutation::Add {
@@ -1299,4 +1325,136 @@ fn offline_verifier_enforces_the_external_decision_limit() {
         );
         assert_eq!(result.is_ok(), accepted, "lifetime {lifetime}");
     }
+}
+
+fn up_to(max_total_minor: u64) -> Rule {
+    Rule::SpendLimit {
+        merchant: "amazon.com".into(),
+        currency: "USD".into(),
+        requirements_digest: "a".repeat(64),
+        max_total_minor,
+    }
+}
+fn edit(rule_id: &str, expected_version: u64, max_total_minor: u64) -> Mutation {
+    Mutation::Edit {
+        rule_id: rule_id.into(),
+        expected_version,
+        rule: up_to(max_total_minor),
+    }
+}
+
+#[test]
+fn what_a_change_adds_waits_and_what_it_takes_away_is_gone_at_once() {
+    let mut f = Fixture::new();
+    let add = |rule_id: &str, max| Mutation::Add {
+        rule_id: rule_id.into(),
+        rule: up_to(max),
+    };
+    let time = || chrono::Utc::now().timestamp();
+    let start = time();
+    let from = f.change(add("limit", 5000)).unwrap();
+    assert!((start..=time()).contains(&(from - 2 * 86_400)));
+    let rule = f.agent(Command::Snapshot).unwrap()["rules"][0].take();
+    assert_eq!(rule["allows_more_from"], from);
+    assert_eq!([5000, 5001].map(|total| f.state(total)), ["later", "asks"]);
+    f.start("limit");
+    let rule = f.agent(Command::Snapshot).unwrap()["rules"][0].take();
+    assert_eq!(rule["allows_more_from"], Value::Null);
+    assert_eq!(f.state(5000), "allowed");
+
+    // More: what was allowed still is, and the rest waits.
+    assert!(f.change(edit("limit", 1, 8000)).is_some());
+    let states = [5000, 5001, 8000, 8001].map(|total| f.state(total));
+    assert_eq!(states, ["allowed", "later", "later", "asks"]);
+    f.start("limit");
+    assert_eq!(f.state(8000), "allowed");
+
+    // Less: at once, and so is going back to what it was until just now.
+    f.change(edit("limit", 2, 2000));
+    assert_eq!(
+        [2000, 2001].map(|total| f.state(total)),
+        ["allowed", "asks"]
+    );
+    f.change(edit("limit", 3, 9000));
+    let states = [8000, 8001].map(|total| f.state(total));
+    assert_eq!(states, ["allowed", "later"]);
+    assert_eq!(f.change(edit("limit", 4, 8000)), None);
+    assert_eq!(
+        [8000, 8001].map(|total| f.state(total)),
+        ["allowed", "asks"]
+    );
+
+    // A lower limit on top takes away at once. Without it, more is allowed, so that waits.
+    f.change(add("lower", 1000));
+    assert_eq!(
+        [1000, 1001].map(|total| f.state(total)),
+        ["allowed", "asks"]
+    );
+    f.start("lower");
+    let remove = |rule_id: &str, expected_version| Mutation::Remove {
+        rule_id: rule_id.into(),
+        expected_version,
+    };
+    f.change(remove("lower", 1));
+    assert_eq!(
+        [1000, 1001].map(|total| f.state(total)),
+        ["allowed", "later"]
+    );
+    f.start("lower");
+    assert_eq!(f.state(8000), "allowed");
+    f.change(remove("limit", 5));
+    assert_eq!(f.state(1), "asks");
+}
+
+#[test]
+fn each_change_waits_its_own_time() {
+    let mut f = Fixture::new();
+    f.limit();
+    let always_ask = Mutation::Add {
+        rule_id: "ask".into(),
+        rule: Rule::RequireConfirmation { category: None },
+    };
+    f.mutate(always_ask);
+    assert_eq!(f.state(5000), "asks");
+    f.change(Mutation::Remove {
+        rule_id: "ask".into(),
+        expected_version: 1,
+    });
+    f.change(edit("amazon-limit", 1, 7000));
+    assert_eq!([5000, 7000].map(|total| f.state(total)), ["later", "later"]);
+    f.start("ask");
+    assert_eq!(
+        [5000, 7000].map(|total| f.state(total)),
+        ["allowed", "later"]
+    );
+    f.start("amazon-limit");
+    assert_eq!(
+        [7000, 7001].map(|total| f.state(total)),
+        ["allowed", "asks"]
+    );
+}
+
+#[test]
+fn a_second_change_does_not_start_any_sooner() {
+    let mut f = Fixture::new();
+    f.limit();
+    let first = f.change(edit("amazon-limit", 1, 6000)).unwrap();
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    let day = "UPDATE rule_changes SET until=until-86400";
+    db.execute(day, []).unwrap();
+    // The new one gets all its time, and is measured from the rule that counts until then.
+    let second = f.change(edit("amazon-limit", 2, 7000)).unwrap();
+    assert!(second >= first);
+    let states = [5000, 5001, 7000, 7001].map(|total| f.state(total));
+    assert_eq!(states, ["allowed", "later", "later", "asks"]);
+    // With no wait of its own, it starts with the first one.
+    f.start("amazon-limit");
+    let first = f.change(edit("amazon-limit", 3, 8000)).unwrap();
+    let none = r#"INSERT INTO meta VALUES ('rule_delay','{"seconds":0,"before":0,"until":0}')"#;
+    db.execute(none, []).unwrap();
+    assert_eq!(f.change(edit("amazon-limit", 4, 9000)), Some(first));
+    let states = [5000, 5001, 7000, 7001].map(|total| f.state(total));
+    assert_eq!(states, ["allowed", "allowed", "allowed", "later"]);
+    f.start("amazon-limit");
+    assert_eq!(f.state(9000), "allowed");
 }

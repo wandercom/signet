@@ -219,6 +219,7 @@ impl Fixture {
 }
 mod answers;
 mod capacity;
+mod changes;
 mod controls;
 mod finding;
 mod refusals;

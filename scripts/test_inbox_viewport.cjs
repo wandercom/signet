@@ -109,6 +109,8 @@ async function drive() {
     page().querySelector('.nav [data-view="rules"]').click();
     check(page().querySelectorAll('[data-action="accept-again"]').length === 2 && fits(), at('the declined rules fit the width'));
     check(page().querySelectorAll('[id^="wait-"] select').length === 2 && fits(), at('the times to wait fit the width'));
+    const waiting = [...page().querySelectorAll('[data-action="put-back"]')];
+    check(waiting.length === 3 && waiting.every(b => b.offsetHeight) && page().getElementById('delay-time').offsetHeight > 0 && fits(), at('the changes that wait fit the width'));
     results.push(name);
   }
 
@@ -157,7 +159,10 @@ const server = http.createServer(async (request, response) => {
     response.statusCode = 502;
     response.end();
   } else if (request.url === '/api/dashboard') {
-    json(response, {waiting: COUNT, requests, rules: [], passkeys: [], policy_revision: 1, next: null,
+    const rule = {kind: 'require_confirmation', category: 'a-long-category'.repeat(12)}, from = 4000000000;
+    json(response, {waiting: COUNT, requests, rule_delay: {seconds: 172800, next: {seconds: 3600, from}},
+      rules: [{new: true, before: null}, {new: false, before: rule}, {new: false, before: rule}].map((change, i) => (
+        {id: `${i}${'long-rule-name'.repeat(12)}`, version: 1, rule: i < 2 ? rule : null, review: null, change: {...change, from}})), passkeys: [], policy_revision: 1, next: null,
       newest: COUNT, stopped: false, groups: {more: false, groups: Array.from({length: 40}, (_, i) => ({client_key: 'f'.repeat(64),
         agent_label: 'An agent', topic: `external:${'a-long-issuer-name'.repeat(5)}${i}`, waiting: 3}))},
       waits: {others: 86400, topics: [{topic: `external:${'issuer'.repeat(20)}`, seconds: 600}]},
