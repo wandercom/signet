@@ -359,8 +359,9 @@ Whoever checks approvals has a copy of `trust.json` too. Once that copy names tw
 `external-verify` refuses to guess which one asked, so give it the new copy and its
 `--client-key` in the same change.
 
-A refused command changes nothing. If it is interrupted, or says that a file is not up to
-date, run the same command again to finish it. After you restore an older copy of the
+A refused command registers nothing. A key that it made stays, and the next run uses it. If
+it is interrupted, or says that the agent is registered but a file is not up to date, run
+the same command again to finish it. After you restore an older copy of the
 database, the command refuses files that name an agent the copy doesn't have, the one you
 are adding included. Put back the files of the same copy first. An agent can't be removed. Block it in the app instead.
 

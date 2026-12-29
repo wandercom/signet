@@ -842,6 +842,8 @@ async fn an_owner_can_register_another_agent_with_its_own_key() {
     ] {
         add(label, key, trust, false);
         assert_eq!((read("trust.json"), read("owner.json")), before);
+        // But for the key, which the next run would use.
+        let _ = fs::remove_file(root.join("second.seed"));
         assert_eq!(files(), listed, "{label} {key} {trust}");
     }
     assert!(!root.join("open/second.seed").exists());
@@ -986,7 +988,7 @@ fn agents_registered_at_the_same_time_are_all_in_the_files() {
 }
 
 #[test]
-fn runs_that_share_a_key_file_leave_the_key_that_was_registered() {
+fn runs_that_share_a_key_file_register_one_key() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     bootstrap(root, "http://localhost:4399", "localhost");
@@ -1024,14 +1026,53 @@ fn runs_that_share_a_key_file_leave_the_key_that_was_registered() {
                 .collect();
             runs.into_iter().map(|run| run.join().unwrap()).collect()
         });
-        let added: Vec<_> = results.iter().filter(|r| r["ok"] == true).collect();
-        let label = format!("Agent {round}");
-        assert_eq!(add("service/authority.sqlite", &label, &key)["ok"], true);
-        for result in &added {
-            let kept = file_signer::load_agent(&root.join(&key)).unwrap();
-            assert_eq!(result["client_key"], hex::encode(kept.public_key_ed25519()));
+        let kept = file_signer::load_agent(&root.join(&key)).unwrap();
+        for (n, result) in results.iter().enumerate() {
+            match n % 2 {
+                0 => assert_eq!(
+                    result["error"],
+                    "authorization rejected: another agent has this name"
+                ),
+                _ => assert_eq!(result["client_key"], hex::encode(kept.public_key_ed25519())),
+            }
         }
     }
+    // A refused key stays, and the next run uses it.
+    let taken = add("service/authority.sqlite", "Local agent", "kept.seed");
+    assert_eq!(taken["ok"], false);
+    let kept = file_signer::load_agent(&root.join("kept.seed")).unwrap();
+    let added = add("service/authority.sqlite", "Kept", "kept.seed");
+    assert_eq!(added["client_key"], hex::encode(kept.public_key_ed25519()));
+}
+
+/// The file can be read, and nothing can be put beside it, not even by root.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_cannot_be_written_is_named_and_nothing_is_registered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    bootstrap(root, "http://localhost:4399", "localhost");
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let database = fs::read(root.join("service/authority.sqlite")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_signet"))
+        .current_dir(root)
+        .args(["owner-add-agent", "--database", "service/authority.sqlite"])
+        .args(["--trust-config", "/dev/fd/0"])
+        .args(["--owner-config", "service/owner.json"])
+        .args(["--agent-label", "Second", "--agent-key-file", "second.seed"])
+        .stdin(fs::File::open(root.join("service/trust.json")).unwrap())
+        .output()
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = refused["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("nothing is registered, because /dev/fd/0 could not be written: "),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(root.join("service/authority.sqlite")).unwrap(),
+        database
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -191,12 +191,14 @@ pub enum ExternalError {
         dir: PathBuf,
         cleanup: io::Error,
     },
-    /// The store has the new agent, and a file that should name it could not be written.
+    /// A configuration file could not be written, and nothing was registered.
+    #[error("nothing is registered, because {} could not be written: {error}", file.display())]
+    Unwritable { file: PathBuf, error: io::Error },
+    /// The store has the new agent, and the files may not name it.
     #[error(
-        "the agent is registered, but {} is not up to date ({error}): run the same command again before a restart",
-        file.display()
+        "the agent is registered, but {at} ({error}): run the same command again before a restart"
     )]
-    Unpublished { file: PathBuf, error: io::Error },
+    Unpublished { at: String, error: AuthorityError },
 }
 
 impl From<serde_json::Error> for ExternalError {
@@ -456,6 +458,7 @@ fn add_agent(
     label: &str,
     key_file: &Path,
 ) -> std::result::Result<Value, ExternalError> {
+    use std::os::unix::fs::PermissionsExt;
     let same_files = |trust: &AuthorityConfig, config: &OwnerConfig| {
         same_service(trust_path, "authority_id", "agent_keys", &json!(trust))?;
         same_service(owner_path, "user_id", "agent_labels", &json!(config))
@@ -463,13 +466,19 @@ fn add_agent(
     // Before a key is made, and while the new agent isn't in the store: files that name it
     // already come from a newer copy of the store.
     owner::with_configuration(database, same_files)?;
-    let created = !key_file.try_exists()?;
-    if created {
-        // Whole or not at all, and never over a key that came in the meantime.
+    if !key_file.try_exists()? {
+        let parent = fs::symlink_metadata(directory(key_file))?;
+        if !parent.is_dir() || parent.permissions().mode() & 0o7777 != 0o700 {
+            return Err(Rejected("agent key requires mode 0600 in a 0700 directory").into());
+        }
+        // Whole or not at all, and never over a key that came in the meantime. It stays if
+        // the agent is refused: another run may be registering it, and the next one uses it.
         let (bytes, _) = new_seed();
-        staged(key_file, &*bytes, directory(key_file))?
-            .persist_noclobber(key_file)
-            .map_err(|failed| failed.error)?;
+        let made = staged(key_file, &*bytes, directory(key_file))?.persist_noclobber(key_file);
+        match made.map_err(|failed| failed.error) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            made => drop(made?),
+        }
     }
     // Also for a key that an earlier run made and may not have got this far with.
     fs::File::open(directory(key_file))?.sync_all()?;
@@ -479,46 +488,26 @@ fn add_agent(
             (owner_path, serde_json::to_vec_pretty(config)?),
         ])
     };
-    let public_key = || -> Result<String> {
-        let agent = file_signer::load_agent(key_file)?;
-        Ok(hex::encode(agent.public_key_ed25519()))
-    };
-    let register = || -> Result<Value> {
-        let client = public_key()?;
-        owner::add_agent(database, &client, label, |trust, config| {
-            // A run that was refused may have taken the key away since it was read.
-            if public_key()? != client {
-                return Err(Rejected("agent key file changed while registering"));
-            }
-            same_files(trust, config)?;
-            // Find out that the files can't be written while nothing is registered yet.
-            for (path, bytes) in files(trust, config)? {
-                staged(path, &bytes, path)?;
-            }
-            Ok(())
-        })?;
-        Ok(json!({"ok":true,"client_key":client,"agent_label":label}))
-    };
-    let registered = match register() {
-        Ok(registered) => registered,
-        Err(refused) => {
-            // Nothing was registered, so leave nothing that this run made, unless another
-            // run has registered this very key since.
-            if created {
-                let _ = owner::with_configuration(database, |trust, _| match public_key() {
-                    Ok(client) if trust.agent_keys.contains(&client) => Ok(()),
-                    _ => Ok(fs::remove_file(key_file)?),
-                });
-            }
-            return Err(refused.into());
+    let client = hex::encode(file_signer::load_agent(key_file)?.public_key_ed25519());
+    let mut unwritable = None;
+    owner::add_agent(database, &client, label, |trust, config| {
+        same_files(trust, config)?;
+        // Find out that the files can't be written while nothing is registered yet.
+        for (path, bytes) in files(trust, config)? {
+            staged(path, &bytes, path).inspect_err(|_| unwritable = Some(path.to_owned()))?;
         }
-    };
+        Ok(())
+    })
+    .map_err(|refused| match (unwritable, refused) {
+        (Some(file), AuthorityError::Io(error)) => ExternalError::Unwritable { file, error },
+        (_, refused) => refused.into(),
+    })?;
     // The database has decided. What it holds now goes to the files while nothing else can
     // write to it, so the last of several runs at once leaves every agent in them.
-    let mut unpublished = database;
+    let mut at = "its files may not name it".to_owned();
     owner::with_configuration(database, |trust, config| {
         for (path, bytes) in files(trust, config)? {
-            unpublished = path;
+            at = format!("{} is not up to date", path.display());
             staged(path, &bytes, path)?
                 .persist(path)
                 .map_err(|failed| failed.error)?;
@@ -526,14 +515,8 @@ fn add_agent(
         }
         Ok(())
     })
-    .map_err(|failed| ExternalError::Unpublished {
-        file: unpublished.to_owned(),
-        error: match failed {
-            AuthorityError::Io(error) => error,
-            other => io::Error::other(other),
-        },
-    })?;
-    Ok(registered)
+    .map_err(|error| ExternalError::Unpublished { at, error })?;
+    Ok(json!({"ok":true,"client_key":client,"agent_label":label}))
 }
 
 #[cfg(not(unix))]
