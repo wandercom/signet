@@ -1029,6 +1029,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
       {id: 'more', version: 2, rule: {}, review: limit('9000'), change: {from: starts, new: false, before: limit('5000'), to: 1}},
       {id: 'lost', version: 2, rule: {}, review: limit('9100'), change: {from: starts, new: false, before: null}},
       {id: 'new', version: 1, rule: {}, review: limit('700'), change: {from: starts, new: true, before: null}},
+      {id: 'brief', version: 2, rule: null, review: null, change: {from: starts, new: true, before: null, to: 0}},
       {id: 'gone', version: 3, rule: null, review: null, change: {from: starts, new: false, before: {kind: 'require_confirmation', category: '<toys>'}}},
       {id: 'gone too', version: 3, rule: null, review: null, change: {from: starts, new: false, before: null}}];
     waiting[0].review = {kind: 'rule_edit', title: 'More', rule_id: 'more', expected_version: 2, before: limit('1'), after: limit('2'), effect: 'Change it.'};
@@ -1060,6 +1061,9 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     assert.ok(tiles[id].includes(`<strong>${says}, until ${start}.</strong>`), id);
     assert.match(tiles[id], new RegExp(`data-action="put-back" data-id="${id}"[^>]*>${button}, with passkey<`));
   }
+  // A rule that was added and removed again has nothing to go back to.
+  assert.ok(tiles.brief.includes(`<strong>You removed this rule. What it kept back still needs your yes, until ${start}.</strong>`));
+  assert.doesNotMatch(tiles.brief, /put-back|As it was/);
   assert.match(tiles.more, /Up to USD 90\.00[^]*<summary>As it was before<[^]*Up to USD 50\.00/);
   assert.match(tiles.lost, /<summary>As it was before<[^]*The earlier text is unavailable here\./);
   assert.doesNotMatch(tiles.new + tiles.gone, /As it was before/);

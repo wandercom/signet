@@ -248,6 +248,8 @@ fn a_shorter_delay_waits_as_well() {
     // What waited from before still does, also after another change of the same rule.
     let kept = i.lamps(Some(2), Some(7000))["allows_more_from"].clone();
     assert_eq!(kept, more);
+    i.sql("UPDATE earlier_rules SET until=until-60 WHERE version=0");
+    assert_eq!(i.first_rule()["change"]["from"], more);
     i.all_start();
     let now = i.lamps(Some(3), Some(9000));
     assert_eq!(now["allows_more_from"], Value::Null);
