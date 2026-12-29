@@ -69,6 +69,11 @@ async function drive() {
     check(decline.offsetHeight > 0 && decline.textContent === 'Decline 1 picked', at('the picked request counts'));
     check(title().textContent === 'Request 120', at('picking opens nothing'));
     check(fits(), at('the inbox fits the width'));
+    // So does the form that turns the open request into a rule, which stays folded.
+    const always = page().querySelector('.always'), what = page().getElementById('always-what');
+    check(!what.checkVisibility(), at('the rule form starts folded'));
+    always.open = true;
+    check(what.checkVisibility() && fits(), at('the rule form fits the width'));
     // Finding and grouping stay folded until they are wanted.
     const finder = page().querySelector('.finder'), words = page().getElementById('find-text');
     check(!words.checkVisibility(), at('the finder starts folded'));
@@ -95,6 +100,8 @@ async function drive() {
     wider.textContent = '.tile button { letter-spacing: .1em; }';
     page().head.append(wider);
     check(fits(), at('the agents fit the width in a wider font'));
+    page().querySelector('.nav [data-view="rules"]').click();
+    check(page().querySelectorAll('[data-action="accept-again"]').length === 2 && fits(), at('the declined rules fit the width'));
     results.push(name);
   }
 
@@ -146,6 +153,7 @@ const server = http.createServer(async (request, response) => {
     json(response, {waiting: COUNT, requests, rules: [], passkeys: [], policy_revision: 1, next: null,
       newest: COUNT, stopped: false, groups: {more: false, groups: Array.from({length: 40}, (_, i) => ({client_key: 'f'.repeat(64),
         agent_label: 'An agent', topic: `external:${'a-long-issuer-name'.repeat(5)}${i}`, waiting: 3}))},
+      refusals: [true, false].map((exact, id) => ({...requests[0], id, exact, topic: `external:${'issuer'.repeat(20)}`, until: null, used: 12, last_used: 1800000000})),
       undo: [], remembered: {more: true, requests: requests.slice(0, 2).map(r => ({...r, until: 4000000000}))}, agents: [{client_key: 'f'.repeat(64), agent_label: 'An agent',
         waiting: COUNT, newest: COUNT, blocked: false, muted_until: null}]});
   } else if (request.url === '/api/find') {

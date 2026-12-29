@@ -218,6 +218,7 @@ impl Fixture {
 mod capacity;
 mod controls;
 mod finding;
+mod refusals;
 mod repeats;
 fn authenticator() -> Authenticator {
     WebauthnAuthenticator::new(SoftPasskey::new(true))

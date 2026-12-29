@@ -4,7 +4,7 @@ use super::*;
 
 impl Inbox {
     /// Ask for the external request that `effect` names, in the agent's own `words`.
-    fn external_as(&mut self, issuer: &str, effect: &str, words: &str) -> Result<Value> {
+    pub(super) fn external_as(&mut self, issuer: &str, effect: &str, words: &str) -> Result<Value> {
         self.send(Command::ProposeApproval {
             action: ApprovedAction::External {
                 issuer: issuer.into(),
@@ -48,7 +48,7 @@ impl Inbox {
         self.dashboard()["waiting"].clone()
     }
 }
-fn name(request: &Value) -> String {
+pub(super) fn name(request: &Value) -> String {
     request["proposal_id"].as_str().unwrap().into()
 }
 
