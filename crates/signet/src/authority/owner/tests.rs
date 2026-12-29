@@ -173,7 +173,8 @@ impl Fixture {
                 mutation: Mutation::Add {
                     rule_id: id(),
                     rule: Rule::RequireConfirmation {
-                        category: Some("electronics".into()),
+                        // No two of these ask for the same rule.
+                        category: Some(id()[..32].into()),
                     },
                 },
             },
@@ -216,6 +217,7 @@ impl Fixture {
 }
 mod capacity;
 mod controls;
+mod repeats;
 fn authenticator() -> Authenticator {
     WebauthnAuthenticator::new(SoftPasskey::new(true))
 }
@@ -1108,12 +1110,16 @@ fn backup_registration_cannot_adopt_epoch_after_authorizing_key_revocation() {
 }
 
 impl Fixture {
+    /// A request for something that no other request asks for.
     fn external(&mut self) -> String {
+        self.external_for(&id())
+    }
+    fn external_for(&mut self, request: &str) -> String {
         let body = "Review this action\n<literal> & terms";
         let proposal = self.propose(
             ApprovedAction::External {
                 issuer: "local-agent".into(),
-                request_digest: hash("exact action"),
+                request_digest: hash(request),
                 document: hash(body),
             },
             BTreeMap::from([(hash(body), body.into())]),
@@ -1186,7 +1192,7 @@ fn external_decision_is_atomic_and_recoverable_after_restart() {
     let mut f = Fixture::new();
     let mut auth = authenticator();
     f.enroll(&mut auth);
-    let proposal_id = f.external();
+    let proposal_id = f.external_for("exact action");
     let intent = OwnerIntent::Approve {
         proposal_id: proposal_id.clone(),
     };
@@ -1449,7 +1455,8 @@ fn each_kind_of_request_is_listed_with_only_the_fields_the_inbox_shows() {
         (
             &rule,
             json!({"kind":"rule_add","title":title(&rule),
-                "after":{"kind":"require_confirmation","category":"electronics"}}),
+                "after":{"kind":"require_confirmation",
+                    "category":rule["review"]["after"]["category"]}}),
         ),
         (
             &purchase,
@@ -1459,7 +1466,7 @@ fn each_kind_of_request_is_listed_with_only_the_fields_the_inbox_shows() {
         (
             &external,
             json!({"kind":"external","title":title(&external),
-                "request_digest":hash("exact action")}),
+                "request_digest":external["review"]["request_digest"]}),
         ),
     ]
     .into_iter()

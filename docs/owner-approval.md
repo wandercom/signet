@@ -97,6 +97,19 @@ they would have expired anyway. Until those 30 seconds are over, the agent sees
 the request as still pending, so an undo never takes back an answer that it has. The
 declined requests keep counting toward the agent's limit for those 30 seconds.
 
+An agent that repeats a request gets the one it already has: the one that still waits,
+or the same no for an hour after a decline. Neither puts anything new in the list, and
+neither makes a wait or a no last longer. Signet compares what the request would do,
+never how the agent describes it: the issuer and digest of an external request, the
+exact purchase, or the exact rule change. The owner keeps reading the text that came
+first. If any of that differs, it is a new request. After an approval, an expired
+wait or a change to the rules, the same request can be made again.
+
+**Declined earlier**, in the **Agents** view, lists each remembered no with its end.
+A passkey lets the agent ask one of them again, or all of them. That approves nothing.
+An agent can still avoid the memory by changing the request a little each time. The
+limit on waiting requests, a mute and a block are there for that.
+
 The **Agents** view shows each registered agent with what it has waiting:
 
 | Control | What it does | Needs a passkey |
@@ -106,6 +119,7 @@ The **Agents** view shows each registered agent with what it has waiting:
 | **Mute** | Hides one agent's requests from the list for an hour or a day, and closes one that is open. They still count for that agent, and expire as usual. | No |
 | **Show again** | Ends the mute early. | Yes |
 | **Block** | Refuses every message from one agent, also where a standing rule would allow the action. Declines what it has waiting, without an undo. A purchase grant that it already has can't be reserved. | No |
+| **Let it ask again**, **Forget them all** | Forgets a remembered no, so the same request can come back. | Yes |
 | **Unblock** | Lets the agent ask again. What was declined stays declined. | Yes |
 
 Controls that only take something away act at once in a signed-in session, so they

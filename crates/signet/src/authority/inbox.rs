@@ -168,9 +168,7 @@ pub(crate) fn page(conn: &Connection, rev: u64, now: i64, before: Option<i64>) -
     };
     let mut rows: Vec<(i64, Value)> = conn
         .prepare(&format!(
-            "SELECT filed,id,client,expires,json_extract(review,'$.kind','$.title',
-                 '$.request_digest','$.purchase.currency','$.purchase.total_minor',
-                 '$.after.kind','$.after.category')
+            "SELECT filed,id,client,expires,{SUMMARY}
              FROM ({picked}) JOIN owner_proposals ON owner_proposals.rowid=filed
              ORDER BY turn, filed DESC"
         ))?
@@ -202,8 +200,12 @@ pub(crate) fn page(conn: &Connection, rev: u64, now: i64, before: Option<i64>) -
     let requests: Vec<Value> = rows.into_iter().map(|(_, request)| request).collect();
     Ok(json!({"waiting":waiting,"requests":requests,"next":next,"newest":newest}))
 }
-/// The part of a review that the inbox list shows.
-fn summary_review(
+/// The fields of a review that `summary_review` reads. They leave SQLite in one pass over
+/// the review, and the exact text stays there.
+pub(crate) const SUMMARY: &str = "json_extract(review,'$.kind','$.title','$.request_digest',
+    '$.purchase.currency','$.purchase.total_minor','$.after.kind','$.after.category')";
+/// The part of a review that a list shows.
+pub(crate) fn summary_review(
     [kind, title, request_digest, currency, total_minor, after, category]: [Value; 7],
 ) -> Value {
     let mut review = json!({"kind":kind,"title":title});

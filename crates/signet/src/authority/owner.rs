@@ -71,6 +71,10 @@ pub enum OwnerIntent {
     UnblockAgent {
         client_key: String,
     },
+    /// Let one declined request, or all of them, be asked again.
+    ForgetDeclined {
+        proposal_id: Option<String>,
+    },
     AddPasskey {
         label: String,
     },
@@ -670,6 +674,14 @@ impl OwnerService {
                 let client = registered(&self.authority.config, client_key)?;
                 json!({"title":"Unblock this agent","agent_label":agent_label(&self.config, client),"effect":"It can ask you again, and your standing rules apply to it again. The requests that the block declined stay declined."})
             }
+            OwnerIntent::ForgetDeclined { proposal_id } => {
+                let title = if proposal_id.is_some() {
+                    "Let this request be asked again"
+                } else {
+                    "Let every declined request be asked again"
+                };
+                json!({"title":title,"effect":"It can come back to your list. This approves nothing."})
+            }
             OwnerIntent::AddPasskey { label: name } => {
                 if !valid_label(name) || credentials.len() >= 8 {
                     return reject("invalid passkey name or capacity");
@@ -908,6 +920,10 @@ impl OwnerService {
                 queue::unblock(&tx, client_key)?;
                 json!({"state":"unblocked"})
             }
+            OwnerIntent::ForgetDeclined { proposal_id } => {
+                let forgotten = queue::forget(&tx, proposal_id.as_deref(), rev, now())?;
+                json!({"state":"forgotten","forgotten":forgotten})
+            }
             OwnerIntent::AddPasskey { .. } => json!({"state":"registration_authorized"}),
             OwnerIntent::RevokePasskey {
                 credential_id: target,
@@ -1037,6 +1053,10 @@ impl OwnerService {
         }
         let stopped = queue::stopped(&tx)?;
         let undo = queue::undoable_batches(&tx, rev, time)?;
+        let mut remembered = queue::remembered(&tx, rev, time)?;
+        for request in remembered["requests"].as_array_mut().into_iter().flatten() {
+            name_agent(request, &self.config);
+        }
         let credentials=tx.prepare("SELECT id,label,created,last_used FROM owner_credentials WHERE revoked=0 ORDER BY created,id")?.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"created_at":r.get::<_,i64>(2)?,"last_used":r.get::<_,Option<i64>>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let rules = tx
             .prepare("SELECT id,version,body FROM rules WHERE body IS NOT NULL ORDER BY id")?
@@ -1066,7 +1086,7 @@ impl OwnerService {
         let list = queue::list_name(&tx, time)?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"stopped":stopped,"undo":undo,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"stopped":stopped,"undo":undo,"remembered":remembered,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

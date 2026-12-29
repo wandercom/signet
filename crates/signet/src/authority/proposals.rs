@@ -5,14 +5,35 @@ use std::collections::BTreeMap;
 
 pub(crate) fn schema(connection: &Connection) -> Result<()> {
     let external = inbox::EXTERNAL;
-    connection.execute_batch(&format!(
+    connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS owner_proposals (
         id TEXT PRIMARY KEY, client TEXT NOT NULL, revision INTEGER NOT NULL,
         expires INTEGER NOT NULL, action TEXT NOT NULL, review TEXT NOT NULL,
-        state TEXT NOT NULL DEFAULT 'pending', grant_id TEXT);
-        DROP INDEX IF EXISTS owner_proposals_waiting;
+        state TEXT NOT NULL DEFAULT 'pending', grant_id TEXT);",
+    )?;
+    // Databases from before repeats were recognized don't have these two.
+    for (column, kind) in [
+        ("effect", "TEXT"),
+        ("remembered", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let missing: bool = connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('owner_proposals') WHERE name=?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if missing {
+            connection.execute_batch(&format!(
+                "ALTER TABLE owner_proposals ADD COLUMN {column} {kind}"
+            ))?;
+        }
+    }
+    connection.execute_batch(&format!(
+        "DROP INDEX IF EXISTS owner_proposals_waiting;
         CREATE INDEX IF NOT EXISTS owner_proposals_inbox
             ON owner_proposals(state,revision,expires,client,{external});
+        CREATE INDEX IF NOT EXISTS owner_proposals_effect ON owner_proposals(client,effect);
+        CREATE INDEX IF NOT EXISTS owner_proposals_remembered
+            ON owner_proposals(revision,remembered) WHERE remembered>0;
         CREATE TABLE IF NOT EXISTS external_approvals (
             proposal_id TEXT PRIMARY KEY REFERENCES owner_proposals(id), signed TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS owner_documents(digest TEXT PRIMARY KEY,body TEXT NOT NULL);",
@@ -172,6 +193,58 @@ fn current_rule(tx: &Transaction<'_>, id: &str, docs: &BTreeMap<String, String>)
     let body: String = tx.query_row("SELECT body FROM rules WHERE id=?1", [id], |r| r.get(0))?;
     rule_review(tx, &serde_json::from_str(&body)?, docs)
 }
+/// Names what a request would do, whatever the agent writes about it: the same external
+/// request, the same purchase in a newer quote, or the same rule change.
+fn effect(
+    config: &AuthorityConfig,
+    client: &str,
+    action: &ApprovedAction,
+    now: i64,
+) -> Result<String> {
+    let exact = match action {
+        ApprovedAction::External {
+            issuer,
+            request_digest,
+            ..
+        } => json!(["external", issuer, request_digest]),
+        ApprovedAction::Purchase { quote: signed } => {
+            json!(["purchase", quote(config, signed, client, now)?.purchase])
+        }
+        // An agent picks the new rule's ID, so another ID doesn't make another rule.
+        ApprovedAction::RuleMutation {
+            mutation: Mutation::Add { rule, .. },
+        } => json!(["add rule", rule]),
+        ApprovedAction::RuleMutation { mutation } => json!(["change rule", mutation]),
+    };
+    Ok(hex::encode(Sha256::digest(exact.to_string().as_bytes())))
+}
+/// The request that a repeat gets instead of a new one: the same agent's last request for
+/// the same effect, while it waits, or while the owner's no to it is remembered.
+fn earlier(
+    tx: &Transaction<'_>,
+    client: &str,
+    effect: &str,
+    rev: u64,
+    now: i64,
+) -> Result<Option<Value>> {
+    let last: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT id,expires,review FROM owner_proposals
+             WHERE rowid=(SELECT MAX(rowid) FROM owner_proposals WHERE client=?1 AND effect=?2)
+               AND revision=?3 AND iif(state='pending',expires,remembered)>?4",
+            params![client, effect, rev, now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, expires, review)) = last else {
+        return Ok(None);
+    };
+    let state = status(tx, &id, client, rev, now)?["state"].take();
+    let review: Value = serde_json::from_str(&review)?;
+    Ok(Some(
+        json!({"proposal_id":id,"state":state,"expires_at":expires,"policy_revision":rev,"review":review}),
+    ))
+}
 pub(crate) fn create(
     tx: &Transaction<'_>,
     c: &AuthorityConfig,
@@ -199,6 +272,10 @@ pub(crate) fn create(
     } else {
         MAX_TTL
     };
+    let effect = effect(c, client, action, now)?;
+    if let Some(earlier) = earlier(tx, client, &effect, rev, now)? {
+        return Ok(earlier);
+    }
     // External proposals can wait up to a day, so they have their own queue:
     // filling it never blocks this client's purchases or rule changes.
     let external = matches!(action, ApprovedAction::External { .. });
@@ -219,7 +296,7 @@ pub(crate) fn create(
         .unwrap_or(now + wait)
         .min(now + wait);
     let id = id();
-    tx.execute("INSERT INTO owner_proposals(id,client,revision,expires,action,review) VALUES (?1,?2,?3,?4,?5,?6)",params![id,client,rev,expires,serde_json::to_string(action)?,serde_json::to_string(&review)?])?;
+    tx.execute("INSERT INTO owner_proposals(id,client,revision,expires,action,review,effect) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![id,client,rev,expires,serde_json::to_string(action)?,serde_json::to_string(&review)?,effect])?;
     Ok(
         json!({"proposal_id":id,"state":"pending","expires_at":expires,"policy_revision":rev,"review":review}),
     )

@@ -45,11 +45,11 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, list, time;
+  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, list, time;
 
   const open = async (count, before) => {
     waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
-    stored = new Map(); tabs = []; native = stopped = false; undo = []; list = '1.0'; time = Math.floor(Date.now() / 1000);
+    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; list = '1.0'; time = Math.floor(Date.now() / 1000);
     agents = [{client_key: 'f'.repeat(64), agent_label: 'An <agent>', blocked: false, muted_until: null}];
     before?.();
     return openTab();
@@ -79,7 +79,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
         agents: Object.fromEntries(agents.map(a => [a.client_key, a.agent_label])), requests: [], rules: [], passkeys: []}
         : ({waiting: listed().length, requests: summaries(listed()), rules: [], list, time,
         passkeys: [{id: 'key1', label: 'My key'}, {id: 'key2', label: 'My other key'}],
-        newest: waiting[0]?.filed ?? null, stopped, undo,
+        newest: waiting[0]?.filed ?? null, stopped, undo, remembered,
         agents: agents.map(a => ({waiting: waiting.length, newest: waiting[0]?.filed ?? null, ...a})),
         policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
       '/api/requests': body => {
@@ -249,7 +249,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   await page.press('reject', 'p1');
   assert.deepEqual(calls('/api/request').map(([, b]) => b.proposal_id), ['p0']);
   assert.ok(page.html().includes(shownText('p0')) && !page.rows().includes('p1'));
-  assert.equal(page.nodes.notice.textContent, 'Request declined.');
+  assert.equal(page.nodes.notice.textContent, '1 request declined. Asking again gets the same no for an hour.');
   assert.equal(page.nodes.focused, 'review-title');
 
   // Whatever is sent, nothing from before it stays while the answer is on its way or if
@@ -516,7 +516,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   waiting = waiting.filter(p => !ended.includes(p));
   await page.press('reject-picked');
   assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'reject_selected', proposal_ids: ['p0', 'p2']});
-  assert.equal(page.nodes.notice.textContent, '2 requests declined.');
+  assert.equal(page.nodes.notice.textContent, '2 requests declined. Asking again gets the same no for an hour.');
   assert.deepEqual(page.rows(), ['p1']);
   assert.equal(page.state('picked.size'), 0);
   // The decline can be undone from every view, in any tab, without a passkey.
@@ -599,6 +599,52 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     assert.deepEqual([ending.hidden, over.hidden], [false, true]);
     assert.match(page.nodes.expiry.textContent, /^Expires in 1:[23]\d$/);
   }
+
+  // What the owner declined a moment ago stays declined when an agent repeats it, until
+  // the owner lets it be asked again with a passkey.
+  page = await open(2);
+  const declinedView = () => page.press('view', undefined, {view: 'agents'});
+  await declinedView();
+  assert.doesNotMatch(page.html(), /Declined earlier|data-action="forget/);
+  const old = {...queue(1)[0], proposal_id: 'old', until: time + 1800};
+  const spent = {proposal_id: 'spent', agent_label: 'A <shop>', until: time + 60, review: {kind: 'purchase', title: 'A <lamp>',
+    purchase: {currency: 'USD', total_minor: '7500'}}};
+  remembered = {requests: [old, spent], more: false};
+  await page.press('refresh');
+  assert.match(page.html(), /Declined earlier/);
+  assert.match(page.html(), /data-action="forget" data-id="old"[^]*A &lt;lamp&gt;[^]*USD 75\.00 · A &lt;shop&gt;[^]*data-action="forget" data-id="spent"/);
+  assert.doesNotMatch(page.html(), /<shop>|<lamp>|Older ones aren’t shown/);
+  assert.ok(page.html().includes(new Date(old.until * 1000).toLocaleTimeString()));
+  remembered.more = true;
+  await page.press('refresh');
+  assert.match(page.html(), /Older ones aren’t shown/);
+  for (const [action, id, count, news] of [
+    ['forget', 'old', 1, '1 request can be asked again. Nothing was approved.'],
+    ['forget-all', undefined, 3, '3 requests can be asked again. Nothing was approved.']]) {
+    sent(page, 'forgotten', {forgotten: count});
+    asked.length = 0;
+    await page.press(action, id);
+    assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'forget_declined', proposal_id: id ?? null});
+    assert.equal(calls('/api/control').length, 0);
+    assert.equal(page.nodes.notice.textContent, news);
+  }
+  // The preview keeps them too, except what a block ended.
+  page = await openTab(true);
+  await page.settle();
+  await page.press('reject', 'lamp');
+  await page.press('reject-all');
+  await declinedView();
+  assert.deepEqual(page.state('data.remembered.requests.map(r => r.proposal_id)').join(), 'electronics,limit,lamp');
+  await page.press('forget', 'limit');
+  assert.equal(page.state('data.remembered.requests.map(r => r.proposal_id)').join(), 'electronics,lamp');
+  await page.press('forget-all');
+  assert.doesNotMatch(page.html(), /Declined earlier/);
+  page = await openTab(true);
+  await page.settle();
+  await declinedView();
+  for (const step of ['block-review', 'block']) await page.press(step, page.state('data.agents[0].client_key'));
+  assert.match(page.html(), /Blocked\. Everything/);
+  assert.doesNotMatch(page.html(), /Declined earlier/);
 
   // The preview hides what a muted agent asked, as the service does.
   page = await openTab(true);

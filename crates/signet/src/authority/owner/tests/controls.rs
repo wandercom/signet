@@ -39,6 +39,9 @@ impl Inbox {
     pub(super) fn confirm(&mut self, intent: OwnerIntent) -> Value {
         self.f.authenticate(&mut self.auth, intent)
     }
+    pub(super) fn answer(&mut self, start: &Value) -> PublicKeyCredential {
+        self.f.response(&mut self.auth, start)
+    }
     pub(super) fn control(&mut self, control: OwnerControl) -> Result<Value> {
         self.f.service.control(&self.f.sid, &self.f.csrf, &control)
     }
@@ -95,7 +98,9 @@ pub(super) fn ask() -> Command {
         action: ApprovedAction::RuleMutation {
             mutation: Mutation::Add {
                 rule_id: id(),
-                rule: Rule::RequireConfirmation { category: None },
+                rule: Rule::RequireConfirmation {
+                    category: Some(id()[..32].into()),
+                },
             },
         },
         documents: BTreeMap::new(),

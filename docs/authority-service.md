@@ -216,6 +216,11 @@ states for this kind are `pending`, `rejected`, `expired` (including a supersede
 pending revision) and `approved`. A declined proposal reads `pending` for as long
 as the owner can still undo the decline (30 seconds), and `rejected` after that.
 Nothing can approve it in between unless the owner undoes the decline first.
+A proposal for the same effect as the client's own last one returns that proposal
+instead of a new one while it is pending, and for an hour after the owner declined
+it. The reply has the original `proposal_id`, `review` and `expires_at`, and the
+`state` is `rejected` once a decline can't be undone any more. A client that wants
+two of the same external action needs two request digests.
 A stop refuses new proposals with `the owner stopped new requests`. A blocked
 client's messages all fail with `the owner blocked this agent`. See
 [When there are too many requests](owner-approval.md#when-there-are-too-many-requests).

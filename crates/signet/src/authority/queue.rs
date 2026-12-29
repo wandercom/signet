@@ -10,6 +10,8 @@ use super::*;
 pub(crate) const UNDO_SECONDS: i64 = 30;
 /// Longest mute. A longer one is a block, which the agent can see.
 const MUTE_SECONDS: i64 = 30 * 86_400;
+/// How long a repeat of a declined request gets the same no, without reaching the owner.
+pub(crate) const REMEMBER_SECONDS: i64 = 3600;
 
 const STOPPED: &str = "the owner stopped new requests";
 const BLOCKED: &str = "the owner blocked this agent";
@@ -190,7 +192,7 @@ pub(crate) fn decline(
     let mut declined = Vec::new();
     // Prepared once, because there can be as many as the inbox holds.
     let mut end = tx.prepare(
-        "UPDATE owner_proposals SET state='rejected'
+        "UPDATE owner_proposals SET state='rejected',remembered=?4
          WHERE id=?1 AND state='pending' AND expires>?2 AND revision=?3",
     )?;
     let mut keep = tx.prepare(&format!(
@@ -199,7 +201,7 @@ pub(crate) fn decline(
         inbox::EXTERNAL
     ))?;
     for id in ids {
-        if end.execute(params![id, now, rev])? == 1 {
+        if end.execute(params![id, now, rev, now + REMEMBER_SECONDS])? == 1 {
             keep.execute(params![id, batch, undo_until])?;
             declined.push(id);
         }
@@ -242,7 +244,7 @@ pub(crate) fn undoable_in(
 /// It approves nothing.
 pub(crate) fn undo(tx: &Transaction<'_>, batch: &str, rev: u64, now: i64) -> Result<usize> {
     let restored = tx.execute(
-        "UPDATE owner_proposals SET state='pending'
+        "UPDATE owner_proposals SET state='pending',remembered=0
          WHERE state='rejected' AND expires>?2 AND revision=?3 AND id IN
              (SELECT proposal_id FROM declines WHERE batch=?1 AND undo_until>?2)",
         params![batch, now, rev],
@@ -253,6 +255,54 @@ pub(crate) fn undo(tx: &Transaction<'_>, batch: &str, rev: u64, now: i64) -> Res
     }
     list_changed(tx)?;
     Ok(restored)
+}
+pub(crate) fn remembered_sql() -> String {
+    format!(
+        "SELECT id,client,remembered,{} FROM owner_proposals
+         WHERE revision=?1 AND remembered>0 AND remembered>?2
+         ORDER BY remembered DESC LIMIT ?3",
+        inbox::SUMMARY
+    )
+}
+/// The declined requests that a repeat gets its no from, newest first. The index covers
+/// only `remembered>0`, so each query on it says that in so many words.
+pub(crate) fn remembered(conn: &Connection, rev: u64, now: i64) -> Result<Value> {
+    let mut rows = conn
+        .prepare(&remembered_sql())?
+        .query_map(params![rev, now, inbox::INBOX_PAGE + 1], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .map(|row| {
+            let (id, client, until, review) = row?;
+            let review = inbox::summary_review(serde_json::from_str(&review)?);
+            Ok(json!({"proposal_id":id,"client_key":client,"until":until,"review":review}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let more = rows.len() as u64 > inbox::INBOX_PAGE;
+    rows.truncate(inbox::INBOX_PAGE as usize);
+    Ok(json!({"requests":rows,"more":more}))
+}
+/// Lets one declined request, or all of them, be asked again.
+pub(crate) fn forget(
+    tx: &Transaction<'_>,
+    proposal_id: Option<&str>,
+    rev: u64,
+    now: i64,
+) -> Result<usize> {
+    let forgotten = tx.execute(
+        "UPDATE owner_proposals SET remembered=0
+         WHERE revision=?2 AND remembered>0 AND remembered>?3 AND (?1 IS NULL OR id=?1)",
+        params![proposal_id, rev, now],
+    )?;
+    if forgotten == 0 {
+        return reject("this no is not remembered any more");
+    }
+    Ok(forgotten)
 }
 /// Declines that can still be undone, newest first.
 pub(crate) fn undoable_batches(conn: &Connection, rev: u64, now: i64) -> Result<Vec<Value>> {
