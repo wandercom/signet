@@ -279,9 +279,17 @@ function looking() {
   const what=[look.text&&`“${look.text}”`,look.topic&&topicLabel(look.topic),look.client_key&&agentName(look.client_key)].filter(Boolean).join(' · ') || 'Everything';
   return `<p class="found" id="found" tabindex="-1">${data.next?'At least ':''}${data.requests.length} found: ${h(what)}${look.ending?', soonest to expire first':''}. <button type="button" class="link" data-action="look-everywhere">Show everything</button></p>`;
 }
+// A yes is there for the agent until its request would have ended, and the owner can still
+// take it back. What the agent collected is out of the owner's hands.
+function uncollected() {
+  const {requests=[],more}=data.uncollected||{};
+  if(!requests.length) return '';
+  const rows=requests.map(r=>`<div class="record-row"><strong>${h(requestTitle(r))}</strong><p>${requestAbout(r)} · ${h(r.agent_label)}<br>There for it until ${h(new Date(r.until*1000).toLocaleString())}</p><button type="button" class="secondary" data-action="take-back" data-id="${h(r.proposal_id)}" aria-label="Take back your yes to ${h(r.agent_label)}: ${h(requestTitle(r))}">Take back</button></div>`).join('');
+  return `<section class="tile uncollected"><h3>Approved, not collected yet</h3><p>The agent hasn’t come for these. Once it does, it has two minutes to use one. Until then, you can take your yes back.</p>${rows}${more?'<p>Only those that end soonest are shown.</p>':''}</section>`;
+}
 function inbox() {
   const muted=mutedCount() ? `<p class="queue-muted">${mutedCount()} more from muted agents. <button type="button" class="link" data-action="view" data-view="agents">See agents</button></p>` : '';
-  if(!data.requests.length && !look) return `<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p>${muted}</section>`;
+  if(!data.requests.length && !look) return `<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p>${muted}</section>${uncollected()}`;
   const pickable=Math.min(data.requests.length,MOST_PICKED);
   const open=detail ? reviewCard(detail)
     : opening ? '<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>'
@@ -290,7 +298,7 @@ function inbox() {
     : '<section class="empty"><h2>No request is open.</h2><p>Something didn’t load. Refresh to try again.</p></section>';
   return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waitingCount()}</p>${finder()}${looking()}
     <div class="queue-tools"><button type="button" class="secondary" id="reject-picked" data-action="reject-picked" ${picked.size?'':'hidden'}>${pickedText()}</button>${pickable>1?`<button type="button" class="link" data-action="pick-shown">Pick the ${pickable} shown</button>`:''}${waitingCount()>1&&!look?`<button type="button" class="link" data-action="reject-all">Decline all ${waitingCount()}</button>`:''}<button type="button" class="link" data-action="view" data-view="agents">Stop, mute or block</button></div>
-    <div class="queue">${data.requests.map(requestRow).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}${muted}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${open}</div>`;
+    <div class="queue">${data.requests.map(requestRow).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}${muted}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${open}</div>${uncollected()}`;
 }
 // What the owner set for each agent. Stopping, muting and blocking take effect at once.
 // Undoing them asks for a passkey.
@@ -307,7 +315,7 @@ function agentTile(agent) {
   const actions=agent.blocked ? button('unblock','Unblock with passkey')
     : `${agent.waiting&&!isMuted(agent)&&!previewMode?button('look-agent','See what it asks'):''}${agent.waiting?button('reject-agent',`Decline all ${agent.waiting}`):''}${isMuted(agent)?button('unmute','Show again with passkey')
       :button('mute','Mute for an hour','secondary','data-seconds="3600"')+button('mute','Mute for a day','secondary','data-seconds="86400"')}${button('block-review','Block')}`;
-  const confirm=blockTarget===agent.client_key ? `<div class="danger-confirm"><p>Block <strong>${h(agent.agent_label)}</strong>? ${agent.waiting?`The ${agent.waiting} it has waiting ${agent.waiting===1?'is':'are'} declined for good. `:''}Its messages are refused, even where a standing rule would allow the action. An external approval that it already received can still be used until it expires.</p><div class="actions">${button('block','Block now','primary')}<button type="button" class="secondary" data-action="cancel-block">Keep it</button></div></div>` : '';
+  const confirm=blockTarget===agent.client_key ? `<div class="danger-confirm"><p>Block <strong>${h(agent.agent_label)}</strong>? ${agent.waiting?`The ${agent.waiting} it has waiting ${agent.waiting===1?'is':'are'} declined for good. `:''}${data.uncollected?.requests.some(r=>r.client_key===agent.client_key)?'What you approved and it didn’t collect is taken away. ':''}Its messages are refused, even where a standing rule would allow the action. An external approval that it already received can still be used until it expires.</p><div class="actions">${button('block','Block now','primary')}<button type="button" class="secondary" data-action="cancel-block">Keep it</button></div></div>` : '';
   return `<article class="tile"><h3>${h(agent.agent_label)}</h3><p class="rule-version" title="Registered agent fingerprint">${h(short(agent.client_key))} · ${agent.waiting} waiting</p><p>${state}</p>${full}<div class="actions">${actions}</div>${confirm}</article>`;
 }
 function agents() {
@@ -384,7 +392,7 @@ function resetPreview(){
   session={authenticated:true,enrolled:true};view='inbox';selected='lamp';detail=null;revokeTarget=null;
   const expires_at=Math.floor(Date.now()/1000)+86400;
   const agent={agent_label:'Your personal agent',client_key:'fictional-preview-agent',expires_at};
-  picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],remembered:{requests:[],more:false},refusals:[],waits:{others:86400,topics:[]},muted:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
+  picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],remembered:{requests:[],more:false},uncollected:{requests:[],more:false},refusals:[],waits:{others:86400,topics:[]},muted:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
     {...agent,proposal_id:'lamp',review:{kind:'purchase',title:'The desk lamp you picked.',purchase:{merchant:'amazon.com',currency:'USD',total_minor:'7500',quantity:1,item:'Desk lamp',item_id:'Preview lamp · warm white',category:'home',requirements:'Warm light, dimmable, and the size you chose.',terms:'One purchase. No subscription or paid add-ons.',fulfillment:'Standard delivery to your approved address.'},effect:'Approve this lamp at this total, just once. Your Amazon spending limit stays USD 50.00.'}},
     {...agent,proposal_id:'electronics',review:{kind:'rule_add',title:'Ask before buying electronics.',rule_id:'electronics-confirm',before:null,after:{kind:'require_confirmation',category:'electronics'},effect:'Add this exact rule once. This does not approve a purchase.'}},
     {...agent,proposal_id:'limit',review:{kind:'rule_edit',title:'A little more room for essentials.',rule_id:'amazon-limit',expected_version:1,before:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'},after:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'8000',requirements:'Household essentials matching the item, size and delivery you chose.'},effect:'Change this one limit from USD 50.00 to USD 80.00. Other rules stay in place.'}}
@@ -397,13 +405,13 @@ async function perform(intent) {
       if(!p||p.expires_at<=Date.now()/1000)throw new Error('This preview request expired. Reset to explore again.');
       if(intent.purpose==='approve'&&p.review.kind.startsWith('rule_')) {
         if(p.review.kind==='rule_edit') data.rules=data.rules.filter(r=>r.id!==p.review.rule_id);
-        data.rules.push({id:p.review.rule_id,version:(p.review.expected_version||0)+1,rule:p.review.after});data.requests=data.requests.filter(r=>r.review.rule_id!==p.review.rule_id);
+        data.rules.push({id:p.review.rule_id,version:(p.review.expected_version||0)+1,rule:p.review.after});data.requests=data.requests.filter(r=>r.review.rule_id!==p.review.rule_id);data.uncollected.requests=[];
         toast('Rule changed in the preview. Your other requests still wait.');
-      }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);if(intent.purpose==='reject')rememberInPreview([p]);toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased.');}
+      }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);if(intent.purpose==='reject')rememberInPreview([p]);else data.uncollected.requests.push({...p,until:p.expires_at});toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased, and you can take it back.');}
     }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});toast('Backup shown in the preview. No real credential was created.');}
-    else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];data.muted=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
+    else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];data.muted=[];data.uncollected.requests=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
     else changeAgents(intent);
-  }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose.startsWith('reject'))selected=null;toast(agentNews(result)||(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.'));}
+  }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose.startsWith('reject'))selected=null;toast(agentNews(result)||(result.state==='approved'?`Approved once. It’s there for the agent until ${new Date(result.collect_by*1000).toLocaleString()}, and you can take it back until the agent collects it.`:result.state==='committed'?'Your exact rule change is now active.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.'));}
   await refresh();
 }
 const plural = (count,word) => `${count} ${word}${count===1?'':'s'}`;
@@ -411,6 +419,7 @@ function agentNews(result) {
   return {stopped:'New requests are stopped.',resumed:'Your agents can ask you again.',muted:'Muted. Its requests don’t show in your list.',
     unmuted:'Its requests show in your list again.',unblocked:'Unblocked. It can ask you again.',undone:`${plural(result.restored,'request')} back in your list. Nothing was approved.`,
     blocked:`Blocked.${result.declined?` ${plural(result.declined,'request')} declined.`:''}`,rejected:`${plural(result.declined||1,'request')} declined. ${result.every_time?'From now on, that happens without asking you.':'Asking again gets the same no for an hour.'}`,
+    taken_back:'Taken back. The request waits for you again, and nothing is approved.',
     wait_set:`Saved.${result.changed?` It also applies to ${plural(result.changed,'request')} that already waited.`:''} Nothing was approved.`,
     accepted_again:'Removed. If the agent asks again, you’ll see it. Nothing was approved.',
     forgotten:`${plural(result.forgotten,'request')} can be asked again. Nothing was approved.`}[result.state];
@@ -442,12 +451,17 @@ function changeAgents(change) {
   }
   if(what==='stop_requests' || what==='resume_requests') data.stopped=what==='stop_requests';
   if(what==='block_agent' || what==='unblock_agent') agent.blocked=what==='block_agent';
+  if(what==='block_agent') data.uncollected.requests=[];
   if(what==='mute_agent') {agent.muted_until=Math.floor(Date.now()/1000)+change.seconds;data.muted=data.requests;data.requests=[];}
   if(what==='unmute_agent') {agent.muted_until=null;data.requests=data.muted;data.muted=[];}
   if(what==='forget_declined') data.remembered.requests=data.remembered.requests.filter(r=>change.proposal_id && r.proposal_id!==change.proposal_id);
   if(what==='set_wait') {
     data.waits.topics=data.waits.topics.filter(w=>w.topic!==change.topic);
     if(!change.topic) data.waits.others=change.seconds; else if(change.seconds) data.waits.topics.push({topic:change.topic,seconds:change.seconds});
+  }
+  if(what==='take_back') {
+    data.requests.unshift(data.uncollected.requests.find(r=>r.proposal_id===change.proposal_id));
+    data.uncollected.requests=data.uncollected.requests.filter(r=>r.proposal_id!==change.proposal_id);
   }
   if(what==='accept_again') data.refusals=data.refusals.filter(r=>r.id!==change.id);
   blockTarget=null;
@@ -472,7 +486,8 @@ const agentActions = {
   forget: id=>perform({purpose:'forget_declined',proposal_id:id}),
   'accept-again': id=>perform({purpose:'accept_again',id:previewMode?id:Number(id)}),
   'forget-all': ()=>perform({purpose:'forget_declined',proposal_id:null}),
-  undo: id=>control({control:'undo_decline',batch:id})
+  undo: id=>control({control:'undo_decline',batch:id}),
+  'take-back': id=>control({control:'take_back',proposal_id:id})
 };
 async function run(work){if(busy)return;busy=true;errorBox.hidden=true;app.setAttribute('aria-busy','true');app.classList.add('is-busy');try{await work();}catch(error){failure(error);}finally{busy=false;app.classList.remove('is-busy');app.setAttribute('aria-busy','false');tick();}if(outdated)run(refresh);}
 app.addEventListener('click',event=>{const button=event.target.closest('button[data-action]');if(!button||busy)return;const action=button.dataset.action;

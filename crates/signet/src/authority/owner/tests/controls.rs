@@ -191,6 +191,7 @@ fn a_muted_agent_waits_unseen_and_hides_no_one_else() {
 #[test]
 fn a_blocked_agent_is_refused_everywhere_until_a_passkey_unblocks_it() {
     let mut i = Inbox::new();
+    // Approved, but not collected.
     let approved = i.external();
     i.confirm(OwnerIntent::Approve {
         proposal_id: approved.clone(),
@@ -222,7 +223,7 @@ fn a_blocked_agent_is_refused_everywhere_until_a_passkey_unblocks_it() {
     let block = OwnerControl::BlockAgent {
         client_key: client_key.clone(),
     };
-    assert_eq!(i.control(block.clone()).unwrap()["declined"], 2);
+    assert_eq!(i.control(block.clone()).unwrap()["declined"], 3);
     assert_eq!(i.control(block).unwrap()["declined"], 0);
     assert_eq!(i.listed(), sorted([&other]));
     let dashboard = i.dashboard();
@@ -249,7 +250,7 @@ fn a_blocked_agent_is_refused_everywhere_until_a_passkey_unblocks_it() {
     i.swap();
 
     i.confirm(OwnerIntent::UnblockAgent { client_key });
-    for id in &waiting {
+    for id in waiting.iter().chain([&approved]) {
         assert_eq!(i.state(id), "rejected");
     }
     let signed = i.executor_message(consume);

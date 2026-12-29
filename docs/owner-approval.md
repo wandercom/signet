@@ -54,11 +54,12 @@ Approval binds a server-held WebAuthn challenge to that proposal's complete acti
 and review, owner session, credential epoch, revision and expiry. After verification:
 
 - A rule mutation is signed and committed atomically, once.
-- A purchase gets one short-lived exact grant. No merchant purchase happens here.
-  The separate authenticated executor must reserve and perform it under the core's
-  idempotency and reconciliation contract.
+- A purchase gets one short-lived exact grant when the agent comes for it. No merchant
+  purchase happens here. The separate authenticated executor must reserve and perform it
+  under the core's idempotency and reconciliation contract.
 - An external approval gives the requesting agent a signed decision for another
-  system. Signet issues no grant, changes no rule and performs no external action.
+  system when it comes for it. Signet issues no grant, changes no rule and performs no
+  external action.
 - A decline ends only the requests that it names, after fresh verification. Nothing
   can approve them any more, and for 30 seconds the owner can undo it.
 
@@ -72,7 +73,8 @@ name (for example, `local-agent`) and readable text are claims made by that agen
 Signet displays the document as plain text, preserving spaces and line breaks.
 Expand **Request digest** to compare the full value with the requesting system.
 The inbox shows the actual expiry. [You set how long each type waits](#how-long-a-request-waits).
-The signed decision still lasts at most two minutes.
+The signed decision still lasts at most two minutes from
+[when the agent comes for it](#after-you-approve).
 Check the expiry before choosing **Approve with passkey** or **Decline**. Both
 choices need a new verified assertion. A passkey check that was already open can't
 finish after the request expires, any rule changes or a credential is added or
@@ -105,6 +107,25 @@ A change to a rule leaves the other questions waiting. Only requests about that 
 end with it, because they show the rule as it was, and so do requests to revoke a grant,
 because the change already ends every unspent grant. Adding a passkey leaves them too.
 Removing one ends every request that waits, in case someone else used it.
+
+### After you approve
+
+A rule change counts at once. A purchase or an external approval is there for the agent
+to collect, because it may be busy or away when you answer. Nothing is signed until the
+agent asks for the answer. Then it has at most two minutes to use it, and asking again
+gives the same answer and no more time. The agent has to come before the time at which
+the request would have ended.
+
+**Approved, not collected yet**, under the list, shows what still waits for its agent.
+**Take back** needs no passkey, because it only makes the request an open question again.
+Once the agent has collected the answer, it can't be taken back.
+
+What else ends an answer that wasn't collected:
+
+- **A block** of the agent ends all of its answers, for good.
+- **Removing a passkey** ends every answer, in case someone else used it.
+- **A change to a rule, or a new passkey,** ends one to a purchase, as it ends every grant
+  that wasn't spent. One to an external request stays, because no rule has a part in it.
 
 ### When there are too many requests
 
@@ -140,8 +161,9 @@ or the same no for an hour after a decline. Neither puts anything new in the lis
 neither makes a wait or a no last longer. Signet compares what the request would do,
 never how the agent describes it: the issuer and digest of an external request, the
 exact purchase, or the exact rule change. The owner keeps reading the text that came
-first. If any of that differs, it is a new request. After an approval or an expired
-wait, the same request can be made again.
+first. If any of that differs, it is a new request. While an approval is there to collect,
+a repeat gets that one. After it is collected, or after a wait that ended, the same request
+can be made again.
 
 **Declined earlier**, in the **Agents** view, lists each remembered no with its end.
 A passkey lets the agent ask one of them again, or all of them. That approves nothing.
@@ -173,10 +195,11 @@ The **Agents** view shows each registered agent with what it has waiting:
 | **Accept requests again** | Ends the stop. | Yes |
 | **Mute** | Hides one agent's requests from the list for an hour or a day, and closes one that is open. They still count for that agent, and expire as usual. | No |
 | **Show again** | Ends the mute early. | Yes |
-| **Block** | Refuses every message from one agent, also where a standing rule would allow the action. Declines what it has waiting, without an undo. A purchase grant that it already has can't be reserved. | No |
+| **Block** | Refuses every message from one agent, also where a standing rule would allow the action. Declines what it has waiting, without an undo, and takes away what you approved and it didn't collect. A purchase grant that it already has can't be reserved. | No |
 | **Let it ask again**, **Forget them all** | Forgets a remembered no, so the same request can come back. | Yes |
 | **Decline this every time** | Says no to the same request, or to every one of its type from that agent, without asking the owner. | Yes |
 | **Ask me again** | Removes such a rule. What was declined stays declined. | Yes |
+| **Take back** | Takes away an approval that the agent didn't collect yet. The request waits again. | No |
 | **Unblock** | Lets the agent ask again. What was declined stays declined. | Yes |
 
 Controls that only take something away act at once in a signed-in session, so they

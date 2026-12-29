@@ -7,7 +7,7 @@ const HOUR: i64 = 3600;
 const DAY: i64 = 86_400;
 
 impl Inbox {
-    fn ask_for(&mut self, issuer: &str, valid_for: Option<i64>) -> Value {
+    pub(super) fn ask_for(&mut self, issuer: &str, valid_for: Option<i64>) -> Value {
         let words = id();
         self.send(Command::ProposeApproval {
             action: ApprovedAction::External {
@@ -27,7 +27,7 @@ impl Inbox {
         })
     }
     /// How long a request waits from its arrival, as the agent gets it.
-    fn wait_of(&mut self, request: &Value) -> i64 {
+    pub(super) fn wait_of(&mut self, request: &Value) -> i64 {
         let (expires, arrived): (i64, i64) = self
             .service
             .authority
@@ -44,18 +44,18 @@ impl Inbox {
         assert_eq!(status["expires_at"], expires);
         expires - arrived
     }
-    fn state_of(&mut self, request: &Value) -> Value {
+    pub(super) fn state_of(&mut self, request: &Value) -> Value {
         self.call(Command::ApprovalStatus {
             proposal_id: name(request),
         })["state"]
             .clone()
     }
-    fn approve(&mut self, request: &Value) -> Value {
+    pub(super) fn approve(&mut self, request: &Value) -> Value {
         self.confirm(OwnerIntent::Approve {
             proposal_id: name(request),
         })
     }
-    fn add_passkey(&mut self, key: &mut Authenticator) {
+    pub(super) fn add_passkey(&mut self, key: &mut Authenticator) {
         let start = self.confirm(OwnerIntent::AddPasskey {
             label: "Backup".into(),
         });
@@ -69,11 +69,11 @@ impl Inbox {
             .finish_registration(sid, csrf, challenge, &response)
             .unwrap();
     }
-    fn proposed(&mut self, mutation: Mutation) -> Value {
+    pub(super) fn proposed(&mut self, mutation: Mutation) -> Value {
         self.propose(ApprovedAction::RuleMutation { mutation }, BTreeMap::new())
     }
 }
-fn confirming(rule_id: &str, category: &str) -> Mutation {
+pub(super) fn confirming(rule_id: &str, category: &str) -> Mutation {
     Mutation::Add {
         rule_id: rule_id.into(),
         rule: Rule::RequireConfirmation {

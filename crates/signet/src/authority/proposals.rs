@@ -226,7 +226,8 @@ fn effect(
     Ok(hex::encode(Sha256::digest(exact.to_string().as_bytes())))
 }
 /// The request that a repeat gets instead of a new one: the same agent's last request for
-/// the same effect, while it waits, or while the owner's no to it is remembered.
+/// the same effect, while it waits, while the owner's yes to it is there to collect, or while
+/// the owner's no to it is remembered.
 fn earlier(
     tx: &Transaction<'_>,
     client: &str,
@@ -238,7 +239,7 @@ fn earlier(
         .query_row(
             "SELECT id,expires,review FROM owner_proposals
              WHERE rowid=(SELECT MAX(rowid) FROM owner_proposals WHERE client=?1 AND effect=?2)
-               AND revision=?3 AND iif(state='pending',expires,remembered)>?4",
+               AND revision=?3 AND iif(state IN ('pending','allowed'),expires,remembered)>?4",
             params![client, effect, rev, now],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -340,8 +341,15 @@ pub(crate) fn status(
         .optional()?;
     let (state, grant, expires, revision, kind) =
         row.ok_or(AuthorityError::Rejected("unknown proposal"))?;
-    let state = if state == "pending" && (expires <= now || revision != rev) {
+    let waits = ["pending", "allowed"].contains(&state.as_str());
+    let state = if waits && (expires <= now || revision != rev) {
         "expired"
+    } else if state == "allowed" {
+        // The owner said yes, and nothing is signed until the agent comes for it.
+        return Ok(
+            json!({"proposal_id":id,"kind":kind,"state":"approved","collected":false,
+            "grant_id":grant,"expires_at":expires}),
+        );
     } else if state == "rejected"
         && expires > now
         && revision == rev

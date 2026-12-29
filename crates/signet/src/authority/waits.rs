@@ -92,9 +92,10 @@ pub(crate) fn all(conn: &Connection) -> Result<Value> {
     Ok(json!({"others":longest(conn, OTHERS)?,"topics":topics}))
 }
 /// Keeps the requests that wait, and the no's that are remembered, when the rules change.
-/// An approval given under the old rules still ends, but a question stays a question. Two
-/// kinds go: one about the very rule that changed, because its text shows how that rule was,
-/// and one to revoke a grant, because the change already ended every unspent grant.
+/// A grant given under the old rules still ends, collected or not, but a question stays a
+/// question. Two kinds go: one about the very rule that changed, because its text shows how
+/// that rule was, and one to revoke a grant, because the change already ended every unspent
+/// grant. A yes to an external request stays there to collect: no rule has a part in it.
 pub(crate) fn keep(
     tx: &Transaction<'_>,
     rule: Option<&str>,
@@ -104,7 +105,8 @@ pub(crate) fn keep(
 ) -> Result<()> {
     tx.execute(
         "UPDATE owner_proposals SET revision=?1
-         WHERE revision=?2 AND (state='pending' AND expires>?3 OR remembered>0 AND remembered>?3)
+         WHERE revision=?2 AND (state='pending' AND expires>?3 OR remembered>0 AND remembered>?3
+               OR state='allowed' AND expires>?3 AND json_extract(action,'$.kind')='external')
            AND topic!='grant_revoke'
            AND (?4 IS NULL OR json_extract(review,'$.rule_id') IS NOT ?4)",
         params![new, old, now, rule],
