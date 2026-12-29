@@ -725,7 +725,7 @@ fn needs_approval(tx: &Transaction<'_>, p: &Purchase, now: i64) -> Result<Option
     let rules = changes::rules(tx, now)?;
     let seen: Vec<_> = rules.iter().map(|versions| &versions[..1]).collect();
     let reason = ask_under(tx, &seen, p)?;
-    if reason.is_some() {
+    if reason.is_some() || rules.iter().all(|versions| versions.len() == 1) {
         return Ok(reason);
     }
     let all: Vec<_> = rules.iter().map(Vec::as_slice).collect();
@@ -773,7 +773,8 @@ fn ask_under(
                 _ => {}
             }
         }
-        limited |= limits == versions.len();
+        // An order that repeats another also has to pass the check against it below.
+        limited |= limits + repeats == versions.len();
         reordered |= repeats == versions.len();
     }
     for prior in reorders {

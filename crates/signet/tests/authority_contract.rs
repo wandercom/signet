@@ -1496,6 +1496,20 @@ fn a_repeat_order_waits_like_any_other_rule() {
 }
 
 #[test]
+fn a_limit_that_becomes_a_repeat_order_allows_what_both_do() {
+    let mut f = Fixture::new();
+    let receipt_id = f.receipt(purchase(6000));
+    f.limit();
+    f.change(Mutation::Edit {
+        rule_id: "amazon-limit".into(),
+        expected_version: 1,
+        rule: Rule::Reorder { receipt_id },
+    });
+    let states = [5000, 5001, 6000, 6001].map(|total| f.state(total));
+    assert_eq!(states, ["allowed", "later", "later", "asks"]);
+}
+
+#[test]
 fn each_change_waits_its_own_time() {
     let mut f = Fixture::new();
     f.limit();

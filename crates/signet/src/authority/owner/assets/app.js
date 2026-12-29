@@ -255,9 +255,11 @@ function ruleDelay() {
 function ruleChange(r) {
   const c=r.change;
   if(!c) return '';
-  const what=c.new ? 'This rule is new. What it allows still needs your yes' : !r.rule ? 'You removed this rule. What it kept back still needs your yes'
+  const what=!r.rule ? 'You removed this rule. What it kept back still needs your yes' : c.new ? 'This rule is new. What it allows still needs your yes'
     : 'You changed this rule. What it takes away already counts, and what it adds still needs your yes';
   const before=c.new||!r.rule ? '' : `<details class="always"><summary>As it was before</summary>${c.before?summary(c.before):'<p class="rule-text">The earlier text is unavailable here.</p>'}</details>`;
+  // Added and removed again, so there is nothing to put back.
+  if(c.new&&!r.rule) return `<p><strong>${what}, until ${clock(c.from)}.</strong></p>`;
   return `<p><strong>${what}, until ${clock(c.from)}.</strong></p>${before}<button type="button" class="secondary" data-action="put-back" data-id="${h(r.id)}" aria-label="${c.new?'Remove':'Put back'}: ${h(r.id)}">${c.new?'Remove it again':'Put it back'}, with passkey</button>`;
 }
 // How long questions of one type wait for an answer. Some matter for days, some for minutes.
