@@ -391,12 +391,7 @@ pub fn add_agent(
     check_parent(database)?;
     let mut connection = connect(database)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let pinned = |table: &str| -> Result<String> {
-        let sql = format!("SELECT value FROM {table} WHERE key='config'");
-        Ok(tx.query_row(&sql, [], |r| r.get(0))?)
-    };
-    let mut trust: AuthorityConfig = serde_json::from_str(&pinned("meta")?)?;
-    let mut config: OwnerConfig = serde_json::from_str(&pinned("owner_meta")?)?;
+    let (mut trust, mut config) = pinned(&tx)?;
     if !valid_label(label) {
         return reject("invalid agent name");
     }
@@ -420,6 +415,31 @@ pub fn add_agent(
     prepare(&trust, &config)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Read what the store holds, and use it while no other process can write to the store.
+pub fn with_configuration(
+    database: &Path,
+    publish: impl FnOnce(&AuthorityConfig, &OwnerConfig) -> Result<()>,
+) -> Result<()> {
+    check_parent(database)?;
+    let mut connection = connect(database)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (trust, config) = pinned(&tx)?;
+    publish(&trust, &config)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn pinned(tx: &rusqlite::Transaction<'_>) -> Result<(AuthorityConfig, OwnerConfig)> {
+    let value = |table: &str| -> Result<String> {
+        let sql = format!("SELECT value FROM {table} WHERE key='config'");
+        Ok(tx.query_row(&sql, [], |r| r.get(0))?)
+    };
+    Ok((
+        serde_json::from_str(&value("meta")?)?,
+        serde_json::from_str(&value("owner_meta")?)?,
+    ))
 }
 
 impl OwnerService {

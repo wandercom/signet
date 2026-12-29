@@ -824,6 +824,11 @@ async fn an_owner_can_register_another_agent_with_its_own_key() {
     let mut other: Value = serde_json::from_slice(&before.0).unwrap();
     other["authority_id"] = json!("another service");
     fs::write(root.join("other.json"), other.to_string()).unwrap();
+    // Nor is a file changed that names an agent the database doesn't, as after a restore.
+    let mut newer: Value = serde_json::from_slice(&before.0).unwrap();
+    let agents = newer["agent_keys"].as_array_mut().unwrap();
+    agents.push(json!("c".repeat(64)));
+    fs::write(root.join("newer.json"), newer.to_string()).unwrap();
     let listed = files();
     for (label, key, trust) in [
         ("Local agent", "second.seed", config), // another agent has this name
@@ -831,6 +836,7 @@ async fn an_owner_can_register_another_agent_with_its_own_key() {
         ("Second", "service/agent.seed", config), // the first agent's own key
         ("Second", "open/second.seed", config),
         ("Second", "second.seed", "other.json"),
+        ("Second", "second.seed", "newer.json"),
         ("Second", "second.seed", "missing.json"),
     ] {
         add(label, key, trust, false);
@@ -908,4 +914,104 @@ async fn an_owner_can_register_another_agent_with_its_own_key() {
         "authorization rejected: agent request rejected by service"
     );
     server.abort();
+}
+
+#[test]
+fn agents_registered_at_the_same_time_are_all_in_the_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    bootstrap(root, "http://localhost:4399", "localhost");
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let added: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..8)
+            .map(|n| {
+                scope.spawn(move || {
+                    let (label, key) = (format!("Agent {n}"), format!("{n}.seed"));
+                    let args = [
+                        "owner-add-agent",
+                        "--database",
+                        "service/authority.sqlite",
+                        "--trust-config",
+                        "service/trust.json",
+                        "--owner-config",
+                        "service/owner.json",
+                        "--agent-label",
+                        &label,
+                        "--agent-key-file",
+                        &key,
+                    ];
+                    let added = cli(root, &args, &[], true);
+                    added["client_key"].as_str().unwrap().to_owned()
+                })
+            })
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    let read = |name: &str| fs::read(root.join("service").join(name)).unwrap();
+    let trust: signet::authority::AuthorityConfig =
+        serde_json::from_slice(&read("trust.json")).unwrap();
+    let owner: OwnerConfig = serde_json::from_slice(&read("owner.json")).unwrap();
+    for client in &added {
+        assert!(trust.agent_keys.contains(client));
+        assert!(owner.agent_labels.contains_key(client));
+    }
+    assert_eq!(trust.agent_keys.len(), 9);
+    Authority::open(&root.join("service/authority.sqlite"), trust).unwrap();
+    // No half-made file stays behind.
+    let hidden = |dir: &Path| {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with('.')
+            })
+            .count()
+    };
+    assert_eq!((hidden(root), hidden(&root.join("service"))), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_that_is_not_an_object_is_reported_like_any_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    bootstrap(root, "http://localhost:4399", "localhost");
+    for body in [
+        "[\"error\"]",
+        "\"error\"",
+        "7",
+        "null",
+        "not JSON",
+        "{\"error\":7}",
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://localhost:{port}/api/agent");
+        let router = axum::Router::new().route(
+            "/api/agent",
+            axum::routing::post(move || async move { (axum::http::StatusCode::BAD_GATEWAY, body) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let digest = "a".repeat(64);
+        let args = [
+            "agent-propose-external",
+            "--endpoint",
+            &endpoint,
+            "--trust-config",
+            "service/trust.json",
+            "--agent-key-file",
+            "service/agent.seed",
+            "--issuer",
+            "local-agent",
+            "--request-digest",
+            &digest,
+            "--document",
+            "-",
+        ];
+        assert_eq!(
+            cli(root, &args, b"Read the notes", false)["error"],
+            "authorization rejected: agent request rejected by service",
+            "{body}"
+        );
+        server.abort();
+    }
 }

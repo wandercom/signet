@@ -9,7 +9,7 @@ use signet::authority::{
     *,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -304,15 +304,18 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn seed(path: &Path) -> Result<String> {
+fn new_seed() -> (Zeroizing<[u8; 32]>, String) {
     let mut bytes = Zeroizing::new([0_u8; 32]);
     OsRng.fill_bytes(&mut *bytes);
+    let public = ed25519_dalek::SigningKey::from_bytes(&bytes).verifying_key();
+    (bytes, hex::encode(public.to_bytes()))
+}
+
+#[cfg(unix)]
+fn seed(path: &Path) -> Result<String> {
+    let (bytes, public) = new_seed();
     write_private(path, &*bytes)?;
-    Ok(hex::encode(
-        ed25519_dalek::SigningKey::from_bytes(&bytes)
-            .verifying_key()
-            .to_bytes(),
-    ))
+    Ok(public)
 }
 
 #[cfg(unix)]
@@ -389,14 +392,54 @@ fn populate(
 }
 
 /// Read a configuration file, and check that it is this service's by a value that never
-/// changes. A wrong path must not be overwritten.
+/// changes, and that every agent it names is registered. A wrong path must not be
+/// overwritten, nor the files of a live service from an older copy of its database.
 #[cfg(unix)]
-fn same_service(path: &Path, name: &str, expected: &Value) -> Result<()> {
+fn same_service(path: &Path, id: &str, agents: &str, expected: &Value) -> Result<()> {
     let found: Value = serde_json::from_slice(&read(fs::File::open(path)?, MAX_MESSAGE)?)?;
-    if found[name] != *expected {
+    if found[id] != expected[id] {
         return Err(Rejected("configuration file is for another service"));
     }
+    let named = |config: &Value| -> BTreeSet<String> {
+        match &config[agents] {
+            Value::Object(labels) => labels.keys().cloned().collect(),
+            Value::Array(keys) => keys
+                .iter()
+                .filter_map(|key| Some(key.as_str()?.to_owned()))
+                .collect(),
+            _ => BTreeSet::new(),
+        }
+    };
+    if !named(&found).is_subset(&named(expected)) {
+        return Err(Rejected(
+            "configuration file has an agent that the database does not",
+        ));
+    }
     Ok(())
+}
+
+/// The new content of `path` in a private file beside it, which goes away unless it is
+/// put in place. It belongs to whoever owns `like`, so a run as root doesn't lock the
+/// service out of its own files.
+#[cfg(unix)]
+fn staged(path: &Path, data: &[u8], like: &Path) -> Result<tempfile::NamedTempFile> {
+    use std::os::unix::fs::{fchown, MetadataExt};
+    let mut file = tempfile::NamedTempFile::new_in(directory(path))?;
+    let (owner, ours) = (fs::metadata(like)?, file.as_file().metadata()?);
+    if (owner.uid(), owner.gid()) != (ours.uid(), ours.gid()) {
+        fchown(file.as_file(), Some(owner.uid()), Some(owner.gid()))?;
+    }
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn directory(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent != Path::new("") => parent,
+        _ => Path::new("."),
+    }
 }
 
 #[cfg(unix)]
@@ -409,48 +452,57 @@ fn add_agent(
 ) -> Result<Value> {
     let created = !key_file.try_exists()?;
     if created {
-        seed(key_file)?;
+        // Whole or not at all, and never over a key that came in the meantime.
+        let (bytes, _) = new_seed();
+        staged(key_file, &*bytes, directory(key_file))?
+            .persist_noclobber(key_file)
+            .map_err(|failed| failed.error)?;
+        fs::File::open(directory(key_file))?.sync_all()?;
     }
-    let staged = [trust_path, owner_path].map(|path| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".new");
-        PathBuf::from(name)
-    });
+    let files = |trust: &AuthorityConfig, config: &OwnerConfig| -> Result<_> {
+        Ok([
+            (trust_path, serde_json::to_vec_pretty(trust)?),
+            (owner_path, serde_json::to_vec_pretty(config)?),
+        ])
+    };
     let register = || -> Result<Value> {
         let client = hex::encode(file_signer::load_agent(key_file)?.public_key_ed25519());
-        // The database decides. The files are written beside the old ones first and take
-        // their place after the commit, so running this again repairs a stop in between.
         owner::add_agent(database, &client, label, |trust, config| {
-            same_service(trust_path, "authority_id", &json!(trust.authority_id))?;
-            same_service(owner_path, "user_id", &json!(config.user_id))?;
-            for (path, bytes) in staged.iter().zip([
-                serde_json::to_vec_pretty(trust)?,
-                serde_json::to_vec_pretty(config)?,
-            ]) {
-                if path.try_exists()? {
-                    fs::remove_file(path)?;
-                }
-                write_private(path, &bytes)?;
+            same_service(trust_path, "authority_id", "agent_keys", &json!(trust))?;
+            same_service(owner_path, "user_id", "agent_labels", &json!(config))?;
+            // Find out that the files can't be written while nothing is registered yet.
+            for (path, bytes) in files(trust, config)? {
+                staged(path, &bytes, path)?;
             }
             Ok(())
         })?;
         Ok(json!({"ok":true,"client_key":client,"agent_label":label}))
     };
-    let result = register();
-    if result.is_err() {
-        // Nothing was registered, so leave nothing that this run made.
-        for path in &staged {
-            let _ = fs::remove_file(path);
+    let registered = match register() {
+        Ok(registered) => registered,
+        Err(refused) => {
+            // Nothing was registered, so leave nothing that this run made.
+            if created {
+                let _ = fs::remove_file(key_file);
+            }
+            return Err(refused);
         }
-        if created {
-            let _ = fs::remove_file(key_file);
+    };
+    // The database has decided. What it holds now goes to the files while nothing else can
+    // write to it, so the last of several runs at once leaves every agent in them.
+    owner::with_configuration(database, |trust, config| {
+        for (path, bytes) in files(trust, config)? {
+            staged(path, &bytes, path)?
+                .persist(path)
+                .map_err(|failed| failed.error)?;
+            fs::File::open(directory(path))?.sync_all()?;
         }
-        return result;
-    }
-    for (from, to) in staged.iter().zip([trust_path, owner_path]) {
-        fs::rename(from, to)?;
-    }
-    result
+        Ok(())
+    })
+    .map_err(|_| {
+        Rejected("the agent is registered, but the configuration files are not up to date: run the same command again before a restart")
+    })?;
+    Ok(registered)
 }
 
 #[cfg(not(unix))]
@@ -670,7 +722,9 @@ async fn post(url: reqwest::Url, host: Option<&str>, signed: &SignedMessage) -> 
     }
     if !response.status().is_success() {
         // Recognize only two exact errors of the service. Never echo a response body.
-        let error = serde_json::from_slice::<Value>(&bytes).unwrap_or_default()["error"].take();
+        // Anything else, an array say, has no error to read.
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let error = body.get("error").and_then(Value::as_str).unwrap_or("");
         if response.status() == reqwest::StatusCode::FORBIDDEN
             && error == Rejected("unexpected host").to_string()
         {
