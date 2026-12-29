@@ -40,8 +40,10 @@ async function api(path, body) {
   return result;
 }
 // Finish a passkey step. It may have changed what waits, the rules or the sign-in, even
-// if its answer is lost, so this browser's other tabs load again too.
+// if its answer is lost, so nothing from before stays while it is sent, and this browser's
+// other tabs load again too. Every caller loads the page again afterwards.
 async function finish(path, body) {
+  takeDown();
   try {return await api(path,body);} finally {remember(CHANGED,stamp());}
 }
 function from64(value) {return Uint8Array.from(atob(value.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));}
@@ -71,12 +73,15 @@ async function authenticate(intent) {
   if(result.ceremony==='registration') return registerPasskey(result);
   return result;
 }
-// Everything on the page came from an earlier answer. Take it all down first, so that only
-// what the service says now comes back. A request that was open stays selected.
+// Everything on the page came from an earlier answer. Take it all down, so that only what
+// the service says now comes back. A request that was open stays selected.
+function takeDown() {
+  data={}; detail=null; ended=false; revokeTarget=null; nativeChallenge=null; opening=true;
+  if(session.authenticated) render();
+}
 async function refresh({firstEnrollment=false}={}) {
   if(!previewMode) {
-    outdated=false; data={}; detail=null; ended=false; revokeTarget=null; nativeChallenge=null; opening=true;
-    if(session.authenticated) render();
+    outdated=false; takeDown();
     const before=hidden();
     try {
       session=await api('/api/session');
@@ -113,10 +118,10 @@ async function refresh({firstEnrollment=false}={}) {
   }
 }
 // Do a passkey step. If it is refused or its answer is lost, it may still have taken effect,
-// so load everything again. A cancelled passkey check changed nothing.
+// so load everything again. A passkey check cancelled before anything was sent changed nothing.
 async function act(step) {
   try {return await step();} catch(error) {
-    if(error?.name!=='NotAllowedError') await refresh().catch(()=>{});
+    if(error?.name!=='NotAllowedError' || opening) await refresh().catch(()=>{});
     throw error;
   }
 }

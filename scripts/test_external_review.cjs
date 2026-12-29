@@ -242,8 +242,8 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   assert.equal(page.nodes.notice.textContent, 'Request declined.');
   assert.equal(page.nodes.focused, 'review-title');
 
-  // Whatever was confirmed, nothing from before it stays if the reload fails: no
-  // request, count, rule, passkey or claim that nothing waits.
+  // Whatever is sent, nothing from before it stays while the answer is on its way or if
+  // the reload fails: no request, count, rule, passkey or claim that nothing waits.
   for (const [change, state] of [['approve', 'approved'], ['approve', 'committed'], ['reject', 'rejected'],
     ['revoke', 'revoked'], ['add', 'enrolled'], ['ring', 'committed']]) {
     page = await open(5);
@@ -255,10 +255,17 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
       options = value => value; credentialJSON = () => ({}); render();`, page.context);
     answered = {state};
     failing = '/api/dashboard';
+    holds = '/api/auth/finish';
+    hold = new Promise(resolve => {release = resolve;});
     if (change === 'add') await page.submit('add-passkey');
     else await page.press(change === 'ring' ? 'native-confirm' : change, change === 'revoke' ? 'key1' : change === 'ring' ? undefined : 'p0');
+    const old = /class="(request|count|key-row)"|The whole|all clear|Show more|My key|An old change|data-action="(approve|reject|revoke|native-confirm)"/;
+    assert.match(page.html(), /Checking what is waiting/, `${change} ${state}`);
+    assert.doesNotMatch(page.html(), old);
+    release();
+    await page.settle();
     assert.match(page.html(), /Your Signet didn’t load/, `${change} ${state}`);
-    assert.doesNotMatch(page.html(), /class="(request|count|key-row)"|The whole|all clear|Show more|My key|An old change|data-action="(approve|reject|revoke|native-confirm)"/);
+    assert.doesNotMatch(page.html(), old);
     assert.equal(page.nodes.error.textContent, 'The service is away.');
     assert.equal(page.nodes['sign-out'].hidden, false);
     failing = null;
@@ -497,6 +504,15 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   await page.press('approve', 'p1');
   assert.equal(asked.length, 0);
   assert.match(page.html(), /data-action="approve" data-id="p1"/);
+
+  // One cancelled after a first step was sent loads the page again.
+  page = await open(2);
+  vm.runInContext(`authenticate = async () => {await finish('/api/auth/finish', {}); throw Object.assign(new Error(), {name: 'NotAllowedError'});}`, page.context);
+  answered = {ceremony: 'registration'};
+  await page.press('view', undefined, {view: 'passkeys'});
+  await page.submit('add-passkey');
+  assert.match(page.html(), /My key/);
+  assert.match(page.nodes.error.textContent, /cancelled or unavailable/);
 
   // Nothing can be selected while the page first loads, and a failed first load
   // offers another try.
