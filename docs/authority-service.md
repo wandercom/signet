@@ -314,7 +314,9 @@ connection destination. A Host mismatch produces `service refused the request
 host` without exposing the service response.
 
 Commands print one JSON object. Success gives `ok: true` and exit 0. Failure
-gives `ok: false` with an error and exit 1. Proposing returns `proposal_id`.
+gives `ok: false` with an error and exit 1. Proposing returns `proposal_id`, and
+`client_key`, the agent's own key. Pass that to `external-verify` as `--client-key`
+when [several agents are registered](owner-approval.md#give-each-agent-its-own-key).
 Polling refuses a purchase or rule proposal in every state. For an external
 proposal it returns `state` and, only after successful verification of an approved
 response, `approval` and `verified`.

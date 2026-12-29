@@ -92,6 +92,22 @@ pub enum ExternalCommand {
         #[arg(long)]
         agent_label: String,
     },
+    /// Register one more agent with an existing SQLite owner service, so that it has its own
+    /// place in the queue. Restart the service afterwards. Running this again is safe.
+    OwnerAddAgent {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        trust_config: PathBuf,
+        #[arg(long)]
+        owner_config: PathBuf,
+        /// The owner's name for this agent, which no other agent has
+        #[arg(long)]
+        agent_label: String,
+        /// The agent's key. Created if it isn't there, in a 0700 directory
+        #[arg(long)]
+        agent_key_file: PathBuf,
+    },
 }
 
 use AuthorityError::Rejected;
@@ -199,6 +215,19 @@ impl ExternalCommand {
                 display_name,
                 agent_label,
             } => bootstrap(&dir, rp_id, origin, display_name, agent_label),
+            Self::OwnerAddAgent {
+                database,
+                trust_config,
+                owner_config,
+                agent_label,
+                agent_key_file,
+            } => Ok(add_agent(
+                &database,
+                &trust_config,
+                &owner_config,
+                &agent_label,
+                &agent_key_file,
+            )?),
             Self::ExternalVerify {
                 scope,
                 approval,
@@ -359,6 +388,76 @@ fn populate(
     )
 }
 
+/// Read a configuration file, and check that it is this service's by a value that never
+/// changes. A wrong path must not be overwritten.
+#[cfg(unix)]
+fn same_service(path: &Path, name: &str, expected: &Value) -> Result<()> {
+    let found: Value = serde_json::from_slice(&read(fs::File::open(path)?, MAX_MESSAGE)?)?;
+    if found[name] != *expected {
+        return Err(Rejected("configuration file is for another service"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn add_agent(
+    database: &Path,
+    trust_path: &Path,
+    owner_path: &Path,
+    label: &str,
+    key_file: &Path,
+) -> Result<Value> {
+    let created = !key_file.try_exists()?;
+    if created {
+        seed(key_file)?;
+    }
+    let staged = [trust_path, owner_path].map(|path| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".new");
+        PathBuf::from(name)
+    });
+    let register = || -> Result<Value> {
+        let client = hex::encode(file_signer::load_agent(key_file)?.public_key_ed25519());
+        // The database decides. The files are written beside the old ones first and take
+        // their place after the commit, so running this again repairs a stop in between.
+        owner::add_agent(database, &client, label, |trust, config| {
+            same_service(trust_path, "authority_id", &json!(trust.authority_id))?;
+            same_service(owner_path, "user_id", &json!(config.user_id))?;
+            for (path, bytes) in staged.iter().zip([
+                serde_json::to_vec_pretty(trust)?,
+                serde_json::to_vec_pretty(config)?,
+            ]) {
+                if path.try_exists()? {
+                    fs::remove_file(path)?;
+                }
+                write_private(path, &bytes)?;
+            }
+            Ok(())
+        })?;
+        Ok(json!({"ok":true,"client_key":client,"agent_label":label}))
+    };
+    let result = register();
+    if result.is_err() {
+        // Nothing was registered, so leave nothing that this run made.
+        for path in &staged {
+            let _ = fs::remove_file(path);
+        }
+        if created {
+            let _ = fs::remove_file(key_file);
+        }
+        return result;
+    }
+    for (from, to) in staged.iter().zip([trust_path, owner_path]) {
+        fs::rename(from, to)?;
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn add_agent(_: &Path, _: &Path, _: &Path, _: &str, _: &Path) -> Result<Value> {
+    Err(Rejected("private file backend unavailable"))
+}
+
 #[cfg(not(unix))]
 fn bootstrap(
     _: &Path,
@@ -480,8 +579,9 @@ impl Agent {
             if !["pending", "approved", "rejected"].contains(&state) {
                 return Err(Rejected("unexpected proposal state"));
             }
+            // The offline check needs to know which agent asked, once there are several.
             return Ok(json!({"ok":true,"proposal_id":id,"state":state,
-                "expires_at":result["expires_at"]}));
+                "expires_at":result["expires_at"],"client_key":client}));
         };
         if id != expected {
             return Err(Rejected("wrong proposal ID"));
