@@ -45,11 +45,12 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native;
+  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo;
 
   const open = async (count, before) => {
     waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
-    stored = new Map(); tabs = []; native = false;
+    stored = new Map(); tabs = []; native = stopped = false; undo = [];
+    agents = [{client_key: 'f'.repeat(64), agent_label: 'An <agent>', blocked: false, muted_until: null}];
     before?.();
     return openTab();
   };
@@ -74,10 +75,12 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
       '/api/session': () => ({authenticated: signedIn, enrolled: true, csrf: 'c'}),
       '/api/dashboard': () => ({waiting: waiting.length, requests: summaries(waiting), rules: [],
         passkeys: [{id: 'key1', label: 'My key'}, {id: 'key2', label: 'My other key'}],
+        newest: waiting[0]?.filed ?? null, stopped, undo,
+        agents: native ? undefined : agents.map(a => ({waiting: waiting.length, newest: waiting[0]?.filed ?? null, ...a})),
         native_rings: native, policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
       '/api/requests': body => {
         const rows = waiting.filter(p => p.filed < body.before);
-        return {waiting: waiting.length, requests: summaries(rows), policy_revision: revision,
+        return {waiting: waiting.length, requests: summaries(rows), policy_revision: revision, newest: waiting[0]?.filed ?? null,
           next: rows.length > PAGE ? rows[PAGE - 1].filed : null};
       },
       '/api/request': body => {
@@ -85,6 +88,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
         return found && {...found, review: {...found.review, document: textOf(found.proposal_id)}};
       },
       '/api/auth/finish': () => answered,
+      '/api/control': () => answered,
       '/api/logout': () => {signedIn = false; return {signed_out: true};}
     };
     const page = vm.createContext({
@@ -121,10 +125,12 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
       nodes, settle, events, written, context: page, html: () => node('app').innerHTML,
       press: async (action, id, {gone = false, view} = {}) => {
         if (!gone) assert.ok(node('app').innerHTML.includes(`data-action="${action}"${id ? ` data-id="${id}"` : ''}`), `no ${action} button`);
-        const button = {dataset: {action, id, view}};
+        const seconds = action === 'mute' ? '3600' : undefined;
+        const button = {dataset: {action, id, view, seconds}};
         node('app').handlers.click({target: {closest: () => button}});
         await settle();
       },
+      pick: (id, checked = true) => node('app').handlers.change({target: {dataset: {pick: id}, checked}}),
       submit: async id => {
         assert.ok(node('app').innerHTML.includes(`<form id="${id}"`), `no ${id} form`);
         node('app').handlers.submit({preventDefault() {}, target: {id, reportValidity: () => true}});
@@ -356,6 +362,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   // when Back brings an old copy of the page back, until the owner chooses.
   const isHidden = tab => {
     assert.match(tab.html(), /You may still be signed in/);
+    assert.doesNotMatch(tab.html(), /class="(row|standing|tile)/);
     assert.doesNotMatch(tab.html(), /The whole|class="(request|count)"/);
     assert.equal(tab.nodes['sign-out'].hidden, true);
   };
@@ -386,6 +393,10 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     signedIn = true;
     assert.ok((await openTab()).html().includes(shownText('p0')));
   }
+  page = await open(2);
+  failing = '/api/logout';
+  await page.signOut();
+  assert.match(page.html(), /hidden in this browser\./);
   // It also holds where the browser stores nothing, for as long as the page is open.
   for (const blocked of ['setItem', 'getItem = localStorage.setItem = localStorage.removeItem']) {
     page = await open(2);
@@ -393,6 +404,8 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     failing = '/api/logout';
     await page.signOut();
     isHidden(page);
+    // It doesn't promise more than this page can do.
+    assert.match(page.html(), /hidden on this page until you close or reload it/);
     page.events.pageshow({persisted: true});
     await page.settle();
     isHidden(page);
@@ -467,6 +480,145 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     assert.equal(page.state('selected'), ends ? 'p0' : 'p1');
     assert.equal(page.nodes.notice.textContent, ends ? 'The request you had open no longer waits.' : 'Passkey verified.');
   }
+  // One passkey check declines the requests that were picked, and nothing else.
+  const key = 'f'.repeat(64);
+  const sent = (tab, state, more = {}) => vm.runInContext(
+    `authenticate = async intent => {answer(intent); return finish('/api/auth/finish', intent);}`,
+    Object.assign(tab.context, {answer: () => {answered = {state, ...more};}}));
+  page = await open(3);
+  await page.press('more');
+  assert.ok(page.html().includes('id="reject-picked" data-action="reject-picked" hidden'));
+  for (const id of ['p0', 'p2']) page.pick(id);
+  page.pick('p1');
+  page.pick('p1', false);
+  assert.equal(page.nodes['reject-picked'].textContent, 'Decline 2 picked');
+  assert.equal(page.nodes['reject-picked'].hidden, false);
+  // Opening another request, or leaving the list, keeps what was picked.
+  await page.press('select', 'p1');
+  assert.match(page.html(), /Decline 2 picked/);
+  assert.match(page.html(), /data-pick="p0"[^>]* checked/);
+  assert.doesNotMatch(page.html(), /data-pick="p1"[^>]* checked/);
+  sent(page, 'rejected', {declined: 2});
+  asked.length = 0;
+  const ended = waiting.filter(p => p.proposal_id !== 'p1');
+  undo = [{batch: 'b1', declined: 2, undo_until: 4000000000}];
+  waiting = waiting.filter(p => !ended.includes(p));
+  await page.press('reject-picked');
+  assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'reject_selected', proposal_ids: ['p0', 'p2']});
+  assert.equal(page.nodes.notice.textContent, '2 requests declined.');
+  assert.deepEqual(page.rows(), ['p1']);
+  assert.equal(page.state('picked.size'), 0);
+  // The decline can be undone from every view, in any tab, without a passkey.
+  for (const view of ['passkeys', 'agents', 'inbox']) {
+    await page.press('view', undefined, {view});
+    assert.match(page.html(), /Declined 2 requests\.<\/span>.*data-action="undo" data-id="b1"/);
+  }
+  answered = {state: 'undone', restored: 2};
+  undo = [];
+  waiting = queue(3);
+  asked.length = 0;
+  await page.press('undo', 'b1');
+  assert.deepEqual({...calls('/api/control')[0][1]}, {control: 'undo_decline', batch: 'b1'});
+  assert.equal(calls('/api/auth/begin').length, 0);
+  assert.equal(page.nodes.notice.textContent, '2 requests back in your list. Nothing was approved.');
+  assert.deepEqual(page.rows(), ['p0', 'p1']);
+  assert.doesNotMatch(page.html(), /data-action="undo"/);
+  // An offer to undo goes away when its time is over.
+  const late = {dataset: {undoUntil: '1'}, hidden: false}, open_ = {dataset: {undoUntil: '4000000000'}, hidden: false};
+  page.context.document.querySelectorAll = selector => selector === '[data-undo-until]' ? [late, open_] : [];
+  vm.runInContext('tick()', page.context);
+  assert.deepEqual([late.hidden, open_.hidden], [true, false]);
+  // A request that no longer waits doesn't stay picked.
+  page = await open(3);
+  page.pick('p0');
+  page.pick('p1');
+  waiting = waiting.filter(p => p.proposal_id !== 'p0');
+  await page.press('refresh');
+  assert.deepEqual([...page.state('picked')], ['p1']);
+
+  // "Decline all" names the newest request that the page counted, and the agent if it is one's.
+  for (const [button, id, client_key] of [['reject-all', undefined, null], ['reject-agent', key, key]]) {
+    page = await open(5);
+    const newer = {...waiting[0], filed: 6, proposal_id: 'newer'};
+    waiting.unshift(newer);
+    await page.press('more'); // The count is now 6, so all 6 go.
+    assert.match(page.html(), /Waiting for your say · 6/);
+    waiting.unshift({...newer, filed: 7, proposal_id: 'unseen'});
+    if (id) await page.press('view', undefined, {view: 'agents'});
+    sent(page, 'rejected', {declined: 6});
+    asked.length = 0;
+    await page.press(button, id);
+    assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'reject_waiting', client_key, through: id ? 5 : 6});
+  }
+
+  // Stopping, muting and blocking are one press, and only blocking asks once more.
+  // Giving anything back goes through the passkey.
+  page = await open(2);
+  await page.press('view', undefined, {view: 'agents'});
+  assert.match(page.html(), /An &lt;agent&gt;/);
+  assert.doesNotMatch(page.html(), /<agent>|are stopped/);
+  const controls = [
+    ['stop', undefined, {control: 'stop_requests'}, 'stopped', () => {stopped = true;}, 'New requests are stopped.'],
+    ['mute', key, {control: 'mute_agent', client_key: key, seconds: 3600}, 'muted',
+      () => {agents[0].muted_until = 4000000000;}, 'Muted. Its requests don’t show in your list.'],
+    ['block', key, {control: 'block_agent', client_key: key}, 'blocked', () => {agents[0].blocked = true;}, 'Blocked. 2 requests declined.']];
+  for (const [action, id, body, state, change, news] of controls) {
+    if (action === 'block') {
+      await page.press('block-review', id);
+      assert.match(page.html(), /The 2 it has waiting are declined for good/);
+      await page.press('cancel-block');
+      assert.doesNotMatch(page.html(), /data-action="block"/);
+      await page.press('block-review', id);
+    }
+    answered = {state, declined: action === 'block' ? 2 : undefined};
+    asked.length = 0;
+    change();
+    await page.press(action, id);
+    assert.deepEqual({...calls('/api/control')[0][1]}, body);
+    assert.equal(calls('/api/auth/begin').length, 0);
+    assert.equal(page.nodes.notice.textContent, news);
+    assert.doesNotMatch(page.html(), /Block now/);
+    // It stays on the same view.
+    assert.match(page.html(), /data-view="agents" aria-pressed="true"/);
+  }
+  assert.match(page.html(), /Blocked\. Everything it sends is refused/);
+  await page.press('view', undefined, {view: 'rules'});
+  assert.match(page.html(), /New requests are stopped\.<\/strong> No agent can ask you/);
+  agents[0].blocked = false;
+  await page.press('refresh');
+  await page.press('view', undefined, {view: 'inbox'});
+  assert.match(page.html(), /2 more from muted agents/);
+  for (const [action, id, body, state, news] of [
+    ['resume', undefined, {purpose: 'resume_requests'}, 'resumed', 'Your agents can ask you again.'],
+    ['unmute', key, {purpose: 'unmute_agent', client_key: key}, 'unmuted', 'Its requests show in your list again.'],
+    ['unblock', key, {purpose: 'unblock_agent', client_key: key}, 'unblocked', 'Unblocked. It can ask you again.']]) {
+    agents[0].blocked = action === 'unblock';
+    await page.press('refresh');
+    if (id) await page.press('view', undefined, {view: 'agents'});
+    sent(page, state);
+    asked.length = 0;
+    await page.press(action, id);
+    assert.deepEqual({...calls('/api/auth/finish')[0][1]}, body);
+    assert.equal(calls('/api/control').length, 0);
+    assert.equal(page.nodes.notice.textContent, news);
+  }
+  // A control that fails says so, and the page shows what the service has.
+  page = await open(2);
+  await page.press('view', undefined, {view: 'agents'});
+  failing = '/api/control';
+  await page.press('stop');
+  assert.equal(page.nodes.error.textContent, 'The service is away.');
+  assert.doesNotMatch(page.html(), /are stopped/);
+  assert.match(page.html(), /data-action="stop"/);
+  // Another tab hears of it.
+  failing = null;
+  other = await openTab();
+  answered = {state: 'stopped'};
+  stopped = true;
+  await page.press('stop');
+  await other.settle();
+  assert.match(other.html(), /New requests are stopped/);
+
   // An old copy that the browser brings back loads again before it shows anything.
   page = await open(2);
   waiting = waiting.filter(p => p.proposal_id !== 'p0');

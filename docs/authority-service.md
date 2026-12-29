@@ -206,15 +206,22 @@ and after a reload, until the owner signs out again or asks to see it.
 Reaching other tabs and lasting through a reload both need writable browser
 storage (`localStorage`). Where the browser blocks it, an unconfirmed sign-out
 hides only the page it was made on, until that page reloads, and other tabs
-change only when they are refreshed. The page stores no request data there.
+change only when they are refreshed. The page then says so. It stores no request
+data there.
 
 The existing proposal challenge binds the client, action, review, expiry and
 policy revision. Only the proposing agent can poll `approval_status`. The raw
 states for this kind are `pending`, `rejected`, `expired` (including a superseded
-pending revision) and `approved`. After fresh user verification, approval spends
-one owner nonce and stores one signed envelope in `external_approvals`, keyed
-by proposal ID in the same SQLite transaction. Normal credential counters and
-audit records still apply. No grant or execution is created. The raw
+pending revision) and `approved`. A declined proposal reads `pending` for as long
+as the owner can still undo the decline (30 seconds), and `rejected` after that.
+Nothing can approve it in between unless the owner undoes the decline first.
+A stop refuses new proposals with `the owner stopped new requests`. A blocked
+client's messages all fail with `the owner blocked this agent`. See
+[When there are too many requests](owner-approval.md#when-there-are-too-many-requests).
+
+After fresh user verification, approval spends one owner nonce and stores one
+signed envelope in `external_approvals`, keyed by proposal ID in the same SQLite
+transaction. Normal credential counters and audit records still apply. No grant or execution is created. The raw
 `submit_approval` grant path rejects this kind even with a fresh owner signature.
 
 Every subsequent approved status returns the original `approval`, even after

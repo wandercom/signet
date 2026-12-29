@@ -4,6 +4,7 @@ const app = document.getElementById('app');
 const errorBox = document.getElementById('error');
 const notice = document.getElementById('notice');
 let session = {}, data = {}, view = 'inbox', selected = null, detail = null, opening = false, ended = false, busy = false, revokeTarget = null;
+let picked = new Set(), blockTarget = null; // Requests picked to decline together, and the agent about to be blocked.
 let noticeTimer;
 let nativeChallenge=null;
 // An unconfirmed sign-out hides everything here, in this browser's other tabs and after a
@@ -76,7 +77,7 @@ async function authenticate(intent) {
 // Everything on the page came from an earlier answer. Take it all down, so that only what
 // the service says now comes back. A request that was open stays selected.
 function takeDown() {
-  data={}; detail=null; ended=false; revokeTarget=null; nativeChallenge=null; opening=true;
+  data={}; detail=null; ended=false; revokeTarget=blockTarget=nativeChallenge=null; opening=true;
   if(session.authenticated) render();
 }
 async function refresh({firstEnrollment=false}={}) {
@@ -113,6 +114,7 @@ async function refresh({firstEnrollment=false}={}) {
     // It can wait further down than the first page.
     if(detail && !listed()) data.requests.push(detail);
   } finally {
+    picked=new Set(data.requests.map(p=>p.proposal_id).filter(id=>picked.has(id)));
     render(firstEnrollment);
     if(kept && kept!==selected) revealReview();
   }
@@ -130,7 +132,7 @@ async function signOut() {
   const before=session;
   hide(true);
   const left=api('/api/logout',{});
-  session={enrolled:true}; data={}; selected=detail=revokeTarget=nativeChallenge=null; view='inbox'; render();
+  session={enrolled:true}; data={}; selected=detail=revokeTarget=blockTarget=nativeChallenge=null; picked.clear(); view='inbox'; render();
   app.innerHTML='<p class="loading">Signing out…</p>';
   try {await left;} catch {
     session=await api('/api/session').catch(()=>before);
@@ -175,7 +177,7 @@ async function showMore() {
     const page=await api('/api/requests',{before:data.next});
     if(page.policy_revision!==data.policy_revision) return refresh();
     added=page.requests.filter(p=>!known.has(p.proposal_id));
-    data.requests.push(...added); data.waiting=page.waiting; data.next=page.next;
+    data.requests.push(...added); data.waiting=page.waiting; data.newest=page.newest; data.next=page.next;
   }
   render(); focusRequest(added[0]?.proposal_id || selected);
 }
@@ -208,14 +210,52 @@ function reviewCard(p) {
       : `<div class="before-after"><div class="change-card"><p class="label">Right now</p>${summary(r.before)}</div><div class="change-card after"><p class="label">After your approval</p>${summary(r.after)}</div></div><p class="rule-version">Rule: ${h(r.rule_id)}${r.expected_version ? ' · Current version '+h(r.expected_version) : ' · New addition'}</p>`;
   return `<article class="review" aria-labelledby="review-title"><div class="review-top"><span class="tag">${h(kindLabel(r.kind))}</span><span class="expiry" id="expiry"></span></div><h2 id="review-title" tabindex="-1">${h(r.title)}</h2><p class="agent-line">Requested by ${h(p.agent_label)} · <span title="Registered agent fingerprint">${h(short(p.client_key))}</span></p>${content}<div class="unchanged"><strong>${r.kind==='purchase'?'Just this purchase.':r.kind==='external'?'Signed external approval.':'One exact change.'}</strong>${h(r.effect)}</div><div class="actions"><button type="button" class="primary" data-action="approve" data-id="${h(p.proposal_id)}">${previewMode?'Preview approval':'Approve with passkey'} <span aria-hidden="true">↗</span></button><button type="button" class="secondary" data-action="reject" data-id="${h(p.proposal_id)}"> ${r.kind==='external'?'Decline':'Not now'}</button></div><p class="passkey-note">${previewMode?'Preview only. No passkey is used and nothing is purchased.':'Your device will ask you to verify. It may use a fingerprint, face, PIN or another authenticator. Signing authority stays with Signet.'}</p></article>`;
 }
+// The list of waiting requests, with the open one beside it.
+function requestRow(r) {
+  const about=r.review.kind==='purchase' ? h(money(r.review.purchase.currency,r.review.purchase.total_minor))
+    : r.review.kind==='external' ? h(short(r.review.request_digest)) : 'Only this rule';
+  const id=h(r.proposal_id);
+  return `<div class="row"><input type="checkbox" class="pick" data-pick="${id}" aria-label="Pick ${h(requestTitle(r))} from ${h(r.agent_label)}" ${picked.has(r.proposal_id)?'checked':''}><button type="button" class="request" data-action="select" data-id="${id}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${about} · ${h(r.agent_label)}</small></button></div>`;
+}
+const pickedText = () => `Decline ${picked.size} picked`;
 function inbox() {
-  if(!data.requests.length) return '<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p></section>';
-  const waiting=waitingCount();
-  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waiting}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${detail?reviewCard(detail):opening?'<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>':ended?'<section class="empty"><h2>This request no longer waits.</h2><p>Refresh to see what is waiting now.</p></section>':'<section class="empty"><h2>No request is open.</h2><p>Something didn’t load. Refresh to try again.</p></section>'}</div>`;
+  const muted=mutedCount() ? `<p class="queue-muted">${mutedCount()} more from muted agents. <button type="button" class="link" data-action="view" data-view="agents">See agents</button></p>` : '';
+  if(!data.requests.length) return `<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p>${muted}</section>`;
+  const open=detail ? reviewCard(detail)
+    : opening ? '<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>'
+    : ended ? '<section class="empty"><h2>This request no longer waits.</h2><p>Refresh to see what is waiting now.</p></section>'
+    : '<section class="empty"><h2>No request is open.</h2><p>Something didn’t load. Refresh to try again.</p></section>';
+  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waitingCount()}</p>
+    <div class="queue-tools"><button type="button" class="secondary" id="reject-picked" data-action="reject-picked" ${picked.size?'':'hidden'}>${pickedText()}</button>${waitingCount()>1?`<button type="button" class="link" data-action="reject-all">Decline all ${waitingCount()}</button>`:''}<button type="button" class="link" data-action="view" data-view="agents">Stop, mute or block</button></div>
+    <div class="queue">${data.requests.map(requestRow).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}${muted}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${open}</div>`;
+}
+// What the owner set for each agent. Stopping, muting and blocking take effect at once.
+// Undoing them asks for a passkey.
+const isMuted = agent => Boolean(agent.muted_until);
+const mutedCount = () => (data.agents||[]).filter(isMuted).reduce((sum,agent)=>sum+agent.waiting,0);
+function agentTile(agent) {
+  const id=h(agent.client_key), button=(action,text,kind='secondary',extra='')=>`<button type="button" class="${kind}" data-action="${action}" data-id="${id}" ${extra}>${text}</button>`;
+  const state=agent.blocked ? 'Blocked. Everything it sends is refused.'
+    : isMuted(agent) ? `Muted until ${h(new Date(agent.muted_until*1000).toLocaleString())}. Its requests wait and expire without showing in your list.`
+    : 'Can ask you.';
+  const actions=agent.blocked ? button('unblock','Unblock with passkey')
+    : `${agent.waiting?button('reject-agent',`Decline all ${agent.waiting}`):''}${isMuted(agent)?button('unmute','Show again with passkey')
+      :button('mute','Mute for an hour','secondary','data-seconds="3600"')+button('mute','Mute for a day','secondary','data-seconds="86400"')}${button('block-review','Block')}`;
+  const confirm=blockTarget===agent.client_key ? `<div class="danger-confirm"><p>Block <strong>${h(agent.agent_label)}</strong>? ${agent.waiting?`The ${agent.waiting} it has waiting ${agent.waiting===1?'is':'are'} declined for good. `:''}Its messages are refused, even where a standing rule would allow the action. An external approval that it already received can still be used until it expires.</p><div class="actions">${button('block','Block now','primary')}<button type="button" class="secondary" data-action="cancel-block">Keep it</button></div></div>` : '';
+  return `<article class="tile"><h3>${h(agent.agent_label)}</h3><p class="rule-version" title="Registered agent fingerprint">${h(short(agent.client_key))} · ${agent.waiting} waiting</p><p>${state}</p><div class="actions">${actions}</div>${confirm}</article>`;
+}
+function agents() {
+  const stop=data.stopped ? '' : '<section class="tile stop-tile"><h3>Too much at once?</h3><p>Stop every agent from asking. What already waits stays in your list until you answer or it expires. Your standing rules keep working. To stop those for one agent, block it.</p><div class="actions"><button type="button" class="primary" data-action="stop">Stop new requests</button></div></section>';
+  return `${stop}<div class="collection">${data.agents.map(agentTile).join('')}</div><p class="queue-note">Each agent is the holder of one registered key. Anything that can use that key counts as the same agent.</p>`;
+}
+// These stay at the top of every view for as long as they are true.
+function standing() {
+  const stopped=data.stopped ? '<div class="standing stopped"><span><strong>New requests are stopped.</strong> No agent can ask you for anything.</span><button type="button" class="secondary" data-action="resume">Accept requests again</button></div>' : '';
+  return stopped+(data.undo||[]).map(u=>`<div class="standing" data-undo-until="${h(u.undo_until)}"><span>Declined ${h(u.declined)} ${u.declined===1?'request':'requests'}.</span><button type="button" class="secondary" data-action="undo" data-id="${h(u.batch)}">Undo</button></div>`).join('');
 }
 const loading='<section class="empty" aria-busy="true"><h2>Checking what is waiting…</h2></section>';
 const notLoaded='<section class="empty"><h2>Your Signet didn’t load.</h2><p>Try again in a moment.</p><button type="button" class="secondary" data-action="refresh">Try again</button></section>';
-const stillHidden='<section class="empty"><h2>You may still be signed in.</h2><p>Your requests stay hidden in this browser.</p><div class="actions"><button type="button" class="primary" id="sign-out-again" data-action="sign-out">Sign out again</button><button type="button" class="secondary" data-action="show">Show my requests</button></div></section>';
+const stillHidden=()=>`<section class="empty"><h2>You may still be signed in.</h2><p>Your requests stay hidden ${hiddenHere?'on this page until you close or reload it. This browser doesn’t let Signet hide them elsewhere, so other tabs may still show them':'in this browser'}.</p><div class="actions"><button type="button" class="primary" id="sign-out-again" data-action="sign-out">Sign out again</button><button type="button" class="secondary" data-action="show">Show my requests</button></div></section>`;
 const waitingCount = () => data.waiting ?? data.requests.length;
 function rules() {
   if(!data.rules.length) return '<section class="empty"><h2>A clear place to start.</h2><p>No standing rules yet. Your agent can propose one, and you decide exactly what changes.</p></section>';
@@ -235,7 +275,7 @@ function render(firstEnrollment=false) {
   document.getElementById('account-name').textContent=session.authenticated?'Your Signet':'Your private approval space';
   if(outdated){app.innerHTML=loading;return;}
   if(!session.authenticated){app.innerHTML=authenticationScreen();return;}
-  if(away){app.innerHTML=stillHidden;return;}
+  if(away){app.innerHTML=stillHidden();return;}
   const needsBackup=firstEnrollment && !data.native_rings && data.passkeys?.length===1;
   const intro=needsBackup
     ? `<section class="intro"><div>
@@ -245,17 +285,19 @@ function render(firstEnrollment=false) {
         <div class="actions"><button class="primary" data-action="view" data-view="passkeys">Add a backup passkey</button></div>
       </div></section>`
     : `<section class="intro"><div><p class="eyebrow">Your personal approval space</p><h1>Your call.</h1><p>Your agent can suggest. You decide what happens next.</p></div><div class="trust-note"><span class="trust-icon" aria-hidden="true">⌁</span><span>Every yes is specific.<br>Your passkey keeps it yours.</span></div></section>`;
-  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you${data.requests?` <span class="count">${waitingCount()}</span>`:''}</button>${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${!data.requests?(opening?loading:notLoaded):view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():passkeys()}`;
+  app.innerHTML=`${intro}<nav class="nav" aria-label="Your Signet"><button data-action="view" data-view="inbox" aria-pressed="${view==='inbox'}">For you${data.requests?` <span class="count">${waitingCount()}</span>`:''}</button>${data.agents?`<button data-action="view" data-view="agents" aria-pressed="${view==='agents'}">Agents</button>`:''}${(previewMode||data.native_rings)?`<button data-action="view" data-view="rings" aria-pressed="${view==='rings'}">Rings</button>`:''}<button data-action="view" data-view="rules" aria-pressed="${view==='rules'}">Your rules</button><button data-action="view" data-view="passkeys" aria-pressed="${view==='passkeys'}">Passkeys</button><button class="refresh" data-action="refresh">Refresh</button></nav>${data.requests?standing():''}${!data.requests?(opening?loading:notLoaded):view==='inbox'?inbox():view==='rings'?(data.native_rings?nativeRings():rings()):view==='rules'?rules():view==='agents'&&data.agents?agents():passkeys()}`;
   tick();
   if(needsBackup)document.getElementById('backup-warning')?.focus();
 }
-function tick(){if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(Date.now()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"]'))button.disabled=remaining<=0||busy;}
+function tick(){dropLateUndo();if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(Date.now()/1000);element.textContent=remaining>0?`Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"]'))button.disabled=remaining<=0||busy;}
+// An undo that ran out goes away by itself.
+function dropLateUndo() {for(const row of document.querySelectorAll('[data-undo-until]')) row.hidden=Number(row.dataset.undoUntil)*1000<=Date.now();}
 function resetPreview(){
   ringDemo={rings:[{id:'zero',name:'Zero permissions',asset:null,rule:null}],assets:[],rules:[],assignments:[]};
   session={authenticated:true,enrolled:true};view='inbox';selected='lamp';detail=null;revokeTarget=null;
   const expires_at=Math.floor(Date.now()/1000)+300;
   const agent={agent_label:'Your personal agent',client_key:'fictional-preview-agent',expires_at};
-  data={display_name:'Your account',policy_revision:4,passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
+  picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
     {...agent,proposal_id:'lamp',review:{kind:'purchase',title:'The desk lamp you picked.',purchase:{merchant:'amazon.com',currency:'USD',total_minor:'7500',quantity:1,item:'Desk lamp',item_id:'Preview lamp · warm white',category:'home',requirements:'Warm light, dimmable, and the size you chose.',terms:'One purchase. No subscription or paid add-ons.',fulfillment:'Standard delivery to your approved address.'},effect:'Approve this lamp at this total, just once. Your Amazon spending limit stays USD 50.00.'}},
     {...agent,proposal_id:'electronics',review:{kind:'rule_add',title:'Ask before buying electronics.',rule_id:'electronics-confirm',before:null,after:{kind:'require_confirmation',category:'electronics'},effect:'Add this exact rule once. This does not approve a purchase.'}},
     {...agent,proposal_id:'limit',review:{kind:'rule_edit',title:'A little more room for essentials.',rule_id:'amazon-limit',expected_version:1,before:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'},after:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',total_minor:'8000',requirements:'Household essentials matching the item, size and delivery you chose.'},effect:'Change this one limit from USD 50.00 to USD 80.00. Other rules stay in place.'}}
@@ -273,9 +315,48 @@ async function perform(intent) {
       }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased.');}
     }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});data.requests=[];toast('Backup shown in the preview. No real credential was created.');}
     else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
-  }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose==='reject')selected=null;toast(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.');}
+    else changeAgents(intent);
+  }else{const result=await act(()=>authenticate(intent));if(intent.purpose==='approve'||intent.purpose.startsWith('reject'))selected=null;toast(agentNews(result)||(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.'));}
   await refresh();
 }
+const plural = (count,word) => `${count} ${word}${count===1?'':'s'}`;
+function agentNews(result) {
+  return {stopped:'New requests are stopped.',resumed:'Your agents can ask you again.',muted:'Muted. Its requests don’t show in your list.',
+    unmuted:'Its requests show in your list again.',unblocked:'Unblocked. It can ask you again.',undone:`${plural(result.restored,'request')} back in your list. Nothing was approved.`,
+    blocked:`Blocked.${result.declined?` ${plural(result.declined,'request')} declined.`:''}`,rejected:result.declined>1?`${plural(result.declined,'request')} declined.`:''}[result.state];
+}
+// Takes something away from an agent, or puts declined requests back. No passkey step.
+async function control(change) {
+  if(previewMode) changeAgents(change);
+  else {const result=await act(()=>finish('/api/control',change)); if(change.control==='block_agent') selected=null; toast(agentNews(result));}
+  await refresh();
+}
+function changeAgents(change) {
+  const what=change.control || change.purpose, agent=data.agents[0];
+  if(what.startsWith('reject_') || what==='block_agent') {
+    const gone=p=>what!=='reject_selected' || change.proposal_ids.includes(p.proposal_id);
+    data.requests=data.requests.filter(p=>!gone(p));
+  }
+  if(what==='stop_requests' || what==='resume_requests') data.stopped=what==='stop_requests';
+  if(what==='block_agent' || what==='unblock_agent') agent.blocked=what==='block_agent';
+  if(what==='mute_agent') agent.muted_until=Math.floor(Date.now()/1000)+change.seconds;
+  if(what==='unmute_agent') agent.muted_until=null;
+  agent.waiting=data.requests.length; blockTarget=null;
+  toast('Changed in the preview only.');
+}
+// Each button here does one thing to one agent, to the picked requests or to all of them.
+const agentActions = {
+  'reject-picked': ()=>perform({purpose:'reject_selected',proposal_ids:[...picked]}),
+  'reject-all': ()=>perform({purpose:'reject_waiting',client_key:null,through:data.newest}),
+  'reject-agent': id=>perform({purpose:'reject_waiting',client_key:id,through:data.agents.find(a=>a.client_key===id).newest}),
+  stop: ()=>control({control:'stop_requests'}),
+  resume: ()=>perform({purpose:'resume_requests'}),
+  mute: (id,button)=>control({control:'mute_agent',client_key:id,seconds:Number(button.dataset.seconds)}),
+  unmute: id=>perform({purpose:'unmute_agent',client_key:id}),
+  block: id=>control({control:'block_agent',client_key:id}),
+  unblock: id=>perform({purpose:'unblock_agent',client_key:id}),
+  undo: id=>control({control:'undo_decline',batch:id})
+};
 async function run(work){if(busy)return;busy=true;errorBox.hidden=true;app.setAttribute('aria-busy','true');app.classList.add('is-busy');try{await work();}catch(error){failure(error);}finally{busy=false;app.classList.remove('is-busy');app.setAttribute('aria-busy','false');tick();}if(outdated)run(refresh);}
 app.addEventListener('click',event=>{const button=event.target.closest('button[data-action]');if(!button||busy)return;const action=button.dataset.action;
   if(action==='native-cancel'){nativeChallenge=null;render();return;}
@@ -287,7 +368,16 @@ app.addEventListener('click',event=>{const button=event.target.closest('button[d
   if(action==='select'){run(async()=>{selected=button.dataset.id;try{const opened=openSelected();revealReview();await opened;}catch(error){if(!error.gone)throw error;await refresh();}finally{render();if(detail)revealReview();else focusRequest(selected);}});return;}
   if(action==='revoke-review'){revokeTarget=button.dataset.id;render();return;}
   if(action==='cancel-revoke'){revokeTarget=null;render();return;}
+  if(action==='block-review'||action==='cancel-block'){blockTarget=action==='block-review'?button.dataset.id:null;render();return;}
+  if(agentActions[action]){run(()=>agentActions[action](button.dataset.id,button));return;}
   run(async()=>{if(action==='refresh'||action==='show'){if(action==='show')hide(false);await refresh();if(document.activeElement===document.body)document.querySelector('.refresh')?.focus({preventScroll:true});}else if(action==='sign-out')await signOut();else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject'){await perform({purpose:action,proposal_id:button.dataset.id});revealReview();}else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
+});
+app.addEventListener('change',event=>{
+  const id=event.target.dataset?.pick;
+  if(!id) return;
+  if(event.target.checked) picked.add(id); else picked.delete(id);
+  const button=document.getElementById('reject-picked');
+  button.hidden=!picked.size; button.textContent=pickedText();
 });
 app.addEventListener('submit',event=>{event.preventDefault();const form=event.target;if(!form.reportValidity())return;const values=new FormData(form);run(async()=>{
   if(form.id.startsWith('native-')){await nativeForm(form.id,values);return;}

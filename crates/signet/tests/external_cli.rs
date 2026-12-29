@@ -232,8 +232,15 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
             .unwrap()
             .status()
             .is_success());
-        let result = cli(&dir, &args, &[], true);
+        let mut result = cli(&dir, &args, &[], true);
         if purpose == "reject" {
+            // The agent hears the no once the owner can't undo it any more.
+            assert_eq!(result["state"], "pending");
+            let patience = std::time::Instant::now() + std::time::Duration::from_secs(45);
+            while result["state"] == "pending" && std::time::Instant::now() < patience {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                result = cli(&dir, &args, &[], true);
+            }
             assert_eq!(result["state"], "rejected");
             assert!(result.get("approval").is_none());
         } else {

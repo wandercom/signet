@@ -189,6 +189,7 @@ pub(crate) fn create(
     else {
         return reject("expected proposal");
     };
+    queue::accepting(tx)?;
     let client = &request.client_key;
     let wait = if matches!(action, ApprovedAction::External { .. }) {
         let seconds = valid_for.unwrap_or(300);
@@ -252,6 +253,13 @@ pub(crate) fn status(
         row.ok_or(AuthorityError::Rejected("unknown proposal"))?;
     let state = if state == "pending" && (expires <= now || revision != rev) {
         "expired"
+    } else if state == "rejected"
+        && expires > now
+        && revision == rev
+        && queue::undoable(tx, id, now)?
+    {
+        // The owner can still undo it, so this is not an answer yet.
+        "pending"
     } else {
         &state
     };

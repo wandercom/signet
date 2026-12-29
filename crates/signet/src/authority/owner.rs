@@ -53,6 +53,23 @@ pub enum OwnerIntent {
     Reject {
         proposal_id: String,
     },
+    /// Decline the requests that the owner picked, with one passkey check.
+    RejectSelected {
+        proposal_ids: Vec<String>,
+    },
+    /// Decline everything on the list, or everything from one agent, up to the newest
+    /// request that the page had counted.
+    RejectWaiting {
+        client_key: Option<String>,
+        through: i64,
+    },
+    ResumeRequests,
+    UnmuteAgent {
+        client_key: String,
+    },
+    UnblockAgent {
+        client_key: String,
+    },
     AddPasskey {
         label: String,
     },
@@ -60,6 +77,18 @@ pub enum OwnerIntent {
         credential_id: String,
     },
 }
+/// What a signed-in owner can do without another passkey check. Each one only takes
+/// something away from an agent, or puts a declined request back to waiting.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "control", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OwnerControl {
+    StopRequests,
+    MuteAgent { client_key: String, seconds: i64 },
+    BlockAgent { client_key: String },
+    UndoDecline { batch: String },
+}
+/// Requests picked by hand for one decline. Declining a whole agent has no such limit.
+const SELECTED_LIMIT: usize = 500;
 struct Session {
     csrf: String,
     expires: i64,
@@ -77,6 +106,8 @@ enum Ceremony {
         intent: OwnerIntent,
         revision: u64,
         proposal_digest: Option<String>,
+        /// The exact requests that this passkey check declines.
+        declines: Vec<String>,
     },
 }
 struct Pending {
@@ -180,6 +211,12 @@ fn active_passkeys(conn: &Connection) -> Result<Vec<Passkey>> {
 /// Why a request can't be opened: it never waited here, or it no longer does.
 const UNKNOWN: &str = "unknown proposal";
 const NOT_WAITING: &str = "proposal expired, changed, or already handled";
+const DECLINE_EFFECT: &str =
+    "Each agent gets a no. You can undo this for a moment. Nothing is approved.";
+/// A decline that found nothing left to decline changed nothing, so it fails.
+fn declined(outcome: Option<Value>) -> Result<Value> {
+    outcome.ok_or(AuthorityError::Rejected(NOT_WAITING))
+}
 fn proposal(conn: &Connection, id: &str) -> Result<Value> {
     let row: Option<(String, u64, i64, String, String, String)> = conn
         .query_row(
@@ -207,6 +244,10 @@ fn proposal(conn: &Connection, id: &str) -> Result<Value> {
 /// agent, so the first page always holds the newest request of each agent's
 /// external queue and of its other queue.
 const INBOX_PAGE: u64 = 128;
+/// The requests on the owner's list at time `?1` and revision `?2`: waiting, and not from
+/// a muted agent.
+const SHOWN: &str = "state='pending' AND expires>?1 AND revision=?2
+    AND client NOT IN (SELECT client FROM queue_agents WHERE muted_until>?1)";
 
 /// One page of the waiting requests as short summaries, how many wait in all, and
 /// where the next page starts (null at the end).
@@ -229,24 +270,25 @@ fn waiting_page(
 ) -> Result<Value> {
     let time = now();
     let (waiting, newest): (u64, Option<i64>) = conn.query_row(
-        "SELECT COUNT(*),MAX(rowid) FROM owner_proposals
-         WHERE state='pending' AND expires>?1 AND revision=?2",
+        &format!("SELECT COUNT(*),MAX(rowid) FROM owner_proposals WHERE {SHOWN}"),
         params![time, rev],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     // Pick the page first, then take only the fields the list shows out of SQLite,
     // in one pass over each review. No exact text leaves the database here.
     let picked = if before.is_some() {
-        "SELECT rowid AS filed, 0 AS turn FROM owner_proposals
-         WHERE state='pending' AND expires>?1 AND revision=?2 AND rowid<?4
-         ORDER BY rowid DESC LIMIT ?3"
+        format!(
+            "SELECT rowid AS filed, 0 AS turn FROM owner_proposals
+             WHERE {SHOWN} AND rowid<?4 ORDER BY rowid DESC LIMIT ?3"
+        )
     } else {
-        "SELECT rowid AS filed, ROW_NUMBER() OVER (
-             PARTITION BY client, json_extract(action,'$.kind')='external'
-             ORDER BY rowid DESC) AS turn
-         FROM owner_proposals
-         WHERE state='pending' AND expires>?1 AND revision=?2 AND ?4 IS NULL
-         ORDER BY turn, filed DESC LIMIT ?3"
+        format!(
+            "SELECT rowid AS filed, ROW_NUMBER() OVER (
+                 PARTITION BY client, json_extract(action,'$.kind')='external'
+                 ORDER BY rowid DESC) AS turn
+             FROM owner_proposals WHERE {SHOWN} AND ?4 IS NULL
+             ORDER BY turn, filed DESC LIMIT ?3"
+        )
     };
     let mut rows: Vec<(i64, Value)> = conn
         .prepare(&format!(
@@ -283,7 +325,7 @@ fn waiting_page(
         None => newest.map(|filed| filed + 1),
     };
     let requests: Vec<Value> = rows.into_iter().map(|(_, request)| request).collect();
-    Ok(json!({"waiting":waiting,"requests":requests,"next":next}))
+    Ok(json!({"waiting":waiting,"requests":requests,"next":next,"newest":newest}))
 }
 /// The part of a review that the inbox list shows.
 fn summary_review(
@@ -305,6 +347,15 @@ fn agent_label<'a>(config: &'a OwnerConfig, client: &str) -> &'a str {
         .agent_labels
         .get(client)
         .map_or("Connected agent", String::as_str)
+}
+/// The owner's controls name an agent by its key, and only a registered one.
+fn registered<'a>(config: &'a AuthorityConfig, client: &str) -> Result<&'a str> {
+    config
+        .agent_keys
+        .iter()
+        .find(|key| *key == client)
+        .map(String::as_str)
+        .ok_or(AuthorityError::Rejected("unregistered client"))
 }
 /// Add the owner's name for the agent and drop the machine-readable action.
 fn labeled(mut request: Value, config: &OwnerConfig) -> Value {
@@ -658,6 +709,7 @@ impl OwnerService {
         let time = now();
         let mut fingerprint = None;
         let mut expires = time + CHALLENGE_TTL;
+        let mut declines = Vec::new();
         let review = match &intent {
             OwnerIntent::ManageRings { .. } => return reject("use the native rings owner service"),
             OwnerIntent::Approve { proposal_id } | OwnerIntent::Reject { proposal_id } => {
@@ -665,6 +717,39 @@ impl OwnerService {
                 fingerprint = Some(proposal_digest(&p));
                 expires = expires.min(p["expires_at"].as_i64().unwrap_or(time));
                 p["review"].clone()
+            }
+            OwnerIntent::RejectSelected { proposal_ids } => {
+                if !(1..=SELECTED_LIMIT).contains(&proposal_ids.len()) {
+                    return reject("pick 1 to 500 requests to decline together");
+                }
+                declines = proposal_ids.clone();
+                json!({"title":"Decline these requests","requests":declines.len(),"effect":DECLINE_EFFECT})
+            }
+            OwnerIntent::RejectWaiting {
+                client_key,
+                through,
+            } => {
+                let client = client_key.as_deref();
+                if let Some(client) = client {
+                    registered(&self.authority.config, client)?;
+                }
+                declines = queue::waiting(&tx, client, *through, rev, time)?;
+                if declines.is_empty() {
+                    return reject(NOT_WAITING);
+                }
+                json!({"title":"Decline these requests","requests":declines.len(),
+                    "agent_label":client.map(|client| agent_label(&self.config, client)),"effect":DECLINE_EFFECT})
+            }
+            OwnerIntent::ResumeRequests => {
+                json!({"title":"Accept new requests again","effect":"Your agents can ask you again. This approves nothing."})
+            }
+            OwnerIntent::UnmuteAgent { client_key } => {
+                let client = registered(&self.authority.config, client_key)?;
+                json!({"title":"Show this agent’s requests again","agent_label":agent_label(&self.config, client),"effect":"What it has waiting comes back to your list. This approves nothing."})
+            }
+            OwnerIntent::UnblockAgent { client_key } => {
+                let client = registered(&self.authority.config, client_key)?;
+                json!({"title":"Unblock this agent","agent_label":agent_label(&self.config, client),"effect":"It can ask you again, and your standing rules apply to it again. The requests that the block declined stay declined."})
             }
             OwnerIntent::AddPasskey { label: name } => {
                 if !valid_label(name) || credentials.len() >= 8 {
@@ -712,6 +797,7 @@ impl OwnerService {
                 intent,
                 revision: rev,
                 proposal_digest: fingerprint,
+                declines,
             },
         )?;
         Ok(
@@ -732,6 +818,7 @@ impl OwnerService {
             intent,
             revision: expected_revision,
             proposal_digest: expected_digest,
+            declines,
         } = pending.ceremony
         else {
             return reject("wrong passkey ceremony");
@@ -789,11 +876,12 @@ impl OwnerService {
                     return reject("reviewed proposal changed");
                 }
                 if matches!(intent, OwnerIntent::Reject { .. }) {
-                    tx.execute(
-                        "UPDATE owner_proposals SET state='rejected' WHERE id=?1",
-                        [proposal_id],
-                    )?;
-                    json!({"state":"rejected"})
+                    declined(queue::decline(
+                        &tx,
+                        std::slice::from_ref(proposal_id),
+                        rev,
+                        now(),
+                    )?)?
                 } else {
                     let client = p["client_key"]
                         .as_str()
@@ -886,6 +974,21 @@ impl OwnerService {
                     value
                 }
             }
+            OwnerIntent::RejectSelected { .. } | OwnerIntent::RejectWaiting { .. } => {
+                declined(queue::decline(&tx, &declines, rev, now())?)?
+            }
+            OwnerIntent::ResumeRequests => {
+                queue::resume(&tx)?;
+                json!({"state":"resumed"})
+            }
+            OwnerIntent::UnmuteAgent { client_key } => {
+                queue::unmute(&tx, client_key, now())?;
+                json!({"state":"unmuted"})
+            }
+            OwnerIntent::UnblockAgent { client_key } => {
+                queue::unblock(&tx, client_key)?;
+                json!({"state":"unblocked"})
+            }
             OwnerIntent::AddPasskey { .. } => json!({"state":"registration_authorized"}),
             OwnerIntent::RevokePasskey {
                 credential_id: target,
@@ -936,6 +1039,38 @@ impl OwnerService {
             Ok(value)
         }
     }
+    /// Stop, mute, block or undo at once, from the signed-in page.
+    pub fn control(&mut self, sid: &str, csrf: &str, control: &OwnerControl) -> Result<Value> {
+        self.check_session(sid, csrf, true)?;
+        let tx = self
+            .authority
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let time = now();
+        let value = match control {
+            OwnerControl::StopRequests => {
+                queue::stop(&tx)?;
+                json!({"state":"stopped"})
+            }
+            OwnerControl::MuteAgent {
+                client_key,
+                seconds,
+            } => {
+                let client = registered(&self.authority.config, client_key)?;
+                json!({"state":"muted","muted_until":queue::mute(&tx, client, *seconds, time)?})
+            }
+            OwnerControl::BlockAgent { client_key } => {
+                let client = registered(&self.authority.config, client_key)?;
+                json!({"state":"blocked","declined":queue::block(&tx, client)?})
+            }
+            OwnerControl::UndoDecline { batch } => {
+                json!({"state":"undone","restored":queue::undo(&tx, batch, revision(&tx)?, time)?})
+            }
+        };
+        audit(&tx, "owner_control", control, time)?;
+        tx.commit()?;
+        Ok(value)
+    }
     /// The next page of the inbox list, from the `next` of the page before it.
     pub fn requests(&mut self, sid: &str, csrf: &str, before: i64) -> Result<Value> {
         self.check_session(sid, csrf, true)?;
@@ -968,6 +1103,17 @@ impl OwnerService {
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let rev = revision(&tx)?;
         let page = waiting_page(&tx, &self.config, rev, None)?;
+        let time = now();
+        let mut agents = queue::agents(&tx, &self.authority.config, rev, time)?;
+        for agent in &mut agents {
+            let label = agent_label(
+                &self.config,
+                agent["client_key"].as_str().unwrap_or_default(),
+            );
+            agent["agent_label"] = json!(label);
+        }
+        let stopped = queue::stopped(&tx)?;
+        let undo = queue::undoable_batches(&tx, rev, time)?;
         let credentials=tx.prepare("SELECT id,label,created,last_used FROM owner_credentials WHERE revoked=0 ORDER BY created,id")?.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"created_at":r.get::<_,i64>(2)?,"last_used":r.get::<_,Option<i64>>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let rules = tx
             .prepare("SELECT id,version,body FROM rules WHERE body IS NOT NULL ORDER BY id")?
@@ -996,7 +1142,7 @@ impl OwnerService {
             .collect::<Result<Vec<_>>>()?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"agents":agents,"stopped":stopped,"undo":undo,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

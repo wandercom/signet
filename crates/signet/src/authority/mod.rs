@@ -7,6 +7,7 @@ pub mod object_store;
 pub mod owner;
 mod proposals;
 pub use proposals::external_document_problem;
+mod queue;
 pub mod rings;
 mod types;
 pub use mcp::AuthorityMcpSession;
@@ -153,6 +154,7 @@ impl Authority {
         tx.commit()?;
         approval_results_schema(&connection)?;
         proposals::schema(&connection)?;
+        queue::schema(&connection)?;
         Ok(Self { connection, config })
     }
     /// Opens an existing pinned configuration; never silently bootstraps or changes keys.
@@ -173,6 +175,7 @@ impl Authority {
         }
         approval_results_schema(&connection)?;
         proposals::schema(&connection)?;
+        queue::schema(&connection)?;
         Ok(Self { connection, config })
     }
     /// Every caller proves possession of a provisioned agent/executor key.
@@ -192,6 +195,9 @@ impl Authority {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = chrono::Utc::now().timestamp();
         lifetime(request.issued_at, request.expires_at, now)?;
+        if !executor {
+            queue::not_blocked(&tx, &request.client_key)?;
+        }
         if tx.execute(
             "INSERT OR IGNORE INTO requests VALUES (?1,?2)",
             params![request.client_key, request.nonce],
@@ -331,6 +337,8 @@ fn grant(
     {
         return reject("spent, revoked, expired, stale or wrong-client grant");
     }
+    // The executor asks for the work here, so the block is checked against the agent.
+    queue::not_blocked(tx, &g.client_key)?;
     Ok(g)
 }
 fn issue(tx: &Transaction<'_>, g: StoredGrant, now: i64) -> Result<Value> {
