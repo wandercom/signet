@@ -68,7 +68,7 @@ async function refresh({firstEnrollment=false}={}) {
     } catch(error) {
       opening=false;
       if(session.authenticated && data.requests) render();
-      else app.innerHTML='<section class="empty"><h2>Your Signet didn’t load.</h2><p>Try again in a moment.</p><button type="button" class="secondary" data-action="refresh">Try again</button></section>';
+      else app.innerHTML='<section class="empty"><h2>Your Signet didn’t load.</h2><p>Try again in a moment.</p><button type="button" class="secondary" data-action="refresh">Try again</button>'+(session.authenticated?' <button type="button" class="secondary" data-action="sign-out">Sign out</button>':'')+'</section>';
       throw error;
     }
     opening=false;
@@ -82,8 +82,7 @@ async function refresh({firstEnrollment=false}={}) {
       // Only the answer that it ended lets another request take its place. After
       // any other failure it stays selected, and Refresh tries it again.
       if(!error.gone) throw error;
-      if(listed()) {data.requests=data.requests.filter(p=>p.proposal_id!==selected); data.waiting--;}
-      selected=first();
+      unlist(selected); selected=first();
       if(kept) toast('The request you had open no longer waits.');
       await openSelected();
     }
@@ -103,15 +102,25 @@ async function decide(intent) {
   }
   revealReview();
 }
-// Take everything private off the page at once, whether or not the service answers.
+// Take everything private off the page at once. If the service doesn't confirm, it stays
+// off until the owner signs out again or asks to see the requests.
 async function signOut() {
-  const left=api('/api/logout',{});
-  session={enrolled:true}; data={}; selected=detail=null; render();
-  let failed;
-  try {await left;} catch(error) {failed=error;}
-  const stillIn='Signing out didn’t go through. You may still be signed in here.';
-  try {await refresh();} catch(error) {throw failed ? new Error(stillIn) : error;}
-  if(failed && session.authenticated) throw new Error(stillIn);
+  const before=session, left=api('/api/logout',{});
+  session={enrolled:true}; data={}; selected=detail=null; view='inbox'; render();
+  app.innerHTML='<p class="loading">Signing out…</p>';
+  try {await left;} catch {
+    session=await api('/api/session').catch(()=>before);
+    if(!session.authenticated) {render(); return;}
+    app.innerHTML='<section class="empty"><h2>You may still be signed in.</h2><p>Your requests stay hidden here.</p><div class="actions"><button type="button" class="primary" id="sign-out-again" data-action="sign-out">Sign out again</button><button type="button" class="secondary" data-action="refresh">Show my requests</button></div></section>';
+    document.getElementById('sign-out-again')?.focus();
+    throw new Error('The service didn’t confirm that you’re signed out.');
+  }
+  await refresh();
+}
+// Take a request that is decided or gone out of the list, whether or not a reload follows.
+function unlist(id) {
+  if(!data.requests.some(p=>p.proposal_id===id)) return;
+  data.requests=data.requests.filter(p=>p.proposal_id!==id); data.waiting--;
 }
 // The list holds summaries. Load the complete review of the selected request only.
 // Until it arrives, no other request and no decision button stays on the page.
@@ -173,6 +182,8 @@ function reviewCard(p) {
   return `<article class="review" aria-labelledby="review-title"><div class="review-top"><span class="tag">${h(kindLabel(r.kind))}</span><span class="expiry" id="expiry"></span></div><h2 id="review-title" tabindex="-1">${h(r.title)}</h2><p class="agent-line">Requested by ${h(p.agent_label)} · <span title="Registered agent fingerprint">${h(short(p.client_key))}</span></p>${content}<div class="unchanged"><strong>${r.kind==='purchase'?'Just this purchase.':r.kind==='external'?'Signed external approval.':'One exact change.'}</strong>${h(r.effect)}</div><div class="actions"><button type="button" class="primary" data-action="approve" data-id="${h(p.proposal_id)}">${previewMode?'Preview approval':'Approve with passkey'} <span aria-hidden="true">↗</span></button><button type="button" class="secondary" data-action="reject" data-id="${h(p.proposal_id)}"> ${r.kind==='external'?'Decline':'Not now'}</button></div><p class="passkey-note">${previewMode?'Preview only. No passkey is used and nothing is purchased.':'Your device will ask you to verify. It may use a fingerprint, face, PIN or another authenticator. Signing authority stays with Signet.'}</p></article>`;
 }
 function inbox() {
+  if(!data.requests.length && data.unsure) return opening ? '<section class="empty" aria-busy="true"><h2>Checking what is waiting…</h2></section>'
+    : '<section class="empty"><h2>The list didn’t load.</h2><p>Refresh to see what is waiting now.</p></section>';
   if(!data.requests.length) return '<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p></section>';
   const waiting=waitingCount();
   return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waiting}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${detail?reviewCard(detail):opening?'<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>':ended?'<section class="empty"><h2>This request no longer waits.</h2><p>Refresh to see what is waiting now.</p></section>':'<section class="empty"><h2>No request is open.</h2><p>Something didn’t load. Refresh to try again.</p></section>'}</div>`;
@@ -231,7 +242,7 @@ async function perform(intent) {
       }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased.');}
     }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});data.requests=[];toast('Backup shown in the preview. No real credential was created.');}
     else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
-  }else{const result=await authenticate(intent);if(intent.purpose==='approve'||intent.purpose==='reject')selected=null;toast(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.');}
+  }else{const result=await authenticate(intent);if(intent.purpose==='approve'||intent.purpose==='reject'){unlist(intent.proposal_id);data.unsure=true;selected=null;}toast(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.');}
   await refresh();
 }
 async function run(work){if(busy)return;busy=true;errorBox.hidden=true;app.setAttribute('aria-busy','true');app.classList.add('is-busy');try{await work();}catch(error){failure(error);}finally{busy=false;app.classList.remove('is-busy');app.setAttribute('aria-busy','false');tick();}}
@@ -245,7 +256,7 @@ app.addEventListener('click',event=>{const button=event.target.closest('button[d
   if(action==='select'){run(async()=>{selected=button.dataset.id;try{const opened=openSelected();revealReview();await opened;}finally{render();if(detail)revealReview();else focusRequest(selected);}});return;}
   if(action==='revoke-review'){revokeTarget=button.dataset.id;render();return;}
   if(action==='cancel-revoke'){revokeTarget=null;render();return;}
-  run(async()=>{if(action==='refresh'){await refresh();if(document.activeElement===document.body)document.querySelector('.refresh')?.focus({preventScroll:true});}else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject')await decide({purpose:action,proposal_id:button.dataset.id});else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
+  run(async()=>{if(action==='refresh'){await refresh();if(document.activeElement===document.body)document.querySelector('.refresh')?.focus({preventScroll:true});}else if(action==='sign-out')await signOut();else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject')await decide({purpose:action,proposal_id:button.dataset.id});else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
 });
 app.addEventListener('submit',event=>{event.preventDefault();const form=event.target;if(!form.reportValidity())return;const values=new FormData(form);run(async()=>{
   if(form.id.startsWith('native-')){await nativeForm(form.id,values);return;}

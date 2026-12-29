@@ -97,7 +97,8 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
     await settle();
     return {
       nodes, settle, context: page, html: () => node('app').innerHTML,
-      press: async (action, id) => {
+      press: async (action, id, {gone = false} = {}) => {
+        if (!gone) assert.ok(node('app').innerHTML.includes(`data-action="${action}"${id ? ` data-id="${id}"` : ''}`), `no ${action} button`);
         const button = {dataset: {action, id}};
         node('app').handlers.click({target: {closest: () => button}});
         await settle();
@@ -181,7 +182,7 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   assert.match(page.html(), /aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request/);
   assert.doesNotMatch(page.html(), /The whole|data-action="(approve|reject)"|No request is open|no longer waits/);
   assert.equal(page.nodes.focused, 'review-title');
-  await page.press('approve', 'p0');
+  await page.press('approve', 'p0', {gone: true});
   assert.equal(calls('/api/auth/begin').length, 0);
   release();
   await page.settle();
@@ -214,8 +215,22 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
   assert.equal(page.nodes.focused, 'review-title');
   failing = '/api/dashboard';
   await page.press('reject', 'p0');
+  assert.deepEqual(page.rows(), ['p2']);
+  assert.match(page.html(), /Waiting for your say · 1/);
   assert.match(page.html(), /No request is open/);
   assert.doesNotMatch(page.html(), /The whole|data-action="(approve|reject)"/);
+
+  // Deciding the last one listed doesn't mean that nothing waits until the list loads.
+  page = await open(1);
+  vm.runInContext(`authenticate = async intent => (end(intent.proposal_id), {state: 'rejected'})`,
+    Object.assign(page.context, {end: id => {waiting = waiting.filter(p => p.proposal_id !== id);}}));
+  failing = '/api/dashboard';
+  await page.press('reject', 'p0');
+  assert.match(page.html(), /The list didn’t load/);
+  assert.doesNotMatch(page.html(), /all clear/);
+  failing = null;
+  await page.press('refresh');
+  assert.match(page.html(), /all clear/);
 
   // While the inbox itself reloads, as after a decision, the earlier request and
   // its buttons are already gone. They don't come back if the reload fails.
@@ -250,17 +265,44 @@ assert.doesNotMatch(element.innerHTML, /backup-warning/);
     hold = new Promise(resolve => {release = resolve;});
     await page.signOut();
     assert.equal(page.state('detail'), null);
-    assert.match(page.html(), /Welcome back/);
+    assert.match(page.html(), /Signing out…/);
+    assert.equal(page.nodes['sign-out'].hidden, true);
     assert.doesNotMatch(page.html(), /The whole|class="request"/);
     release();
     await page.settle();
-    if (away === '/api/session' || away === 'everything') assert.match(page.html(), /Your Signet didn’t load/);
+    assert.doesNotMatch(page.html(), /The whole|class="request"/);
+    if (away === '/api/session') assert.match(page.html(), /Your Signet didn’t load/);
     assert.equal(page.nodes.error.textContent, !away ? undefined : away === '/api/session' ? 'The service is away.'
-      : 'Signing out didn’t go through. You may still be signed in here.');
-    // The service refused, so the owner is still signed in, and the page says so.
-    if (away === '/api/logout') assert.ok(page.html().includes(shownText('p0')));
-    else assert.doesNotMatch(page.html(), /The whole|class="request"/);
+      : 'The service didn’t confirm that you’re signed out.');
+    if (away !== '/api/logout' && away !== 'everything') continue;
+    // Not confirmed: the inbox stays hidden until the owner chooses. Signing out
+    // again works, and so does going back.
+    assert.match(page.html(), /You may still be signed in/);
+    assert.match(page.html(), /id="sign-out-again" data-action="sign-out"/);
+    assert.equal(page.nodes.focused, 'sign-out-again');
+    failing = null;
+    if (away === 'everything') {
+      // If they don't load either, signing out is still there.
+      failing = '/api/dashboard';
+      await page.press('refresh');
+      assert.match(page.html(), /Your Signet didn’t load.*data-action="sign-out"/);
+      failing = null;
+      await page.press('refresh');
+      assert.ok(page.html().includes(shownText('p0')));
+    } else {
+      await page.press('sign-out');
+      assert.match(page.html(), /Welcome back/);
+      assert.equal(page.nodes.error.hidden, true);
+      assert.equal(signedIn, false);
+    }
   }
+  // If the sign-in had already ended, a refused sign-out needs no second one.
+  page = await open(2);
+  signedIn = false;
+  failing = '/api/logout';
+  await page.signOut();
+  assert.match(page.html(), /Welcome back/);
+  assert.equal(page.nodes.error.textContent, undefined);
 
   // A refused decision may mean that the request was decided elsewhere.
   page = await open(2);
