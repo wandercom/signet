@@ -135,7 +135,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         valid_for: Option<i64>,
     },
+    /// Once the owner approved, this collects the signed decision, whose time then starts.
     ApprovalStatus {
+        proposal_id: String,
+    },
+    /// The same answer, but collects nothing.
+    ApprovalRecord {
         proposal_id: String,
     },
     Snapshot,

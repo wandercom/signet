@@ -103,7 +103,8 @@ pub(crate) fn not_blocked(conn: &Connection, client: &str) -> Result<()> {
     }
     Ok(())
 }
-/// Blocks an agent and declines everything it has waiting, for good. Returns how many.
+/// Blocks an agent and declines everything it has waiting, for good, also what the owner
+/// approved and it did not collect yet. Returns how many.
 pub(crate) fn block(tx: &Transaction<'_>, client: &str, rev: u64, now: i64) -> Result<usize> {
     tx.execute(
         "INSERT INTO queue_agents(client,blocked) VALUES (?1,1)
@@ -113,7 +114,7 @@ pub(crate) fn block(tx: &Transaction<'_>, client: &str, rev: u64, now: i64) -> R
     tx.execute("DELETE FROM declines WHERE client=?1", [client])?;
     Ok(tx.execute(
         "UPDATE owner_proposals SET state='rejected'
-         WHERE client=?1 AND state='pending' AND expires>?2 AND revision=?3",
+         WHERE client=?1 AND state IN ('pending','allowed') AND expires>?2 AND revision=?3",
         params![client, now, rev],
     )?)
 }
@@ -267,6 +268,44 @@ pub(crate) fn undo(tx: &Transaction<'_>, batch: &str, rev: u64, now: i64) -> Res
     }
     list_changed(tx)?;
     Ok(restored)
+}
+/// What the owner approved and the agent did not collect yet, the first to end first.
+pub(crate) fn uncollected(conn: &Connection, rev: u64, now: i64) -> Result<Value> {
+    let mut rows = conn
+        .prepare(&format!(
+            "SELECT id,client,expires,{} FROM owner_proposals
+             WHERE state='allowed' AND revision=?1 AND expires>?2 ORDER BY expires LIMIT ?3",
+            inbox::SUMMARY
+        ))?
+        .query_map(params![rev, now, inbox::INBOX_PAGE + 1], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .map(|row| {
+            let (id, client, until, review) = row?;
+            let review = inbox::summary_review(serde_json::from_str(&review)?);
+            Ok(json!({"proposal_id":id,"client_key":client,"until":until,"review":review}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let more = rows.len() as u64 > inbox::INBOX_PAGE;
+    rows.truncate(inbox::INBOX_PAGE as usize);
+    Ok(json!({"requests":rows,"more":more}))
+}
+/// Takes back a yes that the agent did not collect. The request waits again, undecided.
+pub(crate) fn take_back(tx: &Transaction<'_>, id: &str, rev: u64, now: i64) -> Result<()> {
+    if tx.execute(
+        "UPDATE owner_proposals SET state='pending'
+         WHERE id=?1 AND state='allowed' AND expires>?2 AND revision=?3",
+        params![id, now, rev],
+    )? != 1
+    {
+        return reject("too late to take back: the agent already collected it, or it ended");
+    }
+    list_changed(tx)
 }
 pub(crate) fn remembered_sql() -> String {
     format!(

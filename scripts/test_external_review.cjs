@@ -45,11 +45,11 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, refusals, waits, list, time, typed;
+  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, uncollected, refusals, waits, list, time, typed;
 
   const open = async (count, before) => {
     waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
-    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; refusals = []; waits = {others: 86400, topics: []}; list = '1.0'; typed = {}; time = Math.floor(Date.now() / 1000);
+    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; uncollected = {requests: [], more: false}; refusals = []; waits = {others: 86400, topics: []}; list = '1.0'; typed = {}; time = Math.floor(Date.now() / 1000);
     agents = [{client_key: 'f'.repeat(64), agent_label: 'An <agent>', blocked: false, muted_until: null}];
     before?.();
     return openTab();
@@ -96,7 +96,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
         agents: Object.fromEntries(agents.map(a => [a.client_key, a.agent_label])), requests: [], rules: [], passkeys: []}
         : ({waiting: listed().length, requests: summaries(listed()), rules: [], list, time,
         passkeys: [{id: 'key1', label: 'My key'}, {id: 'key2', label: 'My other key'}],
-        newest: waiting[0]?.filed ?? null, stopped, undo, remembered, refusals, waits, groups: groups(),
+        newest: waiting[0]?.filed ?? null, stopped, undo, remembered, uncollected, refusals, waits, groups: groups(),
         agents: agents.map(a => ({waiting: waiting.length, newest: waiting[0]?.filed ?? null, ...a})),
         policy_revision: revision, next: waiting.length > PAGE ? waiting[0].filed + 1 : null}),
       '/api/requests': body => {
@@ -617,6 +617,75 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     assert.match(page.nodes.expiry.textContent, /^Expires in 1:[23]\d$/);
   }
 
+  // A yes that the agent didn't come for yet shows under the list, and the owner can take it
+  // back without a passkey.
+  page = await open(1);
+  assert.doesNotMatch(page.html(), /not collected yet|take-back/);
+  sent(page, 'approved', {kind: 'external', collect_by: 3000000000});
+  uncollected.requests = [{...waiting[0], until: 3000000000},
+    {proposal_id: 'buy', client_key: 'e'.repeat(64), agent_label: 'A <shop>', until: 3000000060, review: {kind: 'purchase', title: 'A <lamp>',
+      purchase: {currency: 'USD', total_minor: '7500'}}}];
+  waiting = [];
+  await page.press('approve', 'p0');
+  assert.equal(page.nodes.notice.textContent,
+    `Approved once. It’s there for the agent until ${new Date(3e12).toLocaleString()}, and you can take it back until the agent collects it.`);
+  // Also while nothing else waits, and with what the agents wrote shown as text.
+  assert.match(page.html(), /You’re all clear[^]*Approved, not collected yet[^]*data-action="take-back" data-id="p0"[^]*A &lt;lamp&gt;[^]*USD 75\.00 · A &lt;shop&gt;[^]*data-action="take-back" data-id="buy"/);
+  assert.doesNotMatch(page.html(), /<shop>|<lamp>|Only those that end soonest/);
+  assert.ok(page.html().includes(`There for it until ${new Date(3000000060e3).toLocaleString()}`));
+  assert.match(page.html(), /aria-label="Take back your yes to A &lt;shop&gt;: A &lt;lamp&gt;"/);
+  // Blocking the agent takes it away as well, and the page says so before.
+  const askToBlock = async () => {
+    await page.press('view', undefined, {view: 'agents'});
+    await page.press('block-review', 'f'.repeat(64));
+    const html = page.html();
+    await page.press('cancel-block');
+    await page.press('view', undefined, {view: 'inbox'});
+    return html;
+  };
+  assert.match(await askToBlock(), /What you approved and it didn’t collect is taken away\./);
+  waiting = queue(1);
+  answered = {state: 'taken_back'};
+  uncollected = {requests: uncollected.requests.slice(1), more: true};
+  asked.length = 0;
+  await page.press('take-back', 'p0');
+  assert.deepEqual({...calls('/api/control')[0][1]}, {control: 'take_back', proposal_id: 'p0'});
+  assert.equal(calls('/api/auth/begin').length, 0);
+  assert.equal(page.nodes.notice.textContent, 'Taken back. The request waits for you again, and nothing is approved.');
+  assert.deepEqual(page.rows(), ['p0']);
+  assert.match(page.html(), /class="workspace"[^]*Approved, not collected yet[^]*Only those that end soonest are shown/);
+  assert.doesNotMatch(await askToBlock(), /What you approved/);
+  // The preview does the same.
+  page = await openTab(true);
+  await page.settle();
+  const kept = () => page.state('data.uncollected.requests.map(r => r.proposal_id)').join();
+  await page.press('approve', 'lamp');
+  assert.equal(kept(), 'lamp');
+  assert.match(page.html(), /Approved, not collected yet[^]*data-action="take-back" data-id="lamp"/);
+  await page.press('take-back', 'lamp');
+  assert.equal(kept(), '');
+  assert.equal(page.state('data.requests[0].proposal_id'), 'lamp');
+  await page.press('select', 'lamp');
+  await page.press('approve', 'lamp');
+  // A rule change ends a purchase that wasn't collected, and so do a block and a removed passkey.
+  assert.equal(kept(), 'lamp');
+  await page.press('approve', 'electronics');
+  assert.equal(kept(), '');
+  for (const end of ['block', 'passkey']) {
+    page = await openTab(true);
+    await page.settle();
+    await page.press('approve', 'lamp');
+    if (end === 'block') {
+      await page.press('view', undefined, {view: 'agents'});
+      await page.press('block-review', 'fictional-preview-agent');
+      await page.press('block', 'fictional-preview-agent');
+    } else {
+      await page.press('view', undefined, {view: 'passkeys'});
+      await page.press('revoke-review', 'backup');
+      await page.press('revoke', 'backup');
+    }
+    assert.equal(kept(), '', end);
+  }
   // What the owner declined a moment ago stays declined when an agent repeats it, until
   // the owner lets it be asked again with a passkey.
   page = await open(2);

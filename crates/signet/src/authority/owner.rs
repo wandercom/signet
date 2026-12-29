@@ -112,6 +112,7 @@ pub enum OwnerControl {
     MuteAgent { client_key: String, seconds: i64 },
     BlockAgent { client_key: String },
     UndoDecline { batch: String },
+    TakeBack { proposal_id: String },
 }
 /// Requests picked by hand for one decline. Declining a whole agent has no such limit.
 const SELECTED_LIMIT: usize = 500;
@@ -325,6 +326,41 @@ fn live_proposal(conn: &Connection, id: &str, rev: u64, time: i64) -> Result<Val
     Ok(value)
 }
 
+/// The owner's decision, signed in the exact form that the authority checks.
+struct Decision {
+    claims: OwnerApproval,
+    signed: SignedMessage,
+}
+fn decide(
+    signer: &dyn Signer,
+    config: &AuthorityConfig,
+    client: &str,
+    action: ApprovedAction,
+    until: i64,
+    rev: u64,
+) -> Result<Decision> {
+    // One clock read: expiry is measured from the exact signed issuance time.
+    let issued_at = now();
+    let claims = OwnerApproval {
+        authority_id: config.authority_id.clone(),
+        client_key: client.into(),
+        nonce: id(),
+        issued_at,
+        expires_at: until.min(issued_at + decision_lifetime(&action)),
+        policy_revision: rev,
+        action,
+    };
+    let bytes = serde_json::to_vec(&claims)?;
+    let signature = signer
+        .sign_ed25519(&signing_bytes(OWNER_DOMAIN, &bytes))
+        .map_err(|_| AuthorityError::Rejected("isolated owner signer unavailable"))?;
+    let signed = SignedMessage {
+        payload: URL_SAFE_NO_PAD.encode(&bytes),
+        signature: hex::encode(signature),
+    };
+    Ok(Decision { claims, signed })
+}
+
 impl OwnerService {
     /// Operator-only construction. Config and signer public key are pinned to the protected store.
     pub fn open(
@@ -389,7 +425,76 @@ impl OwnerService {
         &self.config.origin
     }
     pub fn agent_request(&mut self, message: &SignedMessage) -> Result<Value> {
-        self.authority.handle(message)
+        let value = self.authority.handle(message)?;
+        let (request, _): (Request, _) = decode(message)?;
+        match request.command {
+            Command::ApprovalStatus { proposal_id } if value["collected"] == false => {
+                self.collect(&proposal_id, &request.client_key)
+            }
+            _ => Ok(value),
+        }
+    }
+    /// Signs what the owner approved, now that the agent is here to use it. The time to use
+    /// it starts here, so an agent that comes back after an hour has as long as one that
+    /// waited. Asking again gets the same answer and no more time.
+    fn collect(&mut self, proposal_id: &str, client: &str) -> Result<Value> {
+        let config = &self.authority.config;
+        let tx = self
+            .authority
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rev = revision(&tx)?;
+        let time = now();
+        let found: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT action,expires FROM owner_proposals
+                 WHERE id=?1 AND client=?2 AND state='allowed' AND expires>?3 AND revision=?4",
+                params![proposal_id, client, time, rev],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((action, until)) = found {
+            let action = serde_json::from_str(&action)?;
+            let approval = decide(&*self.signer, config, client, action, until, rev)?;
+            let grant = if let ApprovedAction::External {
+                issuer,
+                request_digest,
+                ..
+            } = &approval.claims.action
+            {
+                let facts = verify_external_approval(
+                    &approval.signed,
+                    &config.owner_key,
+                    &config.authority_id,
+                    client,
+                    issuer,
+                    request_digest,
+                    now(),
+                )?;
+                spend_owner_nonce(&tx, &facts.nonce)?;
+                tx.execute(
+                    "INSERT INTO external_approvals(proposal_id,signed) VALUES (?1,?2)",
+                    params![proposal_id, serde_json::to_string(&approval.signed)?],
+                )?;
+                None
+            } else {
+                let issued = submit_owner_grant(&tx, config, client, &approval.signed, rev, now())?;
+                issued["grant_id"].as_str().map(str::to_owned)
+            };
+            tx.execute(
+                "UPDATE owner_proposals SET state='approved',grant_id=?1 WHERE id=?2",
+                params![grant, proposal_id],
+            )?;
+            audit(
+                &tx,
+                "owner_approval_collected",
+                &json!({"proposal_id":proposal_id,"approval":approval.signed}),
+                time,
+            )?;
+        }
+        let value = proposals::status(&tx, proposal_id, client, rev, now())?;
+        tx.commit()?;
+        Ok(value)
     }
     fn cleanup(&mut self) {
         let time = now();
@@ -875,90 +980,34 @@ impl OwnerService {
                         .as_str()
                         .ok_or(AuthorityError::Rejected("proposal client"))?;
                     let action: ApprovedAction = serde_json::from_value(p["action"].clone())?;
-                    let mutation = matches!(action, ApprovedAction::RuleMutation { .. });
-                    // One clock read: expiry is measured from the exact signed issuance time.
-                    let issued_at = now();
-                    let claims = OwnerApproval {
-                        authority_id: self.authority.config.authority_id.clone(),
-                        client_key: client.into(),
-                        nonce: id(),
-                        issued_at,
-                        expires_at: p["expires_at"]
-                            .as_i64()
-                            .unwrap_or(0)
-                            .min(issued_at + decision_lifetime(&action)),
-                        policy_revision: rev,
-                        action,
-                    };
-                    let bytes = serde_json::to_vec(&claims)?;
-                    let signature = self
-                        .signer
-                        .sign_ed25519(&signing_bytes(OWNER_DOMAIN, &bytes))
-                        .map_err(|_| {
-                            AuthorityError::Rejected("isolated owner signer unavailable")
-                        })?;
-                    let approval = SignedMessage {
-                        payload: URL_SAFE_NO_PAD.encode(&bytes),
-                        signature: hex::encode(signature),
-                    };
-                    let value = if let ApprovedAction::External {
-                        issuer,
-                        request_digest,
-                        ..
-                    } = &claims.action
-                    {
-                        let facts = verify_external_approval(
-                            &approval,
-                            &self.authority.config.owner_key,
-                            &self.authority.config.authority_id,
-                            client,
-                            issuer,
-                            request_digest,
-                            now(),
-                        )?;
-                        spend_owner_nonce(&tx, &facts.nonce)?;
-                        tx.execute(
-                            "INSERT INTO external_approvals(proposal_id,signed) VALUES (?1,?2)",
-                            params![proposal_id, serde_json::to_string(&approval)?],
-                        )?;
-                        tx.execute(
-                            "UPDATE owner_proposals SET state='approved' WHERE id=?1",
-                            [proposal_id],
-                        )?;
-                        json!({"state":"approved","kind":"external","executed":false})
-                    } else {
-                        let grant = submit_owner_grant(
-                            &tx,
-                            &self.authority.config,
-                            client,
-                            &approval,
-                            rev,
-                            now(),
-                        )?;
+                    let until = p["expires_at"].as_i64().unwrap_or(0);
+                    let mut record = json!({"proposal_id":proposal_id,"credential_id":cid});
+                    let value = if matches!(action, ApprovedAction::RuleMutation { .. }) {
+                        let config = &self.authority.config;
+                        let approval = decide(&*self.signer, config, client, action, until, rev)?;
+                        let grant =
+                            submit_owner_grant(&tx, config, client, &approval.signed, rev, now())?;
                         let grant_id = grant["grant_id"]
                             .as_str()
                             .ok_or(AuthorityError::Rejected("grant unavailable"))?;
-                        let value = if mutation {
-                            commit_rule_grant(&tx, client, grant_id, rev, now())?
-                        } else {
-                            json!({"state":"approved","executed":false})
-                        };
+                        let value = commit_rule_grant(&tx, client, grant_id, rev, now())?;
                         tx.execute(
-                            "UPDATE owner_proposals SET state=?1,grant_id=?2 WHERE id=?3",
-                            params![
-                                if mutation { "committed" } else { "approved" },
-                                grant_id,
-                                proposal_id
-                            ],
+                            "UPDATE owner_proposals SET state='committed',grant_id=?1 WHERE id=?2",
+                            params![grant_id, proposal_id],
                         )?;
+                        record["approval"] = json!(approval.signed);
                         value
+                    } else {
+                        // Signed when the agent comes for it, because that lasts only minutes.
+                        tx.execute(
+                            "UPDATE owner_proposals SET state='allowed' WHERE id=?1",
+                            [proposal_id],
+                        )?;
+                        record["proposal_digest"] = json!(proposal_digest(&p));
+                        json!({"state":"approved","kind":p["action"]["kind"],"executed":false,
+                            "collect_by":until})
                     };
-                    audit(
-                        &tx,
-                        "passkey_owner_approval",
-                        &json!({"proposal_id":proposal_id,"credential_id":cid,"approval":approval}),
-                        now(),
-                    )?;
+                    audit(&tx, "passkey_owner_approval", &record, now())?;
                     value
                 }
             }
@@ -1079,6 +1128,10 @@ impl OwnerService {
             OwnerControl::UndoDecline { batch } => {
                 json!({"state":"undone","restored":queue::undo(&tx, batch, revision(&tx)?, time)?})
             }
+            OwnerControl::TakeBack { proposal_id } => {
+                queue::take_back(&tx, proposal_id, revision(&tx)?, time)?;
+                json!({"state":"taken_back"})
+            }
         };
         audit(&tx, "owner_control", control, time)?;
         tx.commit()?;
@@ -1158,6 +1211,10 @@ impl OwnerService {
         for request in remembered["requests"].as_array_mut().into_iter().flatten() {
             name_agent(request, &self.config);
         }
+        let mut uncollected = queue::uncollected(&tx, rev, time)?;
+        for request in uncollected["requests"].as_array_mut().into_iter().flatten() {
+            name_agent(request, &self.config);
+        }
         let waits = waits::all(&tx)?;
         let mut refusals = queue::refusals(&tx, time)?;
         for refusal in &mut refusals {
@@ -1192,7 +1249,7 @@ impl OwnerService {
         let list = queue::list_name(&tx, time)?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"refusals":refusals,"waits":waits,"stopped":stopped,"undo":undo,"remembered":remembered,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"groups":groups,"refusals":refusals,"waits":waits,"stopped":stopped,"undo":undo,"remembered":remembered,"uncollected":uncollected,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

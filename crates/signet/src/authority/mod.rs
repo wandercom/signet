@@ -429,7 +429,9 @@ fn dispatch(
         Command::ProposeApproval { .. } if !executor => {
             proposals::create(tx, c, r, rev, now, share)
         }
-        Command::ApprovalStatus { proposal_id } if !executor => {
+        Command::ApprovalStatus { proposal_id } | Command::ApprovalRecord { proposal_id }
+            if !executor =>
+        {
             proposals::status(tx, proposal_id, &r.client_key, rev, now)
         }
         Command::SubmittedApprovalStatus { owner_nonce } if !executor => {

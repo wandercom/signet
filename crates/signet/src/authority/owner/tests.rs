@@ -217,6 +217,7 @@ impl Fixture {
         (self.propose(ApprovedAction::Purchase { quote }, docs), p)
     }
 }
+mod answers;
 mod capacity;
 mod controls;
 mod finding;
@@ -1204,15 +1205,21 @@ fn external_decision_is_atomic_and_recoverable_after_restart() {
     };
     let status = Command::ApprovalStatus { proposal_id };
     let snapshot = f.call(Command::Snapshot);
+    let fail = |f: &Fixture, step: &str| {
+        let sql = format!(
+            "CREATE TRIGGER fail_proof BEFORE {step} BEGIN SELECT RAISE(ABORT,'injected failure'); END;"
+        );
+        f.service.authority.connection.execute_batch(&sql).unwrap();
+    };
+    let mend = |f: &Fixture| {
+        let connection = &f.service.authority.connection;
+        connection.execute_batch("DROP TRIGGER fail_proof").unwrap();
+    };
     let first = f.begin(intent.clone());
-    f.service.authority.connection.execute_batch("CREATE TRIGGER fail_proof BEFORE INSERT ON external_approvals BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+    fail(&f, "UPDATE OF state ON owner_proposals");
     let response = f.response(&mut auth, &first);
     assert!(f.finish(&first, &response).is_err());
-    f.service
-        .authority
-        .connection
-        .execute_batch("DROP TRIGGER fail_proof")
-        .unwrap();
+    mend(&f);
     assert_eq!(f.call(status.clone())["state"], "pending");
     let race = f.begin(intent.clone());
     let start = f.begin(intent);
@@ -1223,6 +1230,17 @@ fn external_decision_is_atomic_and_recoverable_after_restart() {
     let other = f.response(&mut auth, &race);
     assert!(f.finish(&race, &other).is_err());
     assert_eq!(snapshot, f.call(Command::Snapshot));
+    // A collection that fails halfway spends nothing, and the agent can come again.
+    fail(&f, "UPDATE OF state ON owner_proposals");
+    let poll = f.agent_message(status.clone());
+    assert!(f.service.agent_request(&poll).is_err());
+    mend(&f);
+    let kept =
+        "SELECT (SELECT count(*) FROM owner_nonces)+(SELECT count(*) FROM external_approvals)";
+    let db = &f.service.authority.connection;
+    let kept: i64 = db.query_row(kept, [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 0);
+    let collected = f.call(status.clone());
     let db = &f.service.authority.connection;
     let counts:(i64,i64,i64)=db.query_row("SELECT (SELECT count(*) FROM owner_nonces),(SELECT count(*) FROM grants),(SELECT count(*) FROM approval_results)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert_eq!(counts, (1, 0, 0));
@@ -1245,6 +1263,7 @@ fn external_decision_is_atomic_and_recoverable_after_restart() {
         ))
     };
     let value = poll(status.clone()).unwrap();
+    assert_eq!(value, collected);
     assert_eq!(value, poll(status).unwrap());
     assert_eq!(value["state"], "approved");
     assert!(value["grant_id"].is_null());

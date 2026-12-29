@@ -202,7 +202,8 @@ review arrives. A refresh opens another request in its place only when the
 service answers that it no longer waits (HTTP 410), never because it failed to
 load. The agent CLI signs a 120-second transport request regardless of the inbox
 wait. The owner challenge and signed decision each retain their 120-second limit
-and cannot outlive the proposal.
+and cannot outlive the proposal. The decision's 120 seconds start when the agent
+collects it.
 
 Every refresh, and every passkey step as it is sent, takes the earlier list,
 count, rules and passkeys off the owner page, so a slow or failed load shows
@@ -220,29 +221,38 @@ The existing proposal challenge binds the client, action, review, expiry and
 policy revision. Only the proposing agent can poll `approval_status`. The raw
 states for this kind are `pending`, `rejected`, `expired` and `approved`. A pending proposal
 moves on to the new revision when a rule changes, and to `expired` when a passkey is
-revoked. A declined proposal reads `pending` for as long
+revoked. So does an approved one that wasn't collected yet. A declined proposal reads `pending` for as long
 as the owner can still undo the decline (30 seconds), and `rejected` after that.
 Nothing can approve it in between unless the owner undoes the decline first.
 A proposal for the same effect as the client's own last one returns that proposal
-instead of a new one while it is pending, and for an hour after the owner declined
-it. The reply has the original `proposal_id`, `review` and `expires_at`, and the
-`state` is `rejected` once a decline can't be undone any more. A client that wants
-two of the same external action needs two request digests.
+instead of a new one while it is pending, while its approval wasn't collected, and for an
+hour after the owner declined it. The reply has the original `proposal_id`, `review` and
+`expires_at`. The `state` is `approved` where there is an approval to collect, and
+`rejected` once a decline can't be undone any more. The reply itself collects nothing. A
+client that wants two of the same external action needs two request digests.
 A stop refuses new proposals with `the owner stopped new requests`. A blocked
 client's messages all fail with `the owner blocked this agent`. A proposal that the owner
 declines by rule fails with `the owner declines this request every time`. Asking again
 doesn't help until the owner removes the rule or it ends. See
 [When there are too many requests](owner-approval.md#when-there-are-too-many-requests).
 
-After fresh user verification, approval spends one owner nonce and stores one
-signed envelope in `external_approvals`, keyed by proposal ID in the same SQLite
-transaction. Normal credential counters and audit records still apply. No grant or execution is created. The raw
-`submit_approval` grant path rejects this kind even with a fresh owner signature.
+After fresh user verification, the service records that the owner approved, with the
+normal credential counters and audit records, and signs nothing yet. The client's next
+`approval_status` before the proposal's expiry collects the decision. In one SQLite
+transaction it checks that the approval still stands, spends one owner nonce and stores one
+signed envelope in `external_approvals`, keyed by proposal ID. No grant or execution is
+created. The raw `submit_approval` grant path rejects this kind even with a fresh owner
+signature. An approved purchase is collected the same way, and gets its grant then. If the
+signer can't be reached, nothing is spent and the client can ask again.
 
 Every subsequent approved status returns the original `approval`, even after
 restart or signature expiry. The signed lifetime ends at the earlier of the
 proposal expiry and 120 seconds after signing. Polling cannot extend it.
 An expired signature fails verification even if the stored outcome is approved.
+
+`approval_record` gives the client the same answer and collects nothing. For an approval
+that wasn't collected, it has `"collected": false` and no `approval` or `grant_id`. The
+agent CLI uses it for `--audit`.
 
 ### How many requests can wait
 
@@ -314,7 +324,8 @@ expired, add `--audit` to `agent-approval-status`. The result is marked
 which says whether the signed approval's lifetime has passed, and return the
 original `approval` and its `facts`, checked at the approval's own
 `issued_at`. For a `pending`, `rejected` or `expired` proposal the result has
-no `expired` field, `approval` or `facts`. The signature, authority,
+no `expired` field, `approval` or `facts`. Nor has an `approved` one that wasn't
+collected yet, which says `"collected": false` instead, and stays uncollected. The signature, authority,
 client, issuer and request digest are still verified. It never returns
 `verified`, and an executor must never accept an audit result as
 authorization. Polling without `--audit` is unchanged and refuses an expired

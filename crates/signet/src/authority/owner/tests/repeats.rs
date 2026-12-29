@@ -15,7 +15,7 @@ impl Inbox {
             valid_for: Some(600),
         })
     }
-    fn deploy(&mut self) -> Value {
+    pub(super) fn deploy(&mut self) -> Value {
         self.external_as("deploys", "deploy 7", "Deploy version 7.")
             .unwrap()
     }
@@ -253,9 +253,12 @@ fn only_a_passkey_lets_a_declined_request_be_asked_again() {
 #[test]
 fn a_request_that_ended_in_any_other_way_can_be_asked_again() {
     let mut i = Inbox::new();
-    // Approved.
+    // Approved and collected.
     let first = i.deploy();
     i.confirm(OwnerIntent::Approve {
+        proposal_id: name(&first),
+    });
+    i.call(Command::ApprovalStatus {
         proposal_id: name(&first),
     });
     let second = i.deploy();

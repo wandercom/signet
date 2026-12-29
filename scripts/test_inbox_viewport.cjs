@@ -92,6 +92,8 @@ async function drive() {
     check(page().querySelectorAll('[data-pick]').length === 9 && fits(), at('the search shows what it found'));
     page().querySelector('[data-action="look-everywhere"]').click();
     await until(() => title()?.textContent === 'Request 0' && page().activeElement?.id === 'find', at('the whole list comes back'));
+    const back = page().querySelectorAll('[data-action="take-back"]');
+    check(back.length === 2 && back[1].offsetHeight > 0 && fits(), at('the approvals to take back fit the width'));
     page().querySelector('.nav [data-view="agents"]').click();
     page().querySelector('[data-action="block-review"]').click();
     for (const action of ['stop', 'mute', 'block', 'forget', 'forget-all', 'resume', 'undo']) {
@@ -160,7 +162,8 @@ const server = http.createServer(async (request, response) => {
         agent_label: 'An agent', topic: `external:${'a-long-issuer-name'.repeat(5)}${i}`, waiting: 3}))},
       waits: {others: 86400, topics: [{topic: `external:${'issuer'.repeat(20)}`, seconds: 600}]},
       refusals: [true, false].map((exact, id) => ({...requests[0], id, exact, topic: `external:${'issuer'.repeat(20)}`, until: null, used: 12, last_used: 1800000000})),
-      undo: [], remembered: {more: true, requests: requests.slice(0, 2).map(r => ({...r, until: 4000000000}))}, agents: [{client_key: 'f'.repeat(64), agent_label: 'An agent',
+      undo: [], remembered: {more: true, requests: requests.slice(0, 2).map(r => ({...r, until: 4000000000}))},
+      uncollected: {more: true, requests: requests.slice(0, 2).map(r => ({...r, until: 4000000000}))}, agents: [{client_key: 'f'.repeat(64), agent_label: 'An agent',
         waiting: COUNT, newest: COUNT, blocked: false, muted_until: null}]});
   } else if (request.url === '/api/find') {
     const {text: words} = JSON.parse(text);

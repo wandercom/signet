@@ -66,7 +66,8 @@ pub enum ExternalCommand {
         #[arg(long, value_name="SECONDS", value_parser=clap::value_parser!(i64).range(60..=2_592_000))]
         valid_for: Option<i64>,
     },
-    /// Poll the requesting agent's proposal and verify any approval
+    /// Poll the requesting agent's proposal and verify any approval. The first poll after
+    /// the owner's yes collects it, and starts the two minutes that it is good for.
     AgentApprovalStatus {
         #[command(flatten)]
         agent: Agent,
@@ -74,6 +75,7 @@ pub enum ExternalCommand {
         proposal_id: String,
         /// Retrieve the stored signed approval for audit, even after it expired.
         /// The result is marked audit-only and must never be used for execution.
+        /// This never collects an approval, so it doesn't start its two minutes.
         #[arg(long)]
         audit: bool,
     },
@@ -246,9 +248,15 @@ impl ExternalCommand {
                 agent,
                 proposal_id,
                 audit,
-            } => Ok(agent
-                .send(Command::ApprovalStatus { proposal_id }, audit)
-                .await?),
+            } => {
+                // Only the agent that is about to use the approval collects it.
+                let command = if audit {
+                    Command::ApprovalRecord { proposal_id }
+                } else {
+                    Command::ApprovalStatus { proposal_id }
+                };
+                Ok(agent.send(command, audit).await?)
+            }
         }
     }
 }
@@ -434,7 +442,9 @@ impl Agent {
             return Err(Rejected("unregistered agent key"));
         }
         let expected = match &command {
-            Command::ApprovalStatus { proposal_id } if digest(proposal_id) => {
+            Command::ApprovalStatus { proposal_id } | Command::ApprovalRecord { proposal_id }
+                if digest(proposal_id) =>
+            {
                 Some(proposal_id.clone())
             }
             Command::ProposeApproval { .. } => None,
@@ -466,8 +476,8 @@ impl Agent {
             .as_str()
             .ok_or(Rejected("missing proposal state"))?;
         let Some(expected) = expected else {
-            // A repeat of a request that the owner declined keeps that answer for a while.
-            if !["pending", "rejected"].contains(&state) {
+            // A repeat gets the answer that is there: a yes to collect, or a no for a while.
+            if !["pending", "approved", "rejected"].contains(&state) {
                 return Err(Rejected("unexpected proposal state"));
             }
             return Ok(json!({"ok":true,"proposal_id":id}));
@@ -481,6 +491,8 @@ impl Agent {
             return Err(Rejected("proposal is not an external approval"));
         }
         match state {
+            "approved" if audit_only && result["collected"] == false => Ok(json!({"ok":true,
+                "state":state,"collected":false,"audit_only":true,"usable_for_execution":false})),
             "approved" if audit_only => {
                 let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
                 audit(&self.scope, &trust, &client, &approval)
