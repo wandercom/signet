@@ -163,7 +163,7 @@ fn a_declined_request_keeps_its_no_for_an_hour() {
         remembered,
         json!({"requests":[{"proposal_id":first["proposal_id"],"client_key":public(&i.agent),
             "agent_label":"Personal agent","until":until,"review":{"kind":"external",
-            "title":first["review"]["title"],"request_digest":hash("deploy 7")}}],"more":false})
+            "title":first["review"]["title"],"issuer":"deploys","request_digest":hash("deploy 7")}}],"more":false})
     );
     // Another agent, and another effect, still reach the owner.
     i.external_as("deploys", "deploy 8", "Deploy version 7.")
@@ -200,6 +200,53 @@ fn an_undone_decline_is_not_remembered() {
     i.confirm(OwnerIntent::UnblockAgent { client_key });
     assert_eq!(i.deploy()["state"], "pending");
     assert_eq!(i.waiting(), 1);
+}
+
+#[test]
+fn a_forgotten_no_that_can_still_be_undone_makes_no_second_request() {
+    let mut i = Inbox::new();
+    let first = i.deploy();
+    let done = i.decline(&first);
+    i.forget(Some(name(&first)));
+    assert!(i.remembered().is_empty());
+    let repeat = i.deploy();
+    assert_eq!((name(&repeat), i.waiting()), (name(&first), json!(0)));
+    i.control(undo(&done)).unwrap();
+    assert_eq!(i.deploy(), first);
+    assert_eq!(i.waiting(), 1);
+    // Once the undo has ended, asking again makes a new one.
+    i.decline(&first);
+    i.forget(Some(name(&first)));
+    i.undo_ended();
+    let asked = i.deploy();
+    assert_ne!(name(&asked), name(&first));
+    assert_eq!(asked["state"], "pending");
+    // An undo can't bring back one that has ended, so neither does a repeat.
+    i.decline(&asked);
+    i.forget(Some(name(&asked)));
+    i.sql("UPDATE owner_proposals SET expires=0");
+    let last = i.deploy();
+    assert_ne!(name(&last), name(&asked));
+    assert_eq!(last["state"], "pending");
+}
+
+#[test]
+fn a_repeat_with_an_impossible_wait_is_refused_too() {
+    let mut i = Inbox::new();
+    let deploy = |valid_for| Command::ProposeApproval {
+        action: ApprovedAction::External {
+            issuer: "deploys".into(),
+            request_digest: hash("deploy 7"),
+            document: hash("Deploy version 7."),
+        },
+        documents: BTreeMap::from([(hash("Deploy version 7."), "Deploy version 7.".into())]),
+        valid_for,
+    };
+    let first = i.send(deploy(Some(60))).unwrap();
+    assert_eq!(name(&i.send(deploy(Some(3600))).unwrap()), name(&first));
+    for seconds in [59, 30 * 86_400 + 1] {
+        refused(i.send(deploy(Some(seconds))), "60 seconds to 30 days");
+    }
 }
 
 #[test]

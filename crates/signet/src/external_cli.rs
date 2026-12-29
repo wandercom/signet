@@ -480,7 +480,8 @@ impl Agent {
             if !["pending", "approved", "rejected"].contains(&state) {
                 return Err(Rejected("unexpected proposal state"));
             }
-            return Ok(json!({"ok":true,"proposal_id":id}));
+            return Ok(json!({"ok":true,"proposal_id":id,"state":state,
+                "expires_at":result["expires_at"]}));
         };
         if id != expected {
             return Err(Rejected("wrong proposal ID"));
@@ -497,15 +498,19 @@ impl Agent {
                 let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
                 audit(&self.scope, &trust, &client, &approval)
             }
-            "pending" | "expired" | "rejected" if audit_only => {
-                Ok(json!({"ok":true,"state":state,"audit_only":true,"usable_for_execution":false}))
-            }
+            "pending" | "expired" | "rejected" if audit_only => Ok(
+                json!({"ok":true,"state":state,"expires_at":result["expires_at"],
+                    "audit_only":true,"usable_for_execution":false}),
+            ),
             "approved" => {
                 let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
                 let verified = self.scope.verify(&trust, &client, &approval, now())?;
                 Ok(json!({"ok":true,"state":state,"approval":approval,"verified":verified}))
             }
-            "pending" | "expired" | "rejected" => Ok(json!({"ok":true,"state":state})),
+            // The owner can change how long a request waits, so say when it ends each time.
+            "pending" | "expired" | "rejected" => {
+                Ok(json!({"ok":true,"state":state,"expires_at":result["expires_at"]}))
+            }
             _ => Err(Rejected("unexpected proposal state")),
         }
     }

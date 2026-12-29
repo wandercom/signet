@@ -77,6 +77,12 @@ fn a_full_queue_of_rule_changes_shows_as_full() {
     let first = public(&inbox.agent);
     assert!(inbox.full()[&first]);
     refused(inbox.send(ask()), FULL);
+    // Declined, it holds its place until the undo ends.
+    let proposal_id = inbox.listed().remove(0);
+    inbox.confirm(OwnerIntent::Reject { proposal_id });
+    assert!(inbox.full()[&first]);
+    inbox.undo_ended();
+    assert!(!inbox.full()[&first]);
     inbox.ask_external().unwrap();
 }
 
@@ -95,12 +101,33 @@ fn a_request_that_ends_makes_room() {
 }
 
 #[test]
+fn a_declined_request_that_an_undo_cannot_bring_back_keeps_no_place() {
+    for gone in [
+        "UPDATE owner_proposals SET expires=0 WHERE state='rejected'",
+        "UPDATE owner_proposals SET revision=revision+1 WHERE state='rejected'",
+    ] {
+        let mut inbox = Inbox::new();
+        inbox.fill();
+        let proposal_id = inbox.listed().remove(0);
+        inbox.confirm(OwnerIntent::Reject { proposal_id });
+        refused(inbox.ask_external(), FULL);
+        inbox.sql(gone);
+        let agent = public(&inbox.agent);
+        assert!(!inbox.full()[&agent]);
+        inbox.ask_external().unwrap();
+    }
+}
+
+#[test]
 fn a_declined_request_keeps_its_place_until_its_undo_ends() {
     let mut inbox = Inbox::new();
     inbox.fill();
     let proposal_id = inbox.listed().remove(0);
     let declined = inbox.confirm(OwnerIntent::Reject { proposal_id });
     refused(inbox.ask_external(), FULL);
+    // The page says so as well.
+    let agent = public(&inbox.agent);
+    assert!(inbox.full()[&agent]);
     inbox.control(undo(&declined)).unwrap();
     assert_eq!(inbox.listed().len(), 3);
     let everything = OwnerIntent::RejectWaiting {
@@ -142,12 +169,17 @@ fn the_limit_follows_what_the_machine_can_list_and_who_shares_it() {
 fn a_flood_is_counted_and_sorted_without_reading_the_requests() {
     let inbox = Inbox::new();
     let connection = &inbox.service.authority.connection;
-    for query in [
-        inbox::queue_sql(),
-        inbox::agents_sql(),
-        inbox::total_sql(),
-        inbox::first_page_sql(),
-        inbox::groups_sql(),
+    let inbox_index = "owner_proposals_inbox (state=? AND revision=?";
+    for (query, index) in [
+        // For one agent, whatever the others have waiting.
+        (
+            inbox::queue_sql(),
+            "owner_proposals_queue (client=? AND state=? AND revision=? AND <expr>=? AND expires>?)",
+        ),
+        (inbox::agents_sql(), inbox_index),
+        (inbox::total_sql(), inbox_index),
+        (inbox::first_page_sql(), inbox_index),
+        (inbox::groups_sql(), inbox_index),
     ] {
         let mut explain = connection
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
@@ -160,7 +192,7 @@ fn a_flood_is_counted_and_sorted_without_reading_the_requests() {
         while let Some(row) = rows.next().unwrap() {
             plan.push(row.get::<_, String>(3).unwrap());
         }
-        let covered = "USING COVERING INDEX owner_proposals_inbox (state=? AND revision=?";
+        let covered = &format!("USING COVERING INDEX {index}");
         let reads: Vec<_> = plan
             .iter()
             .filter(|p| p.contains("owner_proposals"))

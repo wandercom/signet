@@ -174,13 +174,23 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
     let mut signed = Value::Null;
     for purpose in ["approve", "reject"] {
         let proposal = cli(&dir, &propose, body.as_bytes(), true);
+        assert_eq!(proposal["state"], "pending");
+        // A repeat gets the same request, with the answer that it has by then.
+        let answered = |state: &str| {
+            let mut answered = proposal.clone();
+            answered["state"] = json!(state);
+            answered
+        };
         let pid = proposal["proposal_id"].as_str().unwrap();
         let args = [
             &["agent-approval-status", "--proposal-id", pid][..],
             &common,
         ]
         .concat();
-        assert_eq!(cli(&dir, &args, &[], true)["state"], "pending");
+        let waits = cli(&dir, &args, &[], true);
+        assert_eq!(waits["state"], "pending");
+        // The agent hears when the request ends, which the owner can change.
+        assert_eq!(waits["expires_at"], proposal["expires_at"]);
         let dashboard: Value = post("dashboard")
             .json(&json!({}))
             .send()
@@ -200,6 +210,7 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
             .unwrap();
         let remaining = review["expires_at"].as_i64().unwrap() - chrono::Utc::now().timestamp();
         assert!((86_390..=86_400).contains(&remaining));
+        assert_eq!(waits["expires_at"], review["expires_at"]);
         assert_eq!(review["agent_label"], "Local agent");
         assert_eq!(review["review"]["kind"], "external");
         assert_eq!(review["review"]["document"], body);
@@ -239,7 +250,10 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
                 look,
                 json!({"ok":true,"state":"approved","collected":false,"audit_only":true,"usable_for_execution":false})
             );
-            assert_eq!(cli(&dir, &propose, body.as_bytes(), true), proposal);
+            assert_eq!(
+                cli(&dir, &propose, body.as_bytes(), true),
+                answered("approved")
+            );
             assert_eq!(
                 cli(&dir, &[&args[..], &["--audit"]].concat(), &[], true),
                 look
@@ -257,7 +271,10 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
             assert_eq!(result["state"], "rejected");
             assert!(result.get("approval").is_none());
             // Asking again gets the same request, and so the same no.
-            assert_eq!(cli(&dir, &propose, body.as_bytes(), true), proposal);
+            assert_eq!(
+                cli(&dir, &propose, body.as_bytes(), true),
+                answered("rejected")
+            );
         } else {
             assert_eq!(result["state"], "approved");
             let facts = &result["verified"];

@@ -44,6 +44,13 @@ impl Inbox {
         assert_eq!(status["expires_at"], expires);
         expires - arrived
     }
+    fn grant_ends(&self, grant_id: &str) -> i64 {
+        let connection = &self.service.authority.connection;
+        let ends = "SELECT json_extract(body,'$.expires_at') FROM grants WHERE id=?1";
+        connection
+            .query_row(ends, [grant_id], |r| r.get(0))
+            .unwrap()
+    }
     pub(super) fn state_of(&mut self, request: &Value) -> Value {
         self.call(Command::ApprovalStatus {
             proposal_id: name(request),
@@ -255,11 +262,61 @@ fn revoking_a_grant_ends_the_other_requests_to_revoke_one() {
         let documents = LAMP_WORDS.map(|words| (hash(words), words.into())).into();
         i.propose(ApprovedAction::RuleMutation { mutation }, documents)
     });
+    // Neither waits longer than its grant lasts, however long the owner allows.
+    for (request, grant) in [(&first, &grants[0]), (&second, &grants[1])] {
+        let ends = i.grant_ends(grant);
+        assert!(ends <= now() + 300);
+        assert_eq!(request["expires_at"], ends);
+        assert_eq!(request["review"]["expires_at"], ends);
+    }
+    i.set_wait(None, Some(3 * DAY));
+    let status = i.call(Command::ApprovalStatus {
+        proposal_id: name(&first),
+    });
+    assert_eq!(status["expires_at"], first["expires_at"]);
     let deploy = i.ask_for("deploys", None);
     i.approve(&first);
     // The change already ended the other grant as well.
     assert_eq!(i.state_of(&second), "expired");
     assert_eq!(i.state_of(&deploy), "pending");
+}
+
+#[test]
+fn a_grant_that_ended_is_not_revoked_because_that_ends_the_others() {
+    let mut i = Inbox::new();
+    let (lamp, _) = i.purchase();
+    i.approve(&lamp);
+    let status = i.call(Command::ApprovalStatus {
+        proposal_id: name(&lamp),
+    });
+    let grant_id: String = status["grant_id"].as_str().unwrap().into();
+    // The agent sees how long it can use the grant, and not how long the question waited.
+    assert_eq!(status["expires_at"], i.grant_ends(&grant_id));
+    i.sql("UPDATE grants SET body=json_set(body,'$.expires_at',unixepoch())");
+    let status = i.call(Command::ApprovalStatus {
+        proposal_id: name(&lamp),
+    });
+    assert_eq!(status["expires_at"], i.grant_ends(&grant_id));
+    let revoke = Command::ProposeApproval {
+        action: ApprovedAction::RuleMutation {
+            mutation: Mutation::RevokeGrant { grant_id },
+        },
+        documents: LAMP_WORDS.map(|words| (hash(words), words.into())).into(),
+        valid_for: None,
+    };
+    refused(i.send(revoke), "ended revocation target");
+}
+
+#[test]
+fn a_new_wait_that_moves_a_deadline_changes_the_list() {
+    let mut i = Inbox::new();
+    i.ask_for("deploys", None);
+    let list = i.list();
+    // Nothing moves, so a page that shows the list can carry on.
+    i.set_wait(Some("external:releases"), Some(HOUR));
+    assert_eq!(i.list(), list);
+    i.set_wait(Some("external:deploys"), Some(HOUR));
+    assert_ne!(i.list(), list);
 }
 
 #[test]

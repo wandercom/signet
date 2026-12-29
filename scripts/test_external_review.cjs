@@ -22,7 +22,7 @@ assert.ok(html.includes('ffffffff…ffff'));
 assert.ok(html.includes('local-agent'));
 assert.ok(html.includes('1234abcd…abcd') && html.includes(digest));
 assert.ok(html.includes('\n  &lt;a href=&quot;https://example.test&quot;&gt;A &amp; B&lt;/a&gt;\n&lt;script&gt;alert(1)&lt;/script&gt;\n'));
-assert.doesNotMatch(html, /<a\b|<script\b|Only this rule/);
+assert.doesNotMatch(html, /<a\b|<script\b|Only this/);
 
 // The first enrollment points at the existing backup form. No additional
 // enrollment prompt appears on sign-in or after a backup has been added.
@@ -42,7 +42,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   const PAGE = 2;
   const queue = count => Array.from({length: count}, (_, i) => ({
     filed: count - i, proposal_id: `p${i}`, client_key: 'f'.repeat(64), agent_label: 'An agent',
-    expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
+    expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', issuer: 'local-agent', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
   let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, uncollected, refusals, waits, rules, delay, list, time, typed;
@@ -624,13 +624,13 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   sent(page, 'approved', {kind: 'external', collect_by: 3000000000});
   uncollected.requests = [{...waiting[0], until: 3000000000},
     {proposal_id: 'buy', client_key: 'e'.repeat(64), agent_label: 'A <shop>', until: 3000000060, review: {kind: 'purchase', title: 'A <lamp>',
-      purchase: {currency: 'USD', total_minor: '7500'}}}];
+      purchase: {merchant: 'lamps <co>', currency: 'USD', total_minor: '7500'}}}];
   waiting = [];
   await page.press('approve', 'p0');
   assert.equal(page.nodes.notice.textContent,
     `Approved once. It’s there for the agent until ${new Date(3e12).toLocaleString()}, and you can take it back until the agent collects it.`);
   // Also while nothing else waits, and with what the agents wrote shown as text.
-  assert.match(page.html(), /You’re all clear[^]*Approved, not collected yet[^]*data-action="take-back" data-id="p0"[^]*A &lt;lamp&gt;[^]*USD 75\.00 · A &lt;shop&gt;[^]*data-action="take-back" data-id="buy"/);
+  assert.match(page.html(), /You’re all clear[^]*Approved, not collected yet[^]*data-action="take-back" data-id="p0"[^]*A &lt;lamp&gt;[^]*lamps &lt;co&gt;, USD 75\.00 · A &lt;shop&gt;[^]*data-action="take-back" data-id="buy"/);
   assert.doesNotMatch(page.html(), /<shop>|<lamp>|Only those that end soonest/);
   assert.ok(page.html().includes(`There for it until ${new Date(3000000060e3).toLocaleString()}`));
   assert.match(page.html(), /aria-label="Take back your yes to A &lt;shop&gt;: A &lt;lamp&gt;"/);
@@ -694,11 +694,12 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   assert.doesNotMatch(page.html(), /Declined earlier|data-action="forget/);
   const old = {...queue(1)[0], proposal_id: 'old', until: time + 1800};
   const spent = {proposal_id: 'spent', agent_label: 'A <shop>', until: time + 60, review: {kind: 'purchase', title: 'A <lamp>',
-    purchase: {currency: 'USD', total_minor: '7500'}}};
+    purchase: {merchant: 'lamps <co>', currency: 'USD', total_minor: '7500'}}};
   remembered = {requests: [old, spent], more: false};
   await page.press('refresh');
   assert.match(page.html(), /Declined earlier/);
-  assert.match(page.html(), /data-action="forget" data-id="old"[^]*A &lt;lamp&gt;[^]*USD 75\.00 · A &lt;shop&gt;[^]*data-action="forget" data-id="spent"/);
+  assert.match(page.html(), /data-action="forget" data-id="old"[^]*A &lt;lamp&gt;[^]*lamps &lt;co&gt;, USD 75\.00 · A &lt;shop&gt;[^]*data-action="forget" data-id="spent"/);
+  assert.match(page.html(), /Approve\?<\/strong><p>local-agent, [0-9a-f]{4}[^<]* · An agent</);
   assert.doesNotMatch(page.html(), /<shop>|<lamp>|Older ones aren’t shown/);
   assert.ok(page.html().includes(new Date(old.until * 1000).toLocaleTimeString()));
   remembered.more = true;
@@ -957,7 +958,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     {...like, id: 5, topic: 'external:de<ploys', exact: false, until: null, used: 3, last_used: time - 60}];
   await page.press('refresh');
   const [one, all] = page.html().split('data-id="8"');
-  assert.match(one, /A &lt;lamp&gt; \(only exactly this\)<[^]*USD 75\.00 · A &lt;shop&gt;<br>Until \d[^]*Not used yet/);
+  assert.match(one, /A &lt;lamp&gt; \(only exactly this\)<[^]*lamps &lt;co&gt;, USD 75\.00 · A &lt;shop&gt;<br>Until \d[^]*Not used yet/);
   assert.ok(one.includes(new Date((time + 86400) * 1000).toLocaleString()));
   assert.match(all, /Every “External action for de&lt;ploys”<[^]*<p>A &lt;shop&gt;<br>Until you remove it · Declined 3 times, last on /);
   assert.ok(all.includes(new Date((time - 60) * 1000).toLocaleString()));
@@ -966,7 +967,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   asked.length = 0;
   await page.press('accept-again', '5');
   assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'accept_again', id: 5});
-  assert.match(page.nodes.notice.textContent, /^Removed\. .*Nothing was approved\.$/);
+  assert.match(page.nodes.notice.textContent, /^Removed\. If the agent asks again, you’ll see it, unless another of these rules fits\. Nothing was approved\.$/);
   // An expired request can't become one: its button goes with the others.
   page = await open(1);
   const always = {disabled: false};
@@ -1017,6 +1018,9 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   assert.deepEqual(waitForms(), [{id: 'others', topic: '', label: 'Everything else, from any agent', times: chosen(times, 259200)},
     {id: '0', topic: 'external:de&lt;ploys', label: '“External action for de&lt;ploys”, from any agent', times: [' As long as everything else (3 days)', ...half]},
     {id: '1', topic: 'purchase', label: '“One-time purchase”, from any agent', times: [' As long as everything else (3 days)', ...chosen(times, 600)]}]);
+  // An exact time reads as it is, so that two choices never look the same.
+  assert.deepEqual([86399, 90, 90000, 172800, 176400].map(s => page.state(`lasting(${s})`)),
+    ['23 hours 59 minutes 59 seconds', '1 minute 30 seconds', '25 hours', '2 days', '2 days 1 hour']);
   // What a changed rule adds waits, so each such rule says until when, and has a way back.
   const limit = total => ({kind: 'spend_limit', merchant: 'a <shop>', currency: 'USD', total_minor: total, requirements: 'Any'});
   const starts = time + 172800, start = new Date(starts * 1000).toLocaleString();
@@ -1114,7 +1118,12 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     typed = {topic, seconds};
     await page.submit('wait-this');
     assert.equal(page.state(`data.waits.others + ' ' + data.waits.topics.map(w => w.topic + ' ' + w.seconds).join()`), after);
+    // As in the service, what already waits gets the new time, counted from its arrival.
+    const own = {purchase: Number(topic && seconds) || 259200, rule_add: 259200, rule_edit: 259200};
+    assert.equal(page.state('data.requests.map(r => r.review.kind + " " + (r.expires_at - r.arrived)).join()'),
+      Object.entries(own).map(([kind, waits]) => `${kind} ${waits}`).join());
   }
+  assert.match(page.html(), /amazon\.com, USD 75\.00 · Your personal agent[^]*Only the rule electronics-confirm · [^]*amazon\.com, up to USD 80\.00 · /);
   await page.press('select', 'limit');
   await page.press('approve', 'limit');
   assert.equal(page.state('data.requests.map(r => r.proposal_id)').join(), 'lamp,electronics');

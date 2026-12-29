@@ -1477,21 +1477,26 @@ fn each_kind_of_request_is_listed_with_only_the_fields_the_inbox_shows() {
     let external = f.service.request(&f.sid, &f.csrf, &external).unwrap();
     let title = |full: &Value| full["review"]["title"].clone();
     let expected: Vec<Value> = [
-        (&limit, json!({"kind":"rule_add","title":title(&limit)})),
+        (
+            &limit,
+            json!({"kind":"rule_add","title":title(&limit),"rule_id":limit["review"]["rule_id"],
+                "after":{"kind":"spend_limit","merchant":"amazon.com","currency":"USD",
+                    "total_minor":"5000"}}),
+        ),
         (
             &rule,
-            json!({"kind":"rule_add","title":title(&rule),
+            json!({"kind":"rule_add","title":title(&rule),"rule_id":rule["review"]["rule_id"],
                 "after":{"kind":"require_confirmation",
                     "category":rule["review"]["after"]["category"]}}),
         ),
         (
             &purchase,
             json!({"kind":"purchase","title":title(&purchase),
-                "purchase":{"currency":"USD","total_minor":"7500"}}),
+                "purchase":{"merchant":"amazon.com","currency":"USD","total_minor":"7500"}}),
         ),
         (
             &external,
-            json!({"kind":"external","title":title(&external),
+            json!({"kind":"external","title":title(&external),"issuer":"local-agent",
                 "request_digest":external["review"]["request_digest"]}),
         ),
     ]

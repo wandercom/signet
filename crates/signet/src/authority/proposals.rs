@@ -38,6 +38,8 @@ pub(crate) fn schema(connection: &Connection) -> Result<()> {
         "DROP INDEX IF EXISTS owner_proposals_waiting;
         CREATE INDEX IF NOT EXISTS owner_proposals_inbox
             ON owner_proposals(state,revision,expires,client,{external},topic);
+        CREATE INDEX IF NOT EXISTS owner_proposals_queue
+            ON owner_proposals(client,state,revision,{external},expires);
         CREATE INDEX IF NOT EXISTS owner_proposals_effect ON owner_proposals(client,effect);
         CREATE INDEX IF NOT EXISTS owner_proposals_remembered
             ON owner_proposals(revision,remembered) WHERE remembered>0;
@@ -117,7 +119,7 @@ pub(crate) fn review(
             )
         }
         ApprovedAction::RuleMutation { mutation } => {
-            validate_mutation(tx, mutation)?;
+            validate_mutation(tx, mutation, now)?;
             match mutation {
                 Mutation::Add { rule_id, rule } => Ok(
                     json!({"kind":"rule_add","title":"Add a rule","rule_id":rule_id,"before":Value::Null,"after":rule_review(tx,rule,documents)?,"effect":"Add this exact rule once. This does not approve a purchase."}),
@@ -152,7 +154,7 @@ pub(crate) fn review(
                         }
                     };
                     Ok(
-                        json!({"kind":"grant_revoke","title":"Revoke a permission","grant_id":grant_id,"target":target,"effect":"Revoke this grant and invalidate older unspent approvals. A purchase already reserved cannot be undone here."}),
+                        json!({"kind":"grant_revoke","title":"Revoke a permission","grant_id":grant_id,"target":target,"effect":"Revoke this grant and invalidate older unspent approvals. A purchase already reserved cannot be undone here.","expires_at":grant.expires_at}),
                     )
                 }
             }
@@ -227,11 +229,12 @@ fn effect(
 }
 /// The request that a repeat gets instead of a new one: the same agent's last request for
 /// the same effect, while it waits, while the owner's yes to it is there to collect, or while
-/// the owner's no to it is remembered.
+/// the owner's no to it is remembered. With `undoable`, also while that no can be undone.
 fn earlier(
     tx: &Transaction<'_>,
     client: &str,
     effect: &str,
+    undoable: bool,
     rev: u64,
     now: i64,
 ) -> Result<Option<Value>> {
@@ -239,8 +242,10 @@ fn earlier(
         .query_row(
             "SELECT id,expires,review FROM owner_proposals
              WHERE rowid=(SELECT MAX(rowid) FROM owner_proposals WHERE client=?1 AND effect=?2)
-               AND revision=?3 AND iif(state IN ('pending','allowed'),expires,remembered)>?4",
-            params![client, effect, rev, now],
+               AND revision=?3 AND (iif(state IN ('pending','allowed'),expires,remembered)>?4
+                   OR ?5 AND expires>?4 AND EXISTS(SELECT 1 FROM declines
+                       WHERE proposal_id=owner_proposals.id AND undo_until>?4))",
+            params![client, effect, rev, now, undoable],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -270,9 +275,10 @@ pub(crate) fn create(
         return reject("expected proposal");
     };
     queue::accepting(tx)?;
+    waits::possible(*valid_for)?;
     let client = &request.client_key;
     let effect = effect(c, client, action, now)?;
-    if let Some(earlier) = earlier(tx, client, &effect, rev, now)? {
+    if let Some(earlier) = earlier(tx, client, &effect, false, rev, now)? {
         return Ok(earlier);
     }
     let review = review(tx, c, client, action, documents, now)?;
@@ -282,6 +288,10 @@ pub(crate) fn create(
     );
     if queue::refused(tx, client, &action_json, &review_json, &effect, now)? {
         return reject(queue::REFUSED);
+    }
+    // An undo would bring that one back, and so make two of them.
+    if let Some(earlier) = earlier(tx, client, &effect, true, rev, now)? {
+        return Ok(earlier);
     }
     let topic: String = tx.query_row(
         &format!("SELECT {}", inbox::topic_sql("?1", "?2")),
@@ -339,7 +349,7 @@ pub(crate) fn status(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let (state, grant, expires, revision, kind) =
+    let (state, grant, mut expires, revision, kind) =
         row.ok_or(AuthorityError::Rejected("unknown proposal"))?;
     let waits = ["pending", "allowed"].contains(&state.as_str());
     let state = if waits && (expires <= now || revision != rev) {
@@ -360,6 +370,14 @@ pub(crate) fn status(
     } else {
         &state
     };
+    if let Some(grant) = &grant {
+        // What counts for the agent now is how long it can use the grant.
+        expires = tx.query_row(
+            "SELECT json_extract(body,'$.expires_at') FROM grants WHERE id=?1",
+            [grant],
+            |r| r.get(0),
+        )?;
+    }
     let mut result =
         json!({"proposal_id":id,"kind":kind,"state":state,"grant_id":grant,"expires_at":expires});
     if state == "approved" && grant.is_none() {

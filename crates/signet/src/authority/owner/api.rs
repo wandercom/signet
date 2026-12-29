@@ -121,8 +121,9 @@ impl OwnerApi for OwnerService {
         Ok(new)
     }
     fn mcp(&mut self, input: &Value) -> Result<Option<Value>> {
+        // Collects what the owner approved, as the other agent route does.
         Ok(super::super::mcp::stateless(
-            &mut self.authority,
+            &mut |message| OwnerService::agent_request(self, message),
             &input.to_string(),
         ))
     }

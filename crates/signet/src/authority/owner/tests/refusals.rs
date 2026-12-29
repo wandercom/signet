@@ -192,6 +192,7 @@ fn the_rule_takes_the_place_of_a_remembered_no() {
         let id = rule["id"].as_i64().unwrap();
         i.confirm(OwnerIntent::AcceptAgain { id });
     }
+    i.undo_ended();
     for version in 1..=3 {
         i.ship(version).unwrap();
     }

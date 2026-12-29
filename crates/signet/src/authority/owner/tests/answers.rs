@@ -280,3 +280,27 @@ fn a_signer_that_is_away_costs_the_agent_nothing() {
     assert!(i.poll(&deploy)["approval"].is_object());
     assert!(i.poll(&lamp)["grant_id"].is_string());
 }
+
+#[test]
+fn an_agent_that_asks_over_mcp_collects_its_yes_too() {
+    use super::super::api::OwnerApi;
+    let mut i = Inbox::new();
+    let deploy = i.deploy();
+    i.approve(&deploy);
+    let mut ask = |command: Command| {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"authority_request","arguments":i.agent_message(command)}});
+        i.service.mcp(&call).unwrap().unwrap()["result"].clone()
+    };
+    let proposal_id = name(&deploy);
+    let look = ask(Command::ApprovalRecord {
+        proposal_id: proposal_id.clone(),
+    });
+    assert_eq!(look["structuredContent"]["collected"], false);
+    let status = ask(Command::ApprovalStatus { proposal_id });
+    assert_eq!(status["isError"], false);
+    assert_eq!(status["structuredContent"]["state"], "approved");
+    let signed = claims(&status["structuredContent"]);
+    assert!(matches!(signed.action, ApprovedAction::External { .. }));
+    assert_eq!(i.signed().0, 1);
+}

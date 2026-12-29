@@ -258,7 +258,13 @@ function ruleChange(r) {
 }
 // How long questions of one type wait for an answer. Some matter for days, some for minutes.
 const WAITS = [600,3600,86400,259200,604800,2592000];
-const lasting = seconds => seconds<3600 ? plural(Math.floor(seconds/60),'minute') : seconds<172800&&seconds!==86400 ? plural(Math.floor(seconds/3600),'hour') : plural(Math.floor(seconds/86400),'day');
+const roughly = seconds => seconds<3600 ? plural(Math.floor(seconds/60),'minute') : seconds<172800&&seconds!==86400 ? plural(Math.floor(seconds/3600),'hour') : plural(Math.floor(seconds/86400),'day');
+// Exact, so that two different times never read the same.
+const lasting = seconds => {
+  const days=seconds===86400||seconds>=172800 ? Math.floor(seconds/86400) : 0, rest=seconds-days*86400;
+  return [[days,'day'],[Math.floor(rest/3600),'hour'],[Math.floor(rest%3600/60),'minute'],[rest%60,'second']]
+    .filter(([count])=>count).map(([count,word])=>plural(count,word)).join(' ');
+};
 const ownWait = topic => data.waits.topics.find(w=>w.topic===topic)?.seconds;
 // Without a topic, it is for every type that has no time of its own.
 function waitForm(id,topic) {
@@ -275,8 +281,11 @@ function waits() {
   return `<section class="tile refusals"><h3>How long requests wait for you</h3><p>One that you don’t answer in time ends, and nothing happens. An agent can ask for less time, but not for more. A purchase never waits longer than its price holds.</p>${waitForm('others','')}${data.waits.topics.map((w,i)=>waitForm(i,w.topic)).join('')}<p>To give one type a time of its own, open a request and choose “How long these wait for you”.</p></section>`;
 }
 // The list of waiting requests, with the open one beside it.
-const requestAbout = r => r.review.kind==='purchase' ? h(money(r.review.purchase.currency,r.review.purchase.total_minor))
-  : r.review.kind==='external' ? h(short(r.review.request_digest)) : 'Only this rule';
+// Says what tells one request from another with the same title.
+const requestAbout = r => r.review.kind==='purchase' ? h(`${r.review.purchase.merchant}, ${money(r.review.purchase.currency,r.review.purchase.total_minor)}`)
+  : r.review.kind==='external' ? h(`${r.review.issuer}, ${short(r.review.request_digest)}`)
+  : r.review.after?.kind==='spend_limit' ? h(`${r.review.after.merchant}, up to ${money(r.review.after.currency,r.review.after.total_minor)}`)
+  : r.review.rule_id ? h(`Only the rule ${r.review.rule_id}`) : 'Only this permission';
 function requestRow(r) {
   const id=h(r.proposal_id);
   return `<div class="row"><input type="checkbox" class="pick" data-pick="${id}" aria-label="Pick ${h(requestTitle(r))} from ${h(r.agent_label)}" ${picked.has(r.proposal_id)?'checked':''}><button type="button" class="request" data-action="select" data-id="${id}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${requestAbout(r)} · ${h(r.agent_label)}</small></button></div>`;
@@ -404,14 +413,14 @@ function render(firstEnrollment=false) {
   tick();
   if(needsBackup)document.getElementById('backup-warning')?.focus();
 }
-function tick(){dropLateUndo();if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(serviceTime()/1000);element.title=new Date(p.expires_at*1000).toLocaleString();element.textContent=remaining>0?`Expires in ${remaining<3600?`${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:lasting(remaining)}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"],#always-form button'))button.disabled=remaining<=0||busy;}
+function tick(){dropLateUndo();if(view==='rings'&&ringDemo.assignments.some(a=>a.state==='active'&&a.until<=Date.now())){for(const a of ringDemo.assignments)if(a.until<=Date.now())a.state='zero';render();}const p=detail;const element=document.getElementById('expiry');if(!element||!p)return;const remaining=p.expires_at-Math.floor(serviceTime()/1000);element.title=new Date(p.expires_at*1000).toLocaleString();element.textContent=remaining>0?`Expires in ${remaining<3600?`${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`:roughly(remaining)}`:'Expired · refresh to continue';element.classList.toggle('expired',remaining<=0);for(const button of document.querySelectorAll('[data-action="approve"],[data-action="reject"],#always-form button'))button.disabled=remaining<=0||busy;}
 // An undo that ran out goes away by itself.
 function dropLateUndo() {for(const row of document.querySelectorAll('[data-undo-until]')) row.hidden=Number(row.dataset.undoUntil)*1000<=serviceTime();}
 function resetPreview(){
   ringDemo={rings:[{id:'zero',name:'Zero permissions',asset:null,rule:null}],assets:[],rules:[],assignments:[]};
   session={authenticated:true,enrolled:true};view='inbox';selected='lamp';detail=null;revokeTarget=null;
-  const expires_at=Math.floor(Date.now()/1000)+86400;
-  const agent={agent_label:'Your personal agent',client_key:'fictional-preview-agent',expires_at};
+  const arrived=Math.floor(Date.now()/1000), expires_at=arrived+86400;
+  const agent={agent_label:'Your personal agent',client_key:'fictional-preview-agent',arrived,expires_at};
   picked.clear();data={display_name:'Your account',policy_revision:4,stopped:false,undo:[],remembered:{requests:[],more:false},uncollected:{requests:[],more:false},refusals:[],rule_delay:{seconds:172800,next:null},waits:{others:86400,topics:[]},muted:[],agents:[{...agent,waiting:3,blocked:false,muted_until:null}],passkeys:[{id:'phone',label:'My phone',last_used:Math.floor(Date.now()/1000)},{id:'backup',label:'Backup security key'}],rules:[{id:'amazon-limit',version:1,rule:{kind:'spend_limit',merchant:'amazon.com',currency:'USD',max_total_minor:'5000',requirements:'Household essentials matching the item, size and delivery you chose.'}}],requests:[
     {...agent,proposal_id:'lamp',review:{kind:'purchase',title:'The desk lamp you picked.',purchase:{merchant:'amazon.com',currency:'USD',total_minor:'7500',quantity:1,item:'Desk lamp',item_id:'Preview lamp · warm white',category:'home',requirements:'Warm light, dimmable, and the size you chose.',terms:'One purchase. No subscription or paid add-ons.',fulfillment:'Standard delivery to your approved address.'},effect:'Approve this lamp at this total, just once. Your Amazon spending limit stays USD 50.00.'}},
     {...agent,proposal_id:'electronics',review:{kind:'rule_add',title:'Ask before buying electronics.',rule_id:'electronics-confirm',before:null,after:{kind:'require_confirmation',category:'electronics'},effect:'Add this exact rule once. This does not approve a purchase.'}},
@@ -444,7 +453,7 @@ function agentNews(result) {
     wait_set:`Saved.${result.changed?` It also applies to ${plural(result.changed,'request')} that already waited.`:''} Nothing was approved.`,
     put_back:'The rule is as it was before the change. Nothing was approved.',
     rule_delay_set:`Saved. ${result.from?`The shorter time starts ${new Date(result.from*1000).toLocaleString()}.`:'It counts for each change from now on.'}`,
-    accepted_again:'Removed. If the agent asks again, you’ll see it. Nothing was approved.',
+    accepted_again:'Removed. If the agent asks again, you’ll see it, unless another of these rules fits. Nothing was approved.',
     forgotten:`${plural(result.forgotten,'request')} can be asked again. Nothing was approved.`}[result.state];
 }
 // Takes something away from an agent, or puts declined requests back. No passkey step.
@@ -481,6 +490,8 @@ function changeAgents(change) {
   if(what==='set_wait') {
     data.waits.topics=data.waits.topics.filter(w=>w.topic!==change.topic);
     if(!change.topic) data.waits.others=change.seconds; else if(change.seconds) data.waits.topics.push({topic:change.topic,seconds:change.seconds});
+    // As the service does, count the new time from when each request arrived.
+    for(const r of data.requests) if(change.topic ? topicOf(r.review)===change.topic : !ownWait(topicOf(r.review))) r.expires_at=r.arrived+(change.seconds??data.waits.others);
   }
   if(what==='put_rule_back') data.rules=data.rules.flatMap(r=>r.id!==change.rule_id ? [r] : r.change.new ? [] : [{...r,version:r.version+1,rule:r.change.before,change:null}]);
   if(what==='set_rule_delay') {
