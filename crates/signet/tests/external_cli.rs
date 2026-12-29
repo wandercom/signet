@@ -865,8 +865,9 @@ async fn an_owner_can_register_another_agent_with_its_own_key() {
     let server =
         tokio::spawn(async move { axum::serve(listener, http::router(service)).await.unwrap() });
     // The same question from each is a request of its own, which only its agent can poll.
+    let digest = std::cell::RefCell::new("a".repeat(64));
     let agent = |command: &str, key: &str, rest: &[&str], ok| {
-        let digest = "a".repeat(64);
+        let digest = digest.borrow();
         let mut args = vec![command, "--endpoint", &endpoint, "--trust-config", config];
         args.extend(["--agent-key-file", key, "--issuer", "local-agent"]);
         args.extend(["--request-digest", digest.as_str()]);
@@ -882,5 +883,29 @@ async fn an_owner_can_register_another_agent_with_its_own_key() {
     let poll = |key, ok| agent("agent-approval-status", key, &["--proposal-id", id], ok);
     assert_eq!(poll("second.seed", true)["state"], "pending");
     poll("service/agent.seed", false);
+
+    // The owner declines this type every time, for the second agent. Only that agent hears
+    // so, and in these words. Every other refusal stays unexplained.
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "INSERT INTO refusals(client,topic,effect,proposal_id,batch)
+             SELECT client,topic,'',id,'' FROM owner_proposals WHERE client=?1",
+            [second],
+        )
+        .unwrap();
+    digest.replace("b".repeat(64));
+    let args = ["--document", "-"];
+    let refused = agent("agent-propose-external", "second.seed", &args, false);
+    assert_eq!(
+        refused["error"],
+        "authorization rejected: the owner declines this request every time"
+    );
+    ask("service/agent.seed");
+    let unexplained = poll("service/agent.seed", false);
+    assert_eq!(
+        unexplained["error"],
+        "authorization rejected: agent request rejected by service"
+    );
     server.abort();
 }

@@ -1510,6 +1510,19 @@ fn a_limit_that_becomes_a_repeat_order_allows_what_both_do() {
 }
 
 #[test]
+fn a_repeat_order_that_becomes_a_limit_allows_what_both_do() {
+    let mut f = Fixture::new();
+    let receipt_id = f.receipt(purchase(6000));
+    f.mutate(Mutation::Add {
+        rule_id: "repeat".into(),
+        rule: Rule::Reorder { receipt_id },
+    });
+    f.change(edit("repeat", 1, 7000));
+    let states = [6000, 6001, 7000, 7001].map(|total| f.state(total));
+    assert_eq!(states, ["allowed", "later", "later", "asks"]);
+}
+
+#[test]
 fn each_change_waits_its_own_time() {
     let mut f = Fixture::new();
     f.limit();
