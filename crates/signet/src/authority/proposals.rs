@@ -3,22 +3,20 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// Pending proposals per client and revision, counted separately for external
-/// proposals and for purchases and rule changes.
-const PENDING_LIMIT: u64 = 32;
-
 pub(crate) fn schema(connection: &Connection) -> Result<()> {
-    connection.execute_batch(
+    let external = inbox::EXTERNAL;
+    connection.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS owner_proposals (
         id TEXT PRIMARY KEY, client TEXT NOT NULL, revision INTEGER NOT NULL,
         expires INTEGER NOT NULL, action TEXT NOT NULL, review TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'pending', grant_id TEXT);
-        CREATE INDEX IF NOT EXISTS owner_proposals_waiting
-            ON owner_proposals(state,revision,expires,client);
+        DROP INDEX IF EXISTS owner_proposals_waiting;
+        CREATE INDEX IF NOT EXISTS owner_proposals_inbox
+            ON owner_proposals(state,revision,expires,client,{external});
         CREATE TABLE IF NOT EXISTS external_approvals (
             proposal_id TEXT PRIMARY KEY REFERENCES owner_proposals(id), signed TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS owner_documents(digest TEXT PRIMARY KEY,body TEXT NOT NULL);",
-    )?;
+    ))?;
     Ok(())
 }
 
@@ -180,6 +178,7 @@ pub(crate) fn create(
     request: &Request,
     rev: u64,
     now: i64,
+    share: u64,
 ) -> Result<Value> {
     let Command::ProposeApproval {
         action,
@@ -200,22 +199,10 @@ pub(crate) fn create(
     } else {
         MAX_TTL
     };
-    // External proposals can wait up to a day, so they have their own pending
-    // limit: filling it never blocks this client's purchases or rule changes. A declined
-    // one counts until its undo ends, so an undo never puts a queue above the limit.
+    // External proposals can wait up to a day, so they have their own queue:
+    // filling it never blocks this client's purchases or rule changes.
     let external = matches!(action, ApprovedAction::External { .. });
-    let count: u64 = tx.query_row(
-        "SELECT COUNT(*) FROM owner_proposals
-         WHERE client=?1 AND expires>?2 AND revision=?3
-           AND (state='pending' OR EXISTS(SELECT 1 FROM queue_declines
-                WHERE proposal_id=id AND undo_until>?2))
-           AND (json_extract(action,'$.kind')='external')=?4",
-        params![client, now, rev, external],
-        |r| r.get(0),
-    )?;
-    if count >= PENDING_LIMIT {
-        return reject("pending proposal limit");
-    }
+    inbox::has_room(tx, client, external, share, rev, now)?;
     let review = review(tx, c, client, action, documents, now)?;
     // External text lives only with its immutable review, never in the rule terms cache.
     if !matches!(action, ApprovedAction::External { .. }) {

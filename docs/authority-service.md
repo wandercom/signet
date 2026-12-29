@@ -181,10 +181,10 @@ The optional `valid_for` field on the signed proposal command sets the inbox
 wait in seconds from acceptance by the service. For external actions the
 range is 60–86400 inclusive and the default is 300. Purchases and rule
 changes ignore this field and retain their existing expiry limits. Each
-client may have at most 32 pending external proposals at the current policy
-revision, counted separately from its at most 32 pending purchases and rule
-changes, so a full external queue never blocks the other kinds. A declined one
-counts until its undo ends. The owner
+client has two queues at the current policy revision, one for external proposals
+and one for purchases and rule changes, so a full external queue never blocks the
+other kinds. [How many can wait](#how-many-requests-can-wait) says how long a queue
+can get. The owner
 inbox counts every waiting request and lists short summaries 128 at a time;
 **Show more** loads the next ones. The first page takes turns between queues,
 so it always has the newest request in each agent's external queue and in its
@@ -229,6 +229,27 @@ Every subsequent approved status returns the original `approval`, even after
 restart or signature expiry. The signed lifetime ends at the earlier of the
 proposal expiry and 120 seconds after signing. Polling cannot extend it.
 An expired signature fails verification even if the stored outcome is approved.
+
+### How many requests can wait
+
+The service answers one message at a time, so every agent waits while it lists the
+owner's inbox. The limit comes from that. When the service starts, it times the
+listing on the machine that it runs on and works out how many waiting requests it
+can list in a tenth of a second. It divides that number equally between the two
+queues of each registered client. For example, a machine that can list 40,000
+requests in that time gives two clients 10,000 in each queue. A queue always holds at
+least 32. There is nothing to set.
+
+The share belongs to a registered key. The service verifies the signature on every
+message, and refuses a key that isn't registered before it stores anything, so a
+sender can't get more room by making up names. A full queue refuses that client's
+next proposal for it and changes nothing for another client. The **Agents** view says
+which agent has a full queue. Room comes back as requests are answered or expire. A
+declined request keeps its place until its undo ends.
+
+Every accepted client message stays in the audit record, so the database keeps
+growing. The service refuses client messages while the disk has less than 256 MiB
+free. The owner can still sign in, answer, stop and block then.
 
 ### Agent and offline commands
 

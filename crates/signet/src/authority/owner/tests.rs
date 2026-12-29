@@ -214,6 +214,7 @@ impl Fixture {
         (self.propose(ApprovedAction::Purchase { quote }, docs), p)
     }
 }
+mod capacity;
 mod controls;
 fn authenticator() -> Authenticator {
     WebauthnAuthenticator::new(SoftPasskey::new(true))
@@ -1155,7 +1156,7 @@ fn external_assertions_require_uv_for_both_decisions_and_expire() {
     );
     let connection = &f.service.authority.connection;
     connection
-        .execute("UPDATE queue_declines SET undo_until=0", [])
+        .execute("UPDATE declines SET undo_until=0", [])
         .unwrap();
     let outcome = f.call(status);
     assert_eq!(outcome["state"], "rejected");
@@ -1354,7 +1355,7 @@ fn a_full_inbox_opens_with_one_page_of_short_summaries() {
     let dashboard = f.service.dashboard(&f.sid, &f.csrf).unwrap();
     assert_eq!(dashboard["waiting"], 4096);
     let requests = dashboard["requests"].as_array().unwrap();
-    assert_eq!(requests.len() as u64, INBOX_PAGE);
+    assert_eq!(requests.len() as u64, inbox::INBOX_PAGE);
     let agents: std::collections::HashSet<_> = requests.iter().map(|r| &r["client_key"]).collect();
     assert_eq!(agents.len(), 65, "every agent is on the first page");
     assert!(dashboard.to_string().len() < 100_000);

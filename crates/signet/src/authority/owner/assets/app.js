@@ -244,11 +244,12 @@ function agentTile(agent) {
   const state=agent.blocked ? 'Blocked. Everything it sends is refused.'
     : isMuted(agent) ? `Muted until ${h(new Date(agent.muted_until*1000).toLocaleString())}. Its requests wait and expire without showing in your list.`
     : 'Can ask you.';
+  const full=agent.full&&!agent.blocked ? '<p><strong>Too much is waiting.</strong> Its newest requests are refused until you answer some or they expire.</p>' : '';
   const actions=agent.blocked ? button('unblock','Unblock with passkey')
     : `${agent.waiting?button('reject-agent',`Decline all ${agent.waiting}`):''}${isMuted(agent)?button('unmute','Show again with passkey')
       :button('mute','Mute for an hour','secondary','data-seconds="3600"')+button('mute','Mute for a day','secondary','data-seconds="86400"')}${button('block-review','Block')}`;
   const confirm=blockTarget===agent.client_key ? `<div class="danger-confirm"><p>Block <strong>${h(agent.agent_label)}</strong>? ${agent.waiting?`The ${agent.waiting} it has waiting ${agent.waiting===1?'is':'are'} declined for good. `:''}Its messages are refused, even where a standing rule would allow the action. An external approval that it already received can still be used until it expires.</p><div class="actions">${button('block','Block now','primary')}<button type="button" class="secondary" data-action="cancel-block">Keep it</button></div></div>` : '';
-  return `<article class="tile"><h3>${h(agent.agent_label)}</h3><p class="rule-version" title="Registered agent fingerprint">${h(short(agent.client_key))} · ${agent.waiting} waiting</p><p>${state}</p><div class="actions">${actions}</div>${confirm}</article>`;
+  return `<article class="tile"><h3>${h(agent.agent_label)}</h3><p class="rule-version" title="Registered agent fingerprint">${h(short(agent.client_key))} · ${agent.waiting} waiting</p><p>${state}</p>${full}<div class="actions">${actions}</div>${confirm}</article>`;
 }
 function agents() {
   const stop=data.stopped ? '' : '<section class="tile stop-tile"><h3>Too much at once?</h3><p>Stop every agent from asking. What already waits stays in your list until you answer or it expires. Your standing rules keep working. To stop those for one agent, block it.</p><div class="actions"><button type="button" class="primary" data-action="stop">Stop new requests</button></div></section>';

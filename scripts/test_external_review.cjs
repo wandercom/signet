@@ -627,7 +627,10 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   page = await open(2);
   await page.press('view', undefined, {view: 'agents'});
   assert.match(page.html(), /An &lt;agent&gt;/);
-  assert.doesNotMatch(page.html(), /<agent>|are stopped/);
+  assert.doesNotMatch(page.html(), /<agent>|are stopped|Too much is waiting/);
+  agents[0].full = true;
+  await page.press('refresh');
+  assert.match(page.html(), /Too much is waiting\.<\/strong> Its newest requests are refused/);
   const controls = [
     ['stop', undefined, {control: 'stop_requests'}, 'stopped', () => {stopped = true;}, 'New requests are stopped.'],
     ['mute', key, {control: 'mute_agent', client_key: key, seconds: 3600}, 'muted',
@@ -653,6 +656,9 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     assert.match(page.html(), /data-view="agents" aria-pressed="true"/);
   }
   assert.match(page.html(), /Blocked\. Everything it sends is refused/);
+  // A blocked agent has nothing to answer, so its full queue is no news.
+  assert.doesNotMatch(page.html(), /Too much is waiting/);
+  agents[0].full = false;
   await page.press('view', undefined, {view: 'rules'});
   assert.match(page.html(), /New requests are stopped\.<\/strong> No agent can ask you/);
   agents[0].blocked = false;

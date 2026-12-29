@@ -2,10 +2,10 @@
 use super::*;
 use queue::UNDO_SECONDS;
 
-struct Inbox {
+pub(super) struct Inbox {
     f: Fixture,
     auth: Authenticator,
-    other: SigningKey,
+    pub(super) other: SigningKey,
 }
 impl std::ops::Deref for Inbox {
     type Target = Fixture;
@@ -20,7 +20,7 @@ impl std::ops::DerefMut for Inbox {
 }
 impl Inbox {
     /// A signed-in owner and two registered agents.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut f = Fixture::new();
         let other = SigningKey::generate(&mut UnwrapErr(SysRng));
         f.service.authority.config.agent_keys.push(public(&other));
@@ -33,22 +33,22 @@ impl Inbox {
         public(&self.f.agent)
     }
     /// Speak as the other agent.
-    fn swap(&mut self) {
+    pub(super) fn swap(&mut self) {
         std::mem::swap(&mut self.f.agent, &mut self.other);
     }
-    fn confirm(&mut self, intent: OwnerIntent) -> Value {
+    pub(super) fn confirm(&mut self, intent: OwnerIntent) -> Value {
         self.f.authenticate(&mut self.auth, intent)
     }
-    fn control(&mut self, control: OwnerControl) -> Result<Value> {
+    pub(super) fn control(&mut self, control: OwnerControl) -> Result<Value> {
         self.f.service.control(&self.f.sid, &self.f.csrf, &control)
     }
-    fn dashboard(&mut self) -> Value {
+    pub(super) fn dashboard(&mut self) -> Value {
         self.f.service.dashboard(&self.f.sid, &self.f.csrf).unwrap()
     }
-    fn list(&mut self) -> String {
+    pub(super) fn list(&mut self) -> String {
         self.dashboard()["list"].as_str().unwrap().into()
     }
-    fn listed(&mut self) -> Vec<String> {
+    pub(super) fn listed(&mut self) -> Vec<String> {
         let mut ids: Vec<String> = self.dashboard()["requests"]
             .as_array()
             .unwrap()
@@ -64,14 +64,14 @@ impl Inbox {
         })["state"]
             .clone()
     }
-    fn send(&mut self, command: Command) -> Result<Value> {
+    pub(super) fn send(&mut self, command: Command) -> Result<Value> {
         let signed = self.agent_message(command);
         self.service.agent_request(&signed)
     }
-    fn undo_ended(&self) {
-        self.sql("UPDATE queue_declines SET undo_until=0");
+    pub(super) fn undo_ended(&self) {
+        self.sql("UPDATE declines SET undo_until=0");
     }
-    fn sql(&self, statement: &str) {
+    pub(super) fn sql(&self, statement: &str) {
         let connection = &self.service.authority.connection;
         connection.execute(statement, []).unwrap();
     }
@@ -81,11 +81,16 @@ fn sorted<const N: usize>(ids: [&String; N]) -> Vec<String> {
     ids.sort();
     ids
 }
-fn refused(result: Result<Value>, reason: &str) {
+pub(super) fn refused(result: Result<Value>, reason: &str) {
     let error = result.unwrap_err().to_string();
     assert!(error.contains(reason), "{error}");
 }
-fn ask() -> Command {
+pub(super) fn undo(done: &Value) -> OwnerControl {
+    OwnerControl::UndoDecline {
+        batch: done["batch"].as_str().unwrap().into(),
+    }
+}
+pub(super) fn ask() -> Command {
     Command::ProposeApproval {
         action: ApprovedAction::RuleMutation {
             mutation: Mutation::Add {
@@ -409,9 +414,6 @@ fn a_decline_can_be_undone_only_until_the_agent_gets_it() {
         ids[2]
     ));
     assert_eq!(i.state(&ids[2]), "rejected");
-    let undo = |done: &Value| OwnerControl::UndoDecline {
-        batch: done["batch"].as_str().unwrap().into(),
-    };
     assert_eq!(i.control(undo(&done)).unwrap()["restored"], 2);
     assert_eq!(i.listed(), sorted([&ids[0], &ids[1]]));
     assert!(i.dashboard()["undo"].as_array().unwrap().is_empty());
@@ -521,43 +523,12 @@ fn declining_everything_never_reaches_a_request_that_came_back_to_the_list() {
 }
 
 #[test]
-fn an_undo_never_puts_a_queue_above_its_limit() {
-    let mut i = Inbox::new();
-    let last = (0..32).map(|_| i.external()).last().unwrap();
-    let done = i.confirm(OwnerIntent::Reject { proposal_id: last });
-    let another = || {
-        let text = id();
-        Command::ProposeApproval {
-            action: ApprovedAction::External {
-                issuer: "local-agent".into(),
-                request_digest: hash(&text),
-                document: hash(&text),
-            },
-            documents: BTreeMap::from([(hash(&text), text)]),
-            valid_for: None,
-        }
-    };
-    // The declined one can still come back, so its place isn't free yet.
-    refused(i.send(another()), "pending proposal limit");
-    i.control(OwnerControl::UndoDecline {
-        batch: done["batch"].as_str().unwrap().into(),
-    })
-    .unwrap();
-    assert_eq!(i.listed().len(), 32);
-    let list = i.list();
-    i.confirm(OwnerIntent::RejectWaiting {
-        client_key: None,
-        through: i64::MAX,
-        list,
-    });
-    refused(i.send(another()), "pending proposal limit");
-    i.undo_ended();
-    i.send(another()).unwrap();
-}
-
-#[test]
 fn a_block_declines_only_what_still_waits() {
     let mut i = Inbox::new();
+    i.swap();
+    let proposal_id = i.external();
+    i.swap();
+    let another = i.confirm(OwnerIntent::Reject { proposal_id });
     let (superseded, expired) = (i.external(), i.external());
     i.sql(&format!(
         "UPDATE owner_proposals SET revision=revision-1 WHERE id='{superseded}'"
@@ -579,6 +550,8 @@ fn a_block_declines_only_what_still_waits() {
     ] {
         assert_eq!(i.state(&id), state);
     }
+    // Another agent's decline can still be undone.
+    i.control(undo(&another)).unwrap();
 }
 
 #[test]
