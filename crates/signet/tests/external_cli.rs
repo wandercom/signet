@@ -817,6 +817,7 @@ async fn an_owner_can_register_another_agent_with_its_own_key() {
         names
     };
     let before = (read("trust.json"), read("owner.json"));
+    let old_store = read("authority.sqlite");
 
     // A refusal changes no file and leaves none behind.
     fs::create_dir(root.join("open")).unwrap();
@@ -859,8 +860,19 @@ async fn an_owner_can_register_another_agent_with_its_own_key() {
     fs::write(root.join(config), &before.0).unwrap();
     assert_eq!(add("Second", "second.seed", config, true), added);
     assert_eq!((read("trust.json"), read("owner.json")), after);
-
+    // Files that name this very agent, and a store from before it: the store is the old one.
     let database = root.join("service/authority.sqlite");
+    let registered = fs::read(&database).unwrap();
+    fs::write(&database, &old_store).unwrap();
+    let refused = add("Second", "second.seed", config, false);
+    assert!(refused["error"]
+        .as_str()
+        .unwrap()
+        .contains("the database does not"));
+    assert!(root.join("second.seed").exists());
+    fs::write(&database, &registered).unwrap();
+    assert_eq!(add("Second", "second.seed", config, true), added);
+
     assert!(Authority::open(&database, serde_json::from_slice(&before.0).unwrap()).is_err());
     let service = OwnerService::open(
         Authority::open(&database, trust.clone()).unwrap(),
@@ -956,7 +968,10 @@ fn agents_registered_at_the_same_time_are_all_in_the_files() {
         assert!(owner.agent_labels.contains_key(client));
     }
     assert_eq!(trust.agent_keys.len(), 9);
-    Authority::open(&root.join("service/authority.sqlite"), trust).unwrap();
+    // The service starts again with them.
+    let authority = Authority::open(&root.join("service/authority.sqlite"), trust).unwrap();
+    let signer = file_signer::load(&root.join("service/owner.seed")).unwrap();
+    OwnerService::open(authority, signer, owner).unwrap();
     // No half-made file stays behind.
     let hidden = |dir: &Path| {
         fs::read_dir(dir)
@@ -968,6 +983,55 @@ fn agents_registered_at_the_same_time_are_all_in_the_files() {
             .count()
     };
     assert_eq!((hidden(root), hidden(&root.join("service"))), (0, 0));
+}
+
+#[test]
+fn runs_that_share_a_key_file_leave_the_key_that_was_registered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    bootstrap(root, "http://localhost:4399", "localhost");
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let add = |database: &str, label: &str, key: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_signet"))
+            .current_dir(root)
+            .args(["owner-add-agent", "--database", database])
+            .args(["--trust-config", "service/trust.json"])
+            .args(["--owner-config", "service/owner.json"])
+            .args(["--agent-label", label, "--agent-key-file", key])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    // The wrong store is found out before a key is made.
+    assert_eq!(
+        add("service/other.sqlite", "Other", "other.seed")["ok"],
+        false
+    );
+    assert!(!root.join("other.seed").exists());
+    for round in 0..4 {
+        let key = format!("shared-{round}.seed");
+        let results: Vec<Value> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..8)
+                .map(|n| {
+                    let (add, key) = (&add, &key);
+                    // Half of them ask for a name that is taken, so they are refused.
+                    let label = match n % 2 {
+                        0 => "Local agent".to_owned(),
+                        _ => format!("Agent {round}"),
+                    };
+                    scope.spawn(move || add("service/authority.sqlite", &label, key))
+                })
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        let added: Vec<_> = results.iter().filter(|r| r["ok"] == true).collect();
+        let label = format!("Agent {round}");
+        assert_eq!(add("service/authority.sqlite", &label, &key)["ok"], true);
+        for result in &added {
+            let kept = file_signer::load_agent(&root.join(&key)).unwrap();
+            assert_eq!(result["client_key"], hex::encode(kept.public_key_ed25519()));
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

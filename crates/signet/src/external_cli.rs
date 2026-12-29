@@ -191,6 +191,12 @@ pub enum ExternalError {
         dir: PathBuf,
         cleanup: io::Error,
     },
+    /// The store has the new agent, and a file that should name it could not be written.
+    #[error(
+        "the agent is registered, but {} is not up to date ({error}): run the same command again before a restart",
+        file.display()
+    )]
+    Unpublished { file: PathBuf, error: io::Error },
 }
 
 impl From<serde_json::Error> for ExternalError {
@@ -449,7 +455,14 @@ fn add_agent(
     owner_path: &Path,
     label: &str,
     key_file: &Path,
-) -> Result<Value> {
+) -> std::result::Result<Value, ExternalError> {
+    let same_files = |trust: &AuthorityConfig, config: &OwnerConfig| {
+        same_service(trust_path, "authority_id", "agent_keys", &json!(trust))?;
+        same_service(owner_path, "user_id", "agent_labels", &json!(config))
+    };
+    // Before a key is made, and while the new agent isn't in the store: files that name it
+    // already come from a newer copy of the store.
+    owner::with_configuration(database, same_files)?;
     let created = !key_file.try_exists()?;
     if created {
         // Whole or not at all, and never over a key that came in the meantime.
@@ -457,19 +470,27 @@ fn add_agent(
         staged(key_file, &*bytes, directory(key_file))?
             .persist_noclobber(key_file)
             .map_err(|failed| failed.error)?;
-        fs::File::open(directory(key_file))?.sync_all()?;
     }
+    // Also for a key that an earlier run made and may not have got this far with.
+    fs::File::open(directory(key_file))?.sync_all()?;
     let files = |trust: &AuthorityConfig, config: &OwnerConfig| -> Result<_> {
         Ok([
             (trust_path, serde_json::to_vec_pretty(trust)?),
             (owner_path, serde_json::to_vec_pretty(config)?),
         ])
     };
+    let public_key = || -> Result<String> {
+        let agent = file_signer::load_agent(key_file)?;
+        Ok(hex::encode(agent.public_key_ed25519()))
+    };
     let register = || -> Result<Value> {
-        let client = hex::encode(file_signer::load_agent(key_file)?.public_key_ed25519());
+        let client = public_key()?;
         owner::add_agent(database, &client, label, |trust, config| {
-            same_service(trust_path, "authority_id", "agent_keys", &json!(trust))?;
-            same_service(owner_path, "user_id", "agent_labels", &json!(config))?;
+            // A run that was refused may have taken the key away since it was read.
+            if public_key()? != client {
+                return Err(Rejected("agent key file changed while registering"));
+            }
+            same_files(trust, config)?;
             // Find out that the files can't be written while nothing is registered yet.
             for (path, bytes) in files(trust, config)? {
                 staged(path, &bytes, path)?;
@@ -481,17 +502,23 @@ fn add_agent(
     let registered = match register() {
         Ok(registered) => registered,
         Err(refused) => {
-            // Nothing was registered, so leave nothing that this run made.
+            // Nothing was registered, so leave nothing that this run made, unless another
+            // run has registered this very key since.
             if created {
-                let _ = fs::remove_file(key_file);
+                let _ = owner::with_configuration(database, |trust, _| match public_key() {
+                    Ok(client) if trust.agent_keys.contains(&client) => Ok(()),
+                    _ => Ok(fs::remove_file(key_file)?),
+                });
             }
-            return Err(refused);
+            return Err(refused.into());
         }
     };
     // The database has decided. What it holds now goes to the files while nothing else can
     // write to it, so the last of several runs at once leaves every agent in them.
+    let mut unpublished = database;
     owner::with_configuration(database, |trust, config| {
         for (path, bytes) in files(trust, config)? {
+            unpublished = path;
             staged(path, &bytes, path)?
                 .persist(path)
                 .map_err(|failed| failed.error)?;
@@ -499,15 +526,25 @@ fn add_agent(
         }
         Ok(())
     })
-    .map_err(|_| {
-        Rejected("the agent is registered, but the configuration files are not up to date: run the same command again before a restart")
+    .map_err(|failed| ExternalError::Unpublished {
+        file: unpublished.to_owned(),
+        error: match failed {
+            AuthorityError::Io(error) => error,
+            other => io::Error::other(other),
+        },
     })?;
     Ok(registered)
 }
 
 #[cfg(not(unix))]
-fn add_agent(_: &Path, _: &Path, _: &Path, _: &str, _: &Path) -> Result<Value> {
-    Err(Rejected("private file backend unavailable"))
+fn add_agent(
+    _: &Path,
+    _: &Path,
+    _: &Path,
+    _: &str,
+    _: &Path,
+) -> std::result::Result<Value, ExternalError> {
+    Err(Rejected("private file backend unavailable").into())
 }
 
 #[cfg(not(unix))]
