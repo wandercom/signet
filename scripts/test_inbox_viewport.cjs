@@ -71,7 +71,7 @@ async function drive() {
     check(fits(), at('the inbox fits the width'));
     page().querySelector('.nav [data-view="agents"]').click();
     page().querySelector('[data-action="block-review"]').click();
-    for (const action of ['stop', 'mute', 'block', 'resume', 'undo']) {
+    for (const action of ['stop', 'mute', 'block', 'forget', 'forget-all', 'resume', 'undo']) {
       const button = page().querySelector(`[data-action="${action}"]`);
       check(Boolean(button?.offsetHeight) === !['resume', 'undo'].includes(action), at(`the ${action} button`));
     }
@@ -130,7 +130,7 @@ const server = http.createServer(async (request, response) => {
     response.end();
   } else if (request.url === '/api/dashboard') {
     json(response, {waiting: COUNT, requests, rules: [], passkeys: [], policy_revision: 1, next: null,
-      newest: COUNT, stopped: false, undo: [], agents: [{client_key: 'f'.repeat(64), agent_label: 'An agent',
+      newest: COUNT, stopped: false, undo: [], remembered: {more: true, requests: requests.slice(0, 2).map(r => ({...r, until: 4000000000}))}, agents: [{client_key: 'f'.repeat(64), agent_label: 'An agent',
         waiting: COUNT, newest: COUNT, blocked: false, muted_until: null}]});
   } else if (request.url === '/api/request') {
     const found = requests.find(p => p.proposal_id === JSON.parse(text).proposal_id);

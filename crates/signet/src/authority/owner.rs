@@ -71,6 +71,10 @@ pub enum OwnerIntent {
     UnblockAgent {
         client_key: String,
     },
+    /// Let one declined request, or all of them, be asked again.
+    ForgetDeclined {
+        proposal_id: Option<String>,
+    },
     AddPasskey {
         label: String,
     },
@@ -241,113 +245,31 @@ fn proposal(conn: &Connection, id: &str) -> Result<Value> {
         json!({"proposal_id":id,"client_key":client,"policy_revision":revision,"expires_at":expires,"action":serde_json::from_str::<Value>(&action)?,"review":serde_json::from_str::<Value>(&review)?,"state":state}),
     )
 }
-/// Requests listed in one page of the owner inbox. At least two per possible
-/// agent, so the first page always holds the newest request of each agent's
-/// external queue and of its other queue.
-const INBOX_PAGE: u64 = 128;
-/// The requests on the owner's list at time `?1` and revision `?2`: waiting, and not from
-/// a muted agent.
-const SHOWN: &str = "state='pending' AND expires>?1 AND revision=?2
-    AND client NOT IN (SELECT client FROM queue_agents WHERE muted_until>?1)";
-
-/// One page of the waiting requests as short summaries, how many wait in all, and
-/// where the next page starts (null at the end).
-///
-/// A summary has only what the list shows. The exact text to approve comes from
-/// `OwnerService::request`, one request at a time, so a full inbox never loads
-/// every review.
-///
-/// The first page takes turns between queues: however many requests one agent
-/// files, it cannot push another agent's newest request off that page. The turns
-/// shift as requests come and go, so the pages after it list every waiting
-/// request from the newest down, each starting below the last one read. A
-/// request that ends between two pages then never makes another one skipped.
-/// They repeat what the first page held; the inbox drops those.
-fn waiting_page(
-    conn: &Connection,
-    config: &OwnerConfig,
-    rev: u64,
-    before: Option<i64>,
-) -> Result<Value> {
-    let time = now();
-    let (waiting, newest): (u64, Option<i64>) = conn.query_row(
-        &format!("SELECT COUNT(*),MAX(rowid) FROM owner_proposals WHERE {SHOWN}"),
-        params![time, rev],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    // Pick the page first, then take only the fields the list shows out of SQLite,
-    // in one pass over each review. No exact text leaves the database here.
-    let picked = if before.is_some() {
-        format!(
-            "SELECT rowid AS filed, 0 AS turn FROM owner_proposals
-             WHERE {SHOWN} AND rowid<?4 ORDER BY rowid DESC LIMIT ?3"
-        )
-    } else {
-        format!(
-            "SELECT rowid AS filed, ROW_NUMBER() OVER (
-                 PARTITION BY client, json_extract(action,'$.kind')='external'
-                 ORDER BY rowid DESC) AS turn
-             FROM owner_proposals WHERE {SHOWN} AND ?4 IS NULL
-             ORDER BY turn, filed DESC LIMIT ?3"
-        )
-    };
-    let mut rows: Vec<(i64, Value)> = conn
-        .prepare(&format!(
-            "SELECT filed,id,client,expires,json_extract(review,'$.kind','$.title',
-                 '$.request_digest','$.purchase.currency','$.purchase.total_minor',
-                 '$.after.kind','$.after.category')
-             FROM ({picked}) JOIN owner_proposals ON owner_proposals.rowid=filed
-             ORDER BY turn, filed DESC"
-        ))?
-        .query_map(params![time, rev, INBOX_PAGE + 1, before], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?
-        .map(|row| {
-            let (filed, id, client, expires, review) = row?;
-            let review = summary_review(serde_json::from_str(&review)?);
-            Ok((
-                filed,
-                json!({"proposal_id":id,"agent_label":agent_label(config, &client),
-                    "client_key":client,"expires_at":expires,"review":review}),
-            ))
-        })
-        .collect::<Result<_>>()?;
-    let more = rows.len() as u64 > INBOX_PAGE;
-    rows.truncate(INBOX_PAGE as usize);
-    let next = match before {
-        _ if !more => None,
-        Some(_) => rows.last().map(|(filed, _)| *filed),
-        None => newest.map(|filed| filed + 1),
-    };
-    let requests: Vec<Value> = rows.into_iter().map(|(_, request)| request).collect();
-    Ok(json!({"waiting":waiting,"requests":requests,"next":next,"newest":newest}))
-}
-/// The part of a review that the inbox list shows.
-fn summary_review(
-    [kind, title, request_digest, currency, total_minor, after, category]: [Value; 7],
-) -> Value {
-    let mut review = json!({"kind":kind,"title":title});
-    if kind == "external" {
-        review["request_digest"] = request_digest;
-    } else if kind == "purchase" {
-        review["purchase"] = json!({"currency":currency,"total_minor":total_minor});
-    } else if after == "require_confirmation" {
-        review["after"] = json!({"kind":after,"category":category});
-    }
-    review
-}
 /// The owner's own name for a registered agent.
 fn agent_label<'a>(config: &'a OwnerConfig, client: &str) -> &'a str {
     config
         .agent_labels
         .get(client)
         .map_or("Connected agent", String::as_str)
+}
+/// Add the owner's name for the agent that `entry` is about.
+fn name_agent(entry: &mut Value, config: &OwnerConfig) {
+    let label = agent_label(config, entry["client_key"].as_str().unwrap_or_default());
+    entry["agent_label"] = json!(label);
+}
+/// One page of the inbox list, with the owner's names for the agents.
+fn named_page(
+    conn: &Connection,
+    config: &OwnerConfig,
+    rev: u64,
+    now: i64,
+    before: Option<i64>,
+) -> Result<Value> {
+    let mut page = inbox::page(conn, rev, now, before)?;
+    for request in page["requests"].as_array_mut().into_iter().flatten() {
+        name_agent(request, config);
+    }
+    Ok(page)
 }
 /// The owner's controls name an agent by its key, and only a registered one.
 fn registered<'a>(config: &'a AuthorityConfig, client: &str) -> Result<&'a str> {
@@ -360,8 +282,7 @@ fn registered<'a>(config: &'a AuthorityConfig, client: &str) -> Result<&'a str> 
 }
 /// Add the owner's name for the agent and drop the machine-readable action.
 fn labeled(mut request: Value, config: &OwnerConfig) -> Value {
-    let label = agent_label(config, request["client_key"].as_str().unwrap_or_default());
-    request["agent_label"] = json!(label);
+    name_agent(&mut request, config);
     if let Some(fields) = request.as_object_mut() {
         fields.remove("action");
     }
@@ -753,6 +674,14 @@ impl OwnerService {
                 let client = registered(&self.authority.config, client_key)?;
                 json!({"title":"Unblock this agent","agent_label":agent_label(&self.config, client),"effect":"It can ask you again, and your standing rules apply to it again. The requests that the block declined stay declined."})
             }
+            OwnerIntent::ForgetDeclined { proposal_id } => {
+                let title = if proposal_id.is_some() {
+                    "Let this request be asked again"
+                } else {
+                    "Let every declined request be asked again"
+                };
+                json!({"title":title,"effect":"It can come back to your list. This approves nothing."})
+            }
             OwnerIntent::AddPasskey { label: name } => {
                 if !valid_label(name) || credentials.len() >= 8 {
                     return reject("invalid passkey name or capacity");
@@ -991,6 +920,10 @@ impl OwnerService {
                 queue::unblock(&tx, client_key)?;
                 json!({"state":"unblocked"})
             }
+            OwnerIntent::ForgetDeclined { proposal_id } => {
+                let forgotten = queue::forget(&tx, proposal_id.as_deref(), rev, now())?;
+                json!({"state":"forgotten","forgotten":forgotten})
+            }
             OwnerIntent::AddPasskey { .. } => json!({"state":"registration_authorized"}),
             OwnerIntent::RevokePasskey {
                 credential_id: target,
@@ -1081,8 +1014,9 @@ impl OwnerService {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let rev = revision(&tx)?;
-        let mut page = waiting_page(&tx, &self.config, rev, Some(before))?;
-        page["list"] = json!(queue::list_name(&tx, now())?);
+        let time = now();
+        let mut page = named_page(&tx, &self.config, rev, time, Some(before))?;
+        page["list"] = json!(queue::list_name(&tx, time)?);
         tx.commit()?;
         page["policy_revision"] = json!(rev);
         Ok(page)
@@ -1110,18 +1044,19 @@ impl OwnerService {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let rev = revision(&tx)?;
-        let page = waiting_page(&tx, &self.config, rev, None)?;
         let time = now();
-        let mut agents = queue::agents(&tx, &self.authority.config, rev, time)?;
+        let page = named_page(&tx, &self.config, rev, time, None)?;
+        let mut agents =
+            queue::agents(&tx, &self.authority.config, self.authority.share, rev, time)?;
         for agent in &mut agents {
-            let label = agent_label(
-                &self.config,
-                agent["client_key"].as_str().unwrap_or_default(),
-            );
-            agent["agent_label"] = json!(label);
+            name_agent(agent, &self.config);
         }
         let stopped = queue::stopped(&tx)?;
         let undo = queue::undoable_batches(&tx, rev, time)?;
+        let mut remembered = queue::remembered(&tx, rev, time)?;
+        for request in remembered["requests"].as_array_mut().into_iter().flatten() {
+            name_agent(request, &self.config);
+        }
         let credentials=tx.prepare("SELECT id,label,created,last_used FROM owner_credentials WHERE revoked=0 ORDER BY created,id")?.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"created_at":r.get::<_,i64>(2)?,"last_used":r.get::<_,Option<i64>>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let rules = tx
             .prepare("SELECT id,version,body FROM rules WHERE body IS NOT NULL ORDER BY id")?
@@ -1151,7 +1086,7 @@ impl OwnerService {
         let list = queue::list_name(&tx, time)?;
         tx.commit()?;
         Ok(
-            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"stopped":stopped,"undo":undo,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
+            json!({"display_name":self.config.display_name,"waiting":page["waiting"],"requests":page["requests"],"next":page["next"],"newest":page["newest"],"list":list,"time":time,"agents":agents,"stopped":stopped,"undo":undo,"remembered":remembered,"passkeys":credentials,"rules":rules,"policy_revision":rev,"recovery":"Use a separately enrolled backup passkey. Losing every passkey requires an operator-reviewed new authority and ledger reconciliation; there is no email or agent reset."}),
         )
     }
 }

@@ -465,8 +465,9 @@ impl Agent {
             .as_str()
             .ok_or(Rejected("missing proposal state"))?;
         let Some(expected) = expected else {
-            if state != "pending" {
-                return Err(Rejected("expected pending proposal"));
+            // A repeat of a request that the owner declined keeps that answer for a while.
+            if !["pending", "rejected"].contains(&state) {
+                return Err(Rejected("unexpected proposal state"));
             }
             return Ok(json!({"ok":true,"proposal_id":id}));
         };

@@ -173,7 +173,8 @@ impl Fixture {
                 mutation: Mutation::Add {
                     rule_id: id(),
                     rule: Rule::RequireConfirmation {
-                        category: Some("electronics".into()),
+                        // No two of these ask for the same rule.
+                        category: Some(id()[..32].into()),
                     },
                 },
             },
@@ -214,7 +215,9 @@ impl Fixture {
         (self.propose(ApprovedAction::Purchase { quote }, docs), p)
     }
 }
+mod capacity;
 mod controls;
+mod repeats;
 fn authenticator() -> Authenticator {
     WebauthnAuthenticator::new(SoftPasskey::new(true))
 }
@@ -1107,12 +1110,16 @@ fn backup_registration_cannot_adopt_epoch_after_authorizing_key_revocation() {
 }
 
 impl Fixture {
+    /// A request for something that no other request asks for.
     fn external(&mut self) -> String {
+        self.external_for(&id())
+    }
+    fn external_for(&mut self, request: &str) -> String {
         let body = "Review this action\n<literal> & terms";
         let proposal = self.propose(
             ApprovedAction::External {
                 issuer: "local-agent".into(),
-                request_digest: hash("exact action"),
+                request_digest: hash(request),
                 document: hash(body),
             },
             BTreeMap::from([(hash(body), body.into())]),
@@ -1155,7 +1162,7 @@ fn external_assertions_require_uv_for_both_decisions_and_expire() {
     );
     let connection = &f.service.authority.connection;
     connection
-        .execute("UPDATE queue_declines SET undo_until=0", [])
+        .execute("UPDATE declines SET undo_until=0", [])
         .unwrap();
     let outcome = f.call(status);
     assert_eq!(outcome["state"], "rejected");
@@ -1185,7 +1192,7 @@ fn external_decision_is_atomic_and_recoverable_after_restart() {
     let mut f = Fixture::new();
     let mut auth = authenticator();
     f.enroll(&mut auth);
-    let proposal_id = f.external();
+    let proposal_id = f.external_for("exact action");
     let intent = OwnerIntent::Approve {
         proposal_id: proposal_id.clone(),
     };
@@ -1354,7 +1361,7 @@ fn a_full_inbox_opens_with_one_page_of_short_summaries() {
     let dashboard = f.service.dashboard(&f.sid, &f.csrf).unwrap();
     assert_eq!(dashboard["waiting"], 4096);
     let requests = dashboard["requests"].as_array().unwrap();
-    assert_eq!(requests.len() as u64, INBOX_PAGE);
+    assert_eq!(requests.len() as u64, inbox::INBOX_PAGE);
     let agents: std::collections::HashSet<_> = requests.iter().map(|r| &r["client_key"]).collect();
     assert_eq!(agents.len(), 65, "every agent is on the first page");
     assert!(dashboard.to_string().len() < 100_000);
@@ -1448,7 +1455,8 @@ fn each_kind_of_request_is_listed_with_only_the_fields_the_inbox_shows() {
         (
             &rule,
             json!({"kind":"rule_add","title":title(&rule),
-                "after":{"kind":"require_confirmation","category":"electronics"}}),
+                "after":{"kind":"require_confirmation",
+                    "category":rule["review"]["after"]["category"]}}),
         ),
         (
             &purchase,
@@ -1458,7 +1466,7 @@ fn each_kind_of_request_is_listed_with_only_the_fields_the_inbox_shows() {
         (
             &external,
             json!({"kind":"external","title":title(&external),
-                "request_digest":hash("exact action")}),
+                "request_digest":external["review"]["request_digest"]}),
         ),
     ]
     .into_iter()

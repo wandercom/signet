@@ -172,7 +172,7 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
     }
     let propose = [&propose[..], &["--valid-for", "86400"]].concat();
     let mut signed = Value::Null;
-    for purpose in ["reject", "approve"] {
+    for purpose in ["approve", "reject"] {
         let proposal = cli(&dir, &propose, body.as_bytes(), true);
         let pid = proposal["proposal_id"].as_str().unwrap();
         let args = [
@@ -243,6 +243,8 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
             }
             assert_eq!(result["state"], "rejected");
             assert!(result.get("approval").is_none());
+            // Asking again gets the same request, and so the same no.
+            assert_eq!(cli(&dir, &propose, body.as_bytes(), true), proposal);
         } else {
             assert_eq!(result["state"], "approved");
             let facts = &result["verified"];

@@ -10,19 +10,25 @@ use super::*;
 pub(crate) const UNDO_SECONDS: i64 = 30;
 /// Longest mute. A longer one is a block, which the agent can see.
 const MUTE_SECONDS: i64 = 30 * 86_400;
+/// How long a repeat of a declined request gets the same no, without reaching the owner.
+pub(crate) const REMEMBER_SECONDS: i64 = 3600;
 
 const STOPPED: &str = "the owner stopped new requests";
 const BLOCKED: &str = "the owner blocked this agent";
 
 /// The rows hold only exceptions: an agent without one can ask as usual.
 pub(crate) fn schema(connection: &Connection) -> Result<()> {
+    // `queue_declines` is the earlier table for `declines`. It held 30 seconds of undo.
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS queue_agents (
             client TEXT PRIMARY KEY, blocked INTEGER NOT NULL DEFAULT 0,
             muted_until INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS queue_declines (
+        DROP TABLE IF EXISTS queue_declines;
+        CREATE TABLE IF NOT EXISTS declines (
             proposal_id TEXT PRIMARY KEY REFERENCES owner_proposals(id),
-            batch TEXT NOT NULL, undo_until INTEGER NOT NULL);",
+            client TEXT NOT NULL, external INTEGER NOT NULL,
+            batch TEXT NOT NULL, undo_until INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS declines_queue ON declines(client,external,undo_until);",
     )?;
     Ok(())
 }
@@ -95,11 +101,7 @@ pub(crate) fn block(tx: &Transaction<'_>, client: &str, rev: u64, now: i64) -> R
          ON CONFLICT(client) DO UPDATE SET blocked=1",
         [client],
     )?;
-    tx.execute(
-        "DELETE FROM queue_declines WHERE proposal_id IN
-         (SELECT id FROM owner_proposals WHERE client=?1)",
-        [client],
-    )?;
+    tx.execute("DELETE FROM declines WHERE client=?1", [client])?;
     Ok(tx.execute(
         "UPDATE owner_proposals SET state='rejected'
          WHERE client=?1 AND state='pending' AND expires>?2 AND revision=?3",
@@ -185,20 +187,22 @@ pub(crate) fn decline(
     rev: u64,
     now: i64,
 ) -> Result<Option<Value>> {
-    tx.execute("DELETE FROM queue_declines WHERE undo_until<=?1", [now])?;
+    tx.execute("DELETE FROM declines WHERE undo_until<=?1", [now])?;
     let (batch, undo_until) = (id(), now + UNDO_SECONDS);
     let mut declined = Vec::new();
+    // Prepared once, because there can be as many as the inbox holds.
+    let mut end = tx.prepare(
+        "UPDATE owner_proposals SET state='rejected',remembered=?4
+         WHERE id=?1 AND state='pending' AND expires>?2 AND revision=?3",
+    )?;
+    let mut keep = tx.prepare(&format!(
+        "INSERT INTO declines(proposal_id,client,external,batch,undo_until)
+         SELECT id,client,{},?2,?3 FROM owner_proposals WHERE id=?1",
+        inbox::EXTERNAL
+    ))?;
     for id in ids {
-        if tx.execute(
-            "UPDATE owner_proposals SET state='rejected'
-             WHERE id=?1 AND state='pending' AND expires>?2 AND revision=?3",
-            params![id, now, rev],
-        )? == 1
-        {
-            tx.execute(
-                "INSERT INTO queue_declines(proposal_id,batch,undo_until) VALUES (?1,?2,?3)",
-                params![id, batch, undo_until],
-            )?;
+        if end.execute(params![id, now, rev, now + REMEMBER_SECONDS])? == 1 {
+            keep.execute(params![id, batch, undo_until])?;
             declined.push(id);
         }
     }
@@ -218,8 +222,21 @@ pub(crate) fn decline(
 /// Whether a declined request can still go back to waiting.
 pub(crate) fn undoable(conn: &Connection, proposal_id: &str, now: i64) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM queue_declines WHERE proposal_id=?1 AND undo_until>?2)",
+        "SELECT EXISTS(SELECT 1 FROM declines WHERE proposal_id=?1 AND undo_until>?2)",
         params![proposal_id, now],
+        |r| r.get(0),
+    )?)
+}
+/// How many declined requests can still go back to waiting in one of an agent's queues.
+pub(crate) fn undoable_in(
+    conn: &Connection,
+    client: &str,
+    external: bool,
+    now: i64,
+) -> Result<u64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM declines WHERE client=?1 AND external=?2 AND undo_until>?3",
+        params![client, external, now],
         |r| r.get(0),
     )?)
 }
@@ -227,26 +244,75 @@ pub(crate) fn undoable(conn: &Connection, proposal_id: &str, now: i64) -> Result
 /// It approves nothing.
 pub(crate) fn undo(tx: &Transaction<'_>, batch: &str, rev: u64, now: i64) -> Result<usize> {
     let restored = tx.execute(
-        "UPDATE owner_proposals SET state='pending'
+        "UPDATE owner_proposals SET state='pending',remembered=0
          WHERE state='rejected' AND expires>?2 AND revision=?3 AND id IN
-             (SELECT proposal_id FROM queue_declines WHERE batch=?1 AND undo_until>?2)",
+             (SELECT proposal_id FROM declines WHERE batch=?1 AND undo_until>?2)",
         params![batch, now, rev],
     )?;
-    tx.execute("DELETE FROM queue_declines WHERE batch=?1", [batch])?;
+    tx.execute("DELETE FROM declines WHERE batch=?1", [batch])?;
     if restored == 0 {
         return reject("too late to undo: the agent may already have the answer");
     }
     list_changed(tx)?;
     Ok(restored)
 }
+pub(crate) fn remembered_sql() -> String {
+    format!(
+        "SELECT id,client,remembered,{} FROM owner_proposals
+         WHERE revision=?1 AND remembered>0 AND remembered>?2
+         ORDER BY remembered DESC LIMIT ?3",
+        inbox::SUMMARY
+    )
+}
+/// The declined requests that a repeat gets its no from, newest first. The index covers
+/// only `remembered>0`, so each query on it says that in so many words.
+pub(crate) fn remembered(conn: &Connection, rev: u64, now: i64) -> Result<Value> {
+    let mut rows = conn
+        .prepare(&remembered_sql())?
+        .query_map(params![rev, now, inbox::INBOX_PAGE + 1], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .map(|row| {
+            let (id, client, until, review) = row?;
+            let review = inbox::summary_review(serde_json::from_str(&review)?);
+            Ok(json!({"proposal_id":id,"client_key":client,"until":until,"review":review}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let more = rows.len() as u64 > inbox::INBOX_PAGE;
+    rows.truncate(inbox::INBOX_PAGE as usize);
+    Ok(json!({"requests":rows,"more":more}))
+}
+/// Lets one declined request, or all of them, be asked again.
+pub(crate) fn forget(
+    tx: &Transaction<'_>,
+    proposal_id: Option<&str>,
+    rev: u64,
+    now: i64,
+) -> Result<usize> {
+    let forgotten = tx.execute(
+        "UPDATE owner_proposals SET remembered=0
+         WHERE revision=?2 AND remembered>0 AND remembered>?3 AND (?1 IS NULL OR id=?1)",
+        params![proposal_id, rev, now],
+    )?;
+    if forgotten == 0 {
+        return reject("this no is not remembered any more");
+    }
+    Ok(forgotten)
+}
 /// Declines that can still be undone, newest first.
 pub(crate) fn undoable_batches(conn: &Connection, rev: u64, now: i64) -> Result<Vec<Value>> {
     let batches = conn
         .prepare(
-            "SELECT batch,COUNT(*),undo_until FROM queue_declines
-             JOIN owner_proposals ON id=proposal_id
+            // CROSS JOIN starts from the few recent declines, not from the whole inbox.
+            "SELECT batch,COUNT(*),undo_until FROM declines
+             CROSS JOIN owner_proposals ON id=proposal_id
              WHERE undo_until>?1 AND expires>?1 AND revision=?2
-             GROUP BY batch ORDER BY MAX(queue_declines.rowid) DESC",
+             GROUP BY batch ORDER BY MAX(declines.rowid) DESC",
         )?
         .query_map(params![now, rev], |r| {
             Ok(
@@ -261,26 +327,26 @@ pub(crate) fn undoable_batches(conn: &Connection, rev: u64, now: i64) -> Result<
 pub(crate) fn agents(
     conn: &Connection,
     config: &AuthorityConfig,
+    share: u64,
     rev: u64,
     now: i64,
 ) -> Result<Vec<Value>> {
-    let mut find = conn.prepare(
-        "SELECT (SELECT COUNT(*) FROM owner_proposals
-                 WHERE state='pending' AND expires>?2 AND revision=?3 AND client=?1),
-             (SELECT MAX(rowid) FROM owner_proposals
-                 WHERE state='pending' AND expires>?2 AND revision=?3 AND client=?1),
-             COALESCE((SELECT blocked FROM queue_agents WHERE client=?1),0),
-             (SELECT muted_until FROM queue_agents WHERE client=?1 AND muted_until>?2)",
-    )?;
+    let waiting = inbox::waiting_by_agent(conn, rev, now)?;
+    let mut find = conn.prepare("SELECT blocked,muted_until FROM queue_agents WHERE client=?1")?;
     config
         .agent_keys
         .iter()
         .map(|client| {
-            Ok(find.query_row(params![client, now, rev], |r| {
-                Ok(json!({"client_key":client,"waiting":r.get::<_,u64>(0)?,
-                    "newest":r.get::<_,Option<i64>>(1)?,"blocked":r.get::<_,bool>(2)?,
-                    "muted_until":r.get::<_,Option<i64>>(3)?}))
-            })?)
+            let (blocked, muted): (bool, i64) = find
+                .query_row([client], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .unwrap_or_default();
+            let has = waiting.get(client).copied().unwrap_or_default();
+            Ok(
+                json!({"client_key":client,"waiting":has.external + has.other,
+                "full":has.external.max(has.other) >= share,"newest":has.newest,
+                "blocked":blocked,"muted_until":(muted > now).then_some(muted)}),
+            )
         })
         .collect()
 }

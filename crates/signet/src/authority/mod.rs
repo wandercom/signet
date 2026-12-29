@@ -2,6 +2,7 @@
 //! Deploy in a process/account whose database, config and owner signer agents cannot modify.
 mod external;
 pub use external::{verify_external_approval, ExternalApprovalFacts};
+mod inbox;
 mod mcp;
 pub mod object_store;
 pub mod owner;
@@ -121,6 +122,10 @@ fn id() -> String {
 pub struct Authority {
     connection: Connection,
     config: AuthorityConfig,
+    /// How many requests may wait in each of an agent's queues.
+    share: u64,
+    /// Free disk space that agents may not use up.
+    keep_free: u64,
 }
 
 impl Authority {
@@ -155,7 +160,13 @@ impl Authority {
         approval_results_schema(&connection)?;
         proposals::schema(&connection)?;
         queue::schema(&connection)?;
-        Ok(Self { connection, config })
+        let share = inbox::share(config.agent_keys.len())?;
+        Ok(Self {
+            connection,
+            config,
+            share,
+            keep_free: KEEP_FREE,
+        })
     }
     /// Opens an existing pinned configuration; never silently bootstraps or changes keys.
     pub fn open(path: &Path, config: AuthorityConfig) -> Result<Self> {
@@ -176,7 +187,13 @@ impl Authority {
         approval_results_schema(&connection)?;
         proposals::schema(&connection)?;
         queue::schema(&connection)?;
-        Ok(Self { connection, config })
+        let share = inbox::share(config.agent_keys.len())?;
+        Ok(Self {
+            connection,
+            config,
+            share,
+            keep_free: KEEP_FREE,
+        })
     }
     /// Every caller proves possession of a provisioned agent/executor key.
     /// Time comes from the service clock, never from model-provided approval flags.
@@ -196,6 +213,7 @@ impl Authority {
         let now = chrono::Utc::now().timestamp();
         lifetime(request.issued_at, request.expires_at, now)?;
         if !executor {
+            room_on_disk(&tx, self.keep_free)?;
             queue::not_blocked(&tx, &request.client_key)?;
         }
         if tx.execute(
@@ -206,7 +224,15 @@ impl Authority {
             return reject("request replay");
         }
         let revision = revision(&tx)?;
-        let value = dispatch(&tx, &self.config, &request, executor, revision, now)?;
+        let value = dispatch(
+            &tx,
+            &self.config,
+            self.share,
+            &request,
+            executor,
+            revision,
+            now,
+        )?;
         audit(&tx, "authenticated_request", signed, now)?;
         tx.commit()?;
         Ok(value)
@@ -239,6 +265,18 @@ fn validate_config(c: &AuthorityConfig) -> Result<()> {
         if !keys.insert(k) {
             return reject("owner, executor and agents require distinct keys");
         }
+    }
+    Ok(())
+}
+/// Enough for the owner's own decisions, which are small, for as long as it takes to notice.
+const KEEP_FREE: u64 = 256 << 20;
+/// Refuses an agent when the disk is nearly full. Every message is kept in the audit
+/// record, so without this a flood could stop the owner from saving a block or a stop.
+fn room_on_disk(conn: &Connection, keep_free: u64) -> Result<()> {
+    let path = conn.path().unwrap_or_default();
+    let disk = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
+    if disk.f_bavail.saturating_mul(disk.f_frsize) < keep_free {
+        return reject("the service is low on disk space");
     }
     Ok(())
 }
@@ -366,13 +404,16 @@ fn consume(tx: &Transaction<'_>, id: &str) -> Result<()> {
 fn dispatch(
     tx: &Transaction<'_>,
     c: &AuthorityConfig,
+    share: u64,
     r: &Request,
     executor: bool,
     rev: u64,
     now: i64,
 ) -> Result<Value> {
     match &r.command {
-        Command::ProposeApproval { .. } if !executor => proposals::create(tx, c, r, rev, now),
+        Command::ProposeApproval { .. } if !executor => {
+            proposals::create(tx, c, r, rev, now, share)
+        }
         Command::ApprovalStatus { proposal_id } if !executor => {
             proposals::status(tx, proposal_id, &r.client_key, rev, now)
         }
