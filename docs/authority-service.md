@@ -191,9 +191,11 @@ other queue, whatever other agents file. The pages after it go through every
 request that was waiting when the inbox was opened, from the newest down.
 **Refresh** shows newer ones. The inbox loads the complete review of one
 request when the owner selects it, and shows no decision button until that
-review arrives. The agent CLI signs a 120-second transport request regardless of
-the inbox wait. The owner challenge and signed decision each retain their
-120-second limit and cannot outlive the proposal.
+review arrives. A refresh opens another request in its place only when the
+service answers that it no longer waits (HTTP 410), never because it failed to
+load. The agent CLI signs a 120-second transport request regardless of the inbox
+wait. The owner challenge and signed decision each retain their 120-second limit
+and cannot outlive the proposal.
 
 The existing proposal challenge binds the client, action, review, expiry and
 policy revision. Only the proposing agent can poll `approval_status`. The raw

@@ -177,6 +177,9 @@ fn active_passkeys(conn: &Connection) -> Result<Vec<Passkey>> {
         .map(|v| serde_json::from_str(&v).map_err(Into::into))
         .collect()
 }
+/// Why a request can't be opened: it never waited here, or it no longer does.
+const UNKNOWN: &str = "unknown proposal";
+const NOT_WAITING: &str = "proposal expired, changed, or already handled";
 fn proposal(conn: &Connection, id: &str) -> Result<Value> {
     let row: Option<(String, u64, i64, String, String, String)> = conn
         .query_row(
@@ -195,7 +198,7 @@ fn proposal(conn: &Connection, id: &str) -> Result<Value> {
         )
         .optional()?;
     let (client, revision, expires, action, review, state) =
-        row.ok_or(AuthorityError::Rejected("unknown proposal"))?;
+        row.ok_or(AuthorityError::Rejected(UNKNOWN))?;
     Ok(
         json!({"proposal_id":id,"client_key":client,"policy_revision":revision,"expires_at":expires,"action":serde_json::from_str::<Value>(&action)?,"review":serde_json::from_str::<Value>(&review)?,"state":state}),
     )
@@ -321,7 +324,7 @@ fn live_proposal(conn: &Connection, id: &str, rev: u64, time: i64) -> Result<Val
         || value["expires_at"].as_i64().unwrap_or(0) <= time
         || value["policy_revision"] != rev
     {
-        return reject("proposal expired, changed, or already handled");
+        return reject(NOT_WAITING);
     }
     Ok(value)
 }

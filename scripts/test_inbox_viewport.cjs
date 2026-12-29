@@ -52,6 +52,10 @@ async function drive() {
     check(page().activeElement === title(), at('the review has the focus'));
     check(page().body.textContent.includes('The text of p120.'), at('the review shows its own text'));
     check(page().querySelector('[data-action="approve"]').dataset.id === 'p120', at('the button names the request'));
+
+    page().querySelector('.refresh').click();
+    await until(() => title()?.textContent === 'Request 120' && page().activeElement !== page().body, at('the refresh ends'));
+    check(page().activeElement === page().querySelector('.refresh'), at('Refresh keeps the focus'));
     results.push(name);
   }
   return results;

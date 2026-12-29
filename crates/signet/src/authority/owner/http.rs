@@ -169,12 +169,19 @@ async fn request(
     h: HeaderMap,
     Json(input): Json<Selected>,
 ) -> Response {
-    reply((|| {
+    let result = (|| {
         let mut s = service(&state)?;
         origin(s.as_ref(), &h, true)?;
         let id = sid(s.as_ref(), &h)?;
         s.request(&id, csrf(&h)?, &input.proposal_id)
-    })())
+    })();
+    // The inbox replaces a request that ended, but never one that failed to load.
+    let ended = matches!(result, Err(AuthorityError::Rejected(NOT_WAITING | UNKNOWN)));
+    let mut response = reply(result);
+    if ended {
+        *response.status_mut() = StatusCode::GONE;
+    }
+    response
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

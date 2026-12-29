@@ -893,7 +893,7 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
     let open = json!({"proposal_id":proposal["proposal_id"]});
     for (path, body, field) in [
         ("/api/requests", json!({"before":1}), "requests"),
-        ("/api/request", open, "review"),
+        ("/api/request", open.clone(), "review"),
     ] {
         let (status, _, reply) = http_request(&app, "POST", path, &h, body.clone()).await;
         assert_eq!(status, 200);
@@ -904,6 +904,20 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
             assert!(status.is_client_error(), "{path} answered {status}");
             assert!(reply[field].is_null());
         }
+    }
+    // A visitor who isn't signed in can't learn whether a request waits.
+    let (_, headers, visitor) = http_request(&app, "GET", "/api/session", &[], json!(null)).await;
+    let visitor_cookie = headers["set-cookie"].to_str().unwrap();
+    let visitor = [
+        h[0],
+        ("cookie", visitor_cookie.split(';').next().unwrap()),
+        ("x-signet-csrf", visitor["csrf"].as_str().unwrap()),
+    ];
+    let missing = json!({"proposal_id":id()});
+    for body in [&open, &missing] {
+        let (status, _, _) =
+            http_request(&app, "POST", "/api/request", &visitor, body.clone()).await;
+        assert_eq!(status, 400);
     }
     let (_, _, start) = http_request(
         &app,
@@ -929,6 +943,11 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
     .await;
     assert_eq!(status, 200);
     assert_eq!(finished["state"], "committed");
+    // The owner is told that a decided or unknown request no longer waits.
+    for body in [open, missing] {
+        let (status, _, _) = http_request(&app, "POST", "/api/request", &h, body).await;
+        assert_eq!(status, 410);
+    }
     let (_, _, dashboard) = http_request(&app, "POST", "/api/dashboard", &h, json!({})).await;
     assert_eq!(dashboard["rules"].as_array().unwrap().len(), 1);
 }

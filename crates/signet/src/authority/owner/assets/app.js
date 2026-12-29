@@ -3,7 +3,7 @@ const previewMode = document.body.dataset.preview === 'true';
 const app = document.getElementById('app');
 const errorBox = document.getElementById('error');
 const notice = document.getElementById('notice');
-let session = {}, data = {}, view = 'inbox', selected = null, detail = null, opening = false, busy = false, revokeTarget = null;
+let session = {}, data = {}, view = 'inbox', selected = null, detail = null, opening = false, ended = false, busy = false, revokeTarget = null;
 let noticeTimer;
 let nativeChallenge=null;
 let ringDemo = {rings:[], assets:[], rules:[], assignments:[]};
@@ -23,8 +23,12 @@ function failure(error) {
 }
 async function api(path, body) {
   const response=await fetch(path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',headers:body===undefined?{}:{'Content-Type':'application/json','X-Signet-CSRF':session.csrf},body:body===undefined?undefined:JSON.stringify(body)});
-  const result=await response.json();
-  if(!response.ok) throw new Error(result.error || 'The request could not be completed. Nothing new was approved.');
+  const result=await response.json().catch(()=>null);
+  if(!response.ok || !result) {
+    const error=new Error(result?.error || 'The answer from the service didn’t arrive. Check what is waiting before you try again.');
+    error.gone=response.status===410; // This request no longer waits.
+    throw error;
+  }
   return result;
 }
 function from64(value) {return Uint8Array.from(atob(value.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));}
@@ -57,29 +61,67 @@ async function authenticate(intent) {
 async function refresh({firstEnrollment=false}={}) {
   if(!previewMode) {
     // The request on the page may be decided or gone. Take it down before asking.
-    if(session.authenticated && data.requests) {detail=null; opening=true; render();}
+    if(session.authenticated && data.requests) {detail=null; ended=false; opening=true; render();}
     try {
       session=await api('/api/session');
       if(session.authenticated) {data=await api('/api/dashboard',{});if(data.native_rings&&view==='inbox')view='rings';}
-    } catch(error) {opening=false; if(session.authenticated && data.requests) render(); throw error;}
+    } catch(error) {
+      opening=false;
+      if(session.authenticated && data.requests) render();
+      else app.innerHTML='<section class="empty"><h2>Your Signet didn’t load.</h2><p>Try again in a moment.</p><button type="button" class="secondary" data-action="refresh">Try again</button></section>';
+      throw error;
+    }
     opening=false;
   }
-  const listed=()=>data.requests?.some(p=>p.proposal_id===selected);
-  // Keep the open request open when it still waits further down than the first page.
-  if(selected && !previewMode && data.next && !listed()) {
-    try {data.requests.push(await api('/api/request',{proposal_id:selected}));} catch {/* It no longer waits. */}
+  if(!session.authenticated) {selected=detail=null; render(); return;}
+  const kept=selected, first=()=>data.requests[0]?.proposal_id || null;
+  const listed=()=>data.requests.some(p=>p.proposal_id===selected);
+  if(!selected || (previewMode && !listed())) selected=first();
+  try {
+    try {await openSelected();} catch(error) {
+      // Only the answer that it ended lets another request take its place. After
+      // any other failure it stays selected, and Refresh tries it again.
+      if(!error.gone) throw error;
+      if(listed()) {data.requests=data.requests.filter(p=>p.proposal_id!==selected); data.waiting--;}
+      selected=first();
+      if(kept) toast('The request you had open no longer waits.');
+      await openSelected();
+    }
+    // It can wait further down than the first page.
+    if(detail && !listed()) data.requests.push(detail);
+  } finally {
+    render(firstEnrollment);
+    if(kept && kept!==selected) revealReview();
   }
-  if(!listed()) selected=data.requests?.[0]?.proposal_id || null;
-  try {await openSelected();} finally {render(firstEnrollment);}
+}
+// Ask for the passkey and decide. If the answer is a refusal or is lost, the request may
+// already be decided, so load it again instead of leaving its buttons on the page.
+async function decide(intent) {
+  try {await perform(intent);} catch(error) {
+    if(error?.name!=='NotAllowedError') await refresh().catch(()=>{});
+    throw error;
+  }
+  revealReview();
+}
+// Take everything private off the page at once, whether or not the service answers.
+async function signOut() {
+  const left=api('/api/logout',{});
+  session={enrolled:true}; data={}; selected=detail=null; render();
+  let failed;
+  try {await left;} catch(error) {failed=error;}
+  const stillIn='Signing out didn’t go through. You may still be signed in here.';
+  try {await refresh();} catch(error) {throw failed ? new Error(stillIn) : error;}
+  if(failed && session.authenticated) throw new Error(stillIn);
 }
 // The list holds summaries. Load the complete review of the selected request only.
 // Until it arrives, no other request and no decision button stays on the page.
 async function openSelected() {
-  detail=null;
+  detail=null; ended=false;
   if(!selected || !session.authenticated) return;
   if(previewMode) {detail=data.requests.find(p=>p.proposal_id===selected); return;}
   opening=true;
-  try {render(); detail=await api('/api/request',{proposal_id:selected});} finally {opening=false;}
+  try {render(); detail=await api('/api/request',{proposal_id:selected});}
+  catch(error) {ended=error.gone; throw error;} finally {opening=false;}
 }
 // The review sits at the top of the page, far above a row deep in a long list. After
 // a decision, the next request opens from its start, not at its buttons.
@@ -133,7 +175,7 @@ function reviewCard(p) {
 function inbox() {
   if(!data.requests.length) return '<section class="empty"><div class="empty-symbol" aria-hidden="true">✓</div><h2>You’re all clear.</h2><p>No requests need your approval right now. Your existing rules stay in place.</p></section>';
   const waiting=waitingCount();
-  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waiting}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${detail?reviewCard(detail):opening?'<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>':'<section class="empty"><h2>This request isn’t open.</h2><p>Refresh to see what is waiting now.</p></section>'}</div>`;
+  return `<div class="workspace"><aside aria-label="Requests waiting for you"><p class="queue-label">Waiting for your say · ${waiting}</p><div class="queue">${data.requests.map(r=>`<button type="button" class="request" data-action="select" data-id="${h(r.proposal_id)}" aria-pressed="${r.proposal_id===selected}"><span class="request-kind">${h(kindLabel(r.review.kind))}</span><strong>${h(requestTitle(r))}</strong><small>${r.review.kind==='purchase'?h(money(r.review.purchase.currency,r.review.purchase.total_minor)):r.review.kind==='external'?h(short(r.review.request_digest)):'Only this rule'} · ${h(r.agent_label)}</small></button>`).join('')}</div>${data.next?'<button type="button" class="secondary queue-more" data-action="more">Show more</button>':''}<p class="queue-note">A suggestion isn’t permission.<br>Only you can give the final yes.<br>New requests appear when you refresh.</p></aside>${detail?reviewCard(detail):opening?'<section class="review" aria-busy="true"><h2 id="review-title" tabindex="-1">Opening the request…</h2><p>Its exact text and your choices appear here.</p></section>':ended?'<section class="empty"><h2>This request no longer waits.</h2><p>Refresh to see what is waiting now.</p></section>':'<section class="empty"><h2>No request is open.</h2><p>Something didn’t load. Refresh to try again.</p></section>'}</div>`;
 }
 const waitingCount = () => data.waiting ?? data.requests.length;
 function rules() {
@@ -189,7 +231,7 @@ async function perform(intent) {
       }else{data.requests=data.requests.filter(r=>r.proposal_id!==p.proposal_id);toast(intent.purpose==='reject'?'Request declined in the preview.':'Exact exception approved in the preview. Nothing was purchased.');}
     }else if(intent.purpose==='add_passkey'){data.passkeys.push({id:'demo-'+data.passkeys.length,label:intent.label});data.requests=[];toast('Backup shown in the preview. No real credential was created.');}
     else if(intent.purpose==='revoke_passkey'){data.passkeys=data.passkeys.filter(k=>k.id!==intent.credential_id);data.requests=[];revokeTarget=null;toast('Passkey removed in the preview. Pending approvals expired.');}
-  }else{const result=await authenticate(intent);toast(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.');}
+  }else{const result=await authenticate(intent);if(intent.purpose==='approve'||intent.purpose==='reject')selected=null;toast(result.kind==='external'?'Signed approval ready for the requesting agent.':result.state==='approved'?'Approved once. Your agent still needs to complete this exact purchase.':result.state==='committed'?'Your exact rule change is now active.':result.state==='rejected'?'Request declined.':result.state==='revoked'?'Passkey removed. Older approvals have expired.':'Passkey verified.');}
   await refresh();
 }
 async function run(work){if(busy)return;busy=true;errorBox.hidden=true;app.setAttribute('aria-busy','true');app.classList.add('is-busy');try{await work();}catch(error){failure(error);}finally{busy=false;app.classList.remove('is-busy');app.setAttribute('aria-busy','false');tick();}}
@@ -203,7 +245,7 @@ app.addEventListener('click',event=>{const button=event.target.closest('button[d
   if(action==='select'){run(async()=>{selected=button.dataset.id;try{const opened=openSelected();revealReview();await opened;}finally{render();if(detail)revealReview();else focusRequest(selected);}});return;}
   if(action==='revoke-review'){revokeTarget=button.dataset.id;render();return;}
   if(action==='cancel-revoke'){revokeTarget=null;render();return;}
-  run(async()=>{if(action==='refresh')await refresh();else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject'){await perform({purpose:action,proposal_id:button.dataset.id});revealReview();}else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
+  run(async()=>{if(action==='refresh'){await refresh();if(document.activeElement===document.body)document.querySelector('.refresh')?.focus({preventScroll:true});}else if(action==='more')await showMore();else if(action==='login')await perform({purpose:'login'});else if(action==='approve'||action==='reject')await decide({purpose:action,proposal_id:button.dataset.id});else if(action==='revoke')await perform({purpose:'revoke_passkey',credential_id:button.dataset.id});});
 });
 app.addEventListener('submit',event=>{event.preventDefault();const form=event.target;if(!form.reportValidity())return;const values=new FormData(form);run(async()=>{
   if(form.id.startsWith('native-')){await nativeForm(form.id,values);return;}
@@ -211,9 +253,9 @@ app.addEventListener('submit',event=>{event.preventDefault();const form=event.ta
   if(form.id==='add-passkey')await perform({purpose:'add_passkey',label:String(values.get('label'))});
   if(form.id==='enroll'){const challenge=await api('/api/enroll/begin',{token:String(values.get('token')),label:String(values.get('label'))});form.reset();await registerPasskey(challenge);await refresh({firstEnrollment:true});if(data.native_rings)toast('Your passkey is enrolled. Add a backup when you’re ready.');}
 });});
-document.getElementById('sign-out').addEventListener('click',()=>run(async()=>{await api('/api/logout',{});session={};data={};await refresh();}));
+document.getElementById('sign-out').addEventListener('click',()=>run(signOut));
 document.getElementById('reset-preview').addEventListener('click',resetPreview);
-if(previewMode){document.getElementById('preview-banner').hidden=false;resetPreview();}else{refresh().catch(failure);}
+if(previewMode){document.getElementById('preview-banner').hidden=false;resetPreview();}else{run(refresh);}
 setInterval(tick,1000);
 
 function loadRingExamples(){
