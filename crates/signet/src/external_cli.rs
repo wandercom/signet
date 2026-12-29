@@ -493,7 +493,8 @@ impl Agent {
         }
         match state {
             "approved" if audit_only && result["collected"] == false => Ok(json!({"ok":true,
-                "state":state,"collected":false,"audit_only":true,"usable_for_execution":false})),
+                "state":state,"expires_at":result["expires_at"],"collected":false,"audit_only":true,
+                "usable_for_execution":false})),
             "approved" if audit_only => {
                 let approval: SignedMessage = serde_json::from_value(result["approval"].clone())?;
                 audit(&self.scope, &trust, &client, &approval)

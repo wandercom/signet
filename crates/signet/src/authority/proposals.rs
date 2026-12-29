@@ -370,7 +370,7 @@ pub(crate) fn status(
     } else {
         &state
     };
-    if let Some(grant) = &grant {
+    if let Some(grant) = grant.as_ref().filter(|_| kind == "purchase") {
         // What counts for the agent now is how long it can use the grant.
         expires = tx.query_row(
             "SELECT json_extract(body,'$.expires_at') FROM grants WHERE id=?1",

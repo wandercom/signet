@@ -246,9 +246,11 @@ async fn external_cli_round_trip_uses_live_sqlite_router_and_verifies_offline() 
         if purpose == "approve" {
             // The yes is there for the agent. Neither a look at it nor a repeat collects it.
             let look = cli(&dir, &[&args[..], &["--audit"]].concat(), &[], true);
+            // It says until when the yes can be collected.
             assert_eq!(
                 look,
-                json!({"ok":true,"state":"approved","collected":false,"audit_only":true,"usable_for_execution":false})
+                json!({"ok":true,"state":"approved","expires_at":answered("approved")["expires_at"],
+                    "collected":false,"audit_only":true,"usable_for_execution":false})
             );
             assert_eq!(
                 cli(&dir, &propose, body.as_bytes(), true),

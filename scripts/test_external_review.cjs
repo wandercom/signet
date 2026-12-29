@@ -763,7 +763,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   assert.doesNotMatch(page.html(), /<agent>|are stopped|Too much is waiting/);
   agents[0].full = true;
   await page.press('refresh');
-  assert.match(page.html(), /Too much is waiting\.<\/strong> Its newest requests are refused/);
+  assert.match(page.html(), /Too much is waiting\.<\/strong> Its newest requests are refused until you answer some or they expire\. A decline makes room once you can’t undo it anymore\./);
   const controls = [
     ['stop', undefined, {control: 'stop_requests'}, 'stopped', () => {stopped = true;}, 'New requests are stopped.'],
     ['mute', key, {control: 'mute_agent', client_key: key, seconds: 3600}, 'muted',
@@ -1026,7 +1026,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   const starts = time + 172800, start = new Date(starts * 1000).toLocaleString();
   page = await open(1, () => {
     rules = [{id: 'plain', version: 1, rule: {}, review: limit('100'), change: null},
-      {id: 'more', version: 2, rule: {}, review: limit('9000'), change: {from: starts, new: false, before: limit('5000')}},
+      {id: 'more', version: 2, rule: {}, review: limit('9000'), change: {from: starts, new: false, before: limit('5000'), to: 1}},
       {id: 'lost', version: 2, rule: {}, review: limit('9100'), change: {from: starts, new: false, before: null}},
       {id: 'new', version: 1, rule: {}, review: limit('700'), change: {from: starts, new: true, before: null}},
       {id: 'gone', version: 3, rule: null, review: null, change: {from: starts, new: false, before: {kind: 'require_confirmation', category: '<toys>'}}},
@@ -1034,6 +1034,16 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     waiting[0].review = {kind: 'rule_edit', title: 'More', rule_id: 'more', expected_version: 2, before: limit('1'), after: limit('2'), effect: 'Change it.'};
   });
   assert.match(page.html(), /What this takes away counts at once\. What it adds starts 2 days after your yes, and you can stop it until then\./);
+  // An earlier change of the same rule that waits longer is the one that counts.
+  const [shorter, until] = [page.state('data.rule_delay'), page.state('data.rules[1].change')];
+  for (const [seconds, from, says] of [[3600, starts, `starts ${start}, with the change before it, and`], [0, starts, `starts ${start}, with the change before it, and`],
+    [3600, time + 3000, 'starts 1 hour after your yes, and'], [0, time - 5, null]]) {
+    shorter.seconds = seconds; until.from = from;
+    page.context.render();
+    assert.equal(page.html().includes('What it adds'), Boolean(says));
+    if (says) assert.ok(page.html().includes(`What it adds ${says}`), `${seconds} ${from}`);
+  }
+  shorter.seconds = 172800; until.from = starts;
   // The news says when, only where something waits.
   for (const [from, news] of [[starts, `The rule is changed. What it takes away counts now, and what it adds starts ${start}.`], [null, 'Your exact rule change is now active.']]) {
     sent(page, 'committed', {allows_more_from: from});
@@ -1059,7 +1069,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   sent(page, 'put_back');
   asked.length = 0;
   await page.press('put-back', 'more');
-  assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'put_rule_back', rule_id: 'more'});
+  assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'put_rule_back', rule_id: 'more', version: 2, to: 1});
   assert.equal(page.nodes.notice.textContent, 'The rule is as it was before the change. Nothing was approved.');
   // The owner sets how long that is. A shorter time waits too, and the page says so.
   const delays = () => [...page.html().split('id="delay-time"')[1].split('</select>')[0].matchAll(/<option value="(\d+)" (selected)?>(.*?)</g)].map(m => `${m[1]}${m[2] ? '*' : ''} ${m[3]}`);
@@ -1078,6 +1088,13 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   await page.press('refresh');
   assert.ok(page.html().includes(`<p>Until ${start}, it is still 2 days.</p>`));
   assert.deepEqual(delays(), ['0 At once', '3600 1 hour', '7200* 2 hours', ...offered.slice(2)]);
+  // A shorter one can be taken back to a time that isn't on the usual list.
+  delay = {seconds: 5400, next: {seconds: 3600, from: starts}};
+  await page.press('refresh');
+  assert.deepEqual(delays(), ['0 At once', '3600* 1 hour', '5400 1 hour 30 minutes', ...offered.slice(2)]);
+  // Two requests to revoke tell apart by the permission.
+  page = await open(1, () => {waiting[0].review = {kind: 'grant_revoke', title: 'Revoke a permission', grant_id: '1234567<' + 'a'.repeat(50) + 'wxyz', target: {}, effect: 'Revoke it.'};});
+  assert.match(page.html(), /<small>Only the permission 1234567&lt;…wxyz · /);
   // Without a wait, a request says nothing of one. With native rings, there is none to set.
   for (const none of [{seconds: 0, next: null}, undefined]) {
     page = await open(1, () => {delay = none; waiting[0].review = {kind: 'rule_add', title: 'New', rule_id: 'n', before: null, after: limit('2'), effect: 'Add it.'};});
@@ -1123,7 +1140,20 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     assert.equal(page.state('data.requests.map(r => r.review.kind + " " + (r.expires_at - r.arrived)).join()'),
       Object.entries(own).map(([kind, waits]) => `${kind} ${waits}`).join());
   }
-  assert.match(page.html(), /amazon\.com, USD 75\.00 · Your personal agent[^]*Only the rule electronics-confirm · [^]*amazon\.com, up to USD 80\.00 · /);
+  assert.match(page.html(), /amazon\.com, USD 75\.00 · Your personal agent[^]*Only the rule electronics-confirm · [^]*amazon\.com, up to USD 80\.00, rule amazon-limit · /);
+  // A muted request gets the new time as well, and one that has ended stays ended.
+  const left = page.state('data.requests')[0], shown = page.state('data');
+  left.expires_at = 5;
+  await page.press('view', undefined, {view: 'agents'});
+  await page.press('mute', 'fictional-preview-agent');
+  await page.press('view', undefined, {view: 'rules'});
+  typed = {topic: '', seconds: '600'};
+  await page.submit('wait-others');
+  assert.equal(shown.muted.map(r => r.expires_at === 5 ? 'ended' : r.expires_at - r.arrived).join(), 'ended,600,600');
+  left.expires_at = shown.muted[1].expires_at;
+  await page.press('view', undefined, {view: 'agents'});
+  await page.press('unmute', 'fictional-preview-agent');
+  await page.press('view', undefined, {view: 'inbox'});
   await page.press('select', 'limit');
   await page.press('approve', 'limit');
   assert.equal(page.state('data.requests.map(r => r.proposal_id)').join(), 'lamp,electronics');

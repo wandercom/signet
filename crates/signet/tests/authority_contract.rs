@@ -120,8 +120,8 @@ impl Fixture {
     /// Lets the time pass that a change waits before it allows more.
     fn start(&self, rule_id: &str) {
         let db = rusqlite::Connection::open(&self.path).unwrap();
-        let sql = "UPDATE rule_changes SET until=unixepoch() WHERE rule_id=?1";
-        assert_eq!(db.execute(sql, [rule_id]).unwrap(), 1);
+        let sql = "UPDATE earlier_rules SET until=unixepoch() WHERE rule_id=?1";
+        assert_ne!(db.execute(sql, [rule_id]).unwrap(), 0);
     }
     /// Changes a rule, and lets all of it count.
     fn mutate(&mut self, m: Mutation) {
@@ -138,7 +138,11 @@ impl Fixture {
     fn state(&mut self, total: u64) -> &'static str {
         let answer = self.prepare(purchase(total));
         match answer["reason"].as_str() {
-            None => "allowed",
+            None => {
+                assert_eq!(answer["state"], "issued");
+                assert!(answer["grant_id"].is_string());
+                "allowed"
+            }
             Some("a rule change that allows this has not started yet") => "later",
             Some(_) => "asks",
         }
@@ -642,6 +646,48 @@ fn grant_revocation_and_policy_changes_invalidate_unspent_work() {
             purchase: purchase(1800)
         })
         .is_err());
+}
+
+#[test]
+fn a_grant_that_can_no_longer_be_used_is_not_revoked() {
+    let mut f = Fixture::new();
+    f.limit();
+    let grant = |f: &mut Fixture| -> String {
+        let issued = f.prepare(purchase(1800));
+        issued["grant_id"].as_str().unwrap().into()
+    };
+    let revoke = |f: &mut Fixture, grant_id: &String| {
+        let mutation = Mutation::RevokeGrant {
+            grant_id: grant_id.clone(),
+        };
+        let approval = f.approval(ApprovedAction::RuleMutation { mutation });
+        f.agent(Command::SubmitApproval { approval })
+    };
+    let refused = |answer: Result<Value>| {
+        let error = answer.unwrap_err().to_string();
+        assert!(
+            error.contains("spent or ended revocation target"),
+            "{error}"
+        );
+    };
+    let spent = grant(&mut f);
+    f.executor(Command::ConsumePurchase {
+        grant_id: spent.clone(),
+        purchase: purchase(1800),
+    })
+    .unwrap();
+    refused(revoke(&mut f, &spent));
+    // One that another change ended, and one that is revoked on its own.
+    let stale = grant(&mut f);
+    f.change(edit("amazon-limit", 1, 4000));
+    refused(revoke(&mut f, &stale));
+    let revoked = grant(&mut f);
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    let sql = "UPDATE grants SET revoked=1 WHERE id=?1";
+    db.execute(sql, [&revoked]).unwrap();
+    refused(revoke(&mut f, &revoked));
+    let live = grant(&mut f);
+    assert!(revoke(&mut f, &live).is_ok());
 }
 
 #[test]
@@ -1369,20 +1415,17 @@ fn what_a_change_adds_waits_and_what_it_takes_away_is_gone_at_once() {
     f.start("limit");
     assert_eq!(f.state(8000), "allowed");
 
-    // Less: at once, and so is going back to what it was until just now.
+    // Less: at once. After that, all above it is more again, also what counted until just now.
     f.change(edit("limit", 2, 2000));
     assert_eq!(
         [2000, 2001].map(|total| f.state(total)),
         ["allowed", "asks"]
     );
     f.change(edit("limit", 3, 9000));
-    let states = [8000, 8001].map(|total| f.state(total));
-    assert_eq!(states, ["allowed", "later"]);
-    assert_eq!(f.change(edit("limit", 4, 8000)), None);
-    assert_eq!(
-        [8000, 8001].map(|total| f.state(total)),
-        ["allowed", "asks"]
-    );
+    let states = [2000, 2001, 9000, 9001].map(|total| f.state(total));
+    assert_eq!(states, ["allowed", "later", "later", "asks"]);
+    f.start("limit");
+    assert_eq!(f.state(9000), "allowed");
 
     // A lower limit on top takes away at once. Without it, more is allowed, so that waits.
     f.change(add("lower", 1000));
@@ -1402,8 +1445,54 @@ fn what_a_change_adds_waits_and_what_it_takes_away_is_gone_at_once() {
     );
     f.start("lower");
     assert_eq!(f.state(8000), "allowed");
-    f.change(remove("limit", 5));
+    f.change(remove("limit", 4));
     assert_eq!(f.state(1), "asks");
+
+    // Another rule can't take the place of the one that is gone, before its own time.
+    f.change(add("other", 5000));
+    assert_eq!([5000, 5001].map(|total| f.state(total)), ["later", "asks"]);
+    f.start("limit");
+    assert_eq!(f.state(5000), "later");
+    f.start("other");
+    assert_eq!(f.state(5000), "allowed");
+}
+
+#[test]
+fn a_repeat_order_waits_like_any_other_rule() {
+    let mut f = Fixture::new();
+    let [first, second] = [1800, 1800].map(|total| f.receipt(purchase(total)));
+    let reorder = |rule_id: &str, receipt_id: &str| Mutation::Add {
+        rule_id: rule_id.into(),
+        rule: Rule::Reorder {
+            receipt_id: receipt_id.into(),
+        },
+    };
+    f.change(reorder("same", &first));
+    assert_eq!([1800, 1801].map(|total| f.state(total)), ["later", "asks"]);
+    f.start("same");
+    assert_eq!(f.state(1800), "allowed");
+    // The next one can't stand in for it.
+    f.change(Mutation::Remove {
+        rule_id: "same".into(),
+        expected_version: 1,
+    });
+    f.change(reorder("again", &second));
+    assert_eq!(f.state(1800), "later");
+    // A limit that was there all along allows it as well, but no more than the order did.
+    f.limit();
+    assert_eq!(
+        [1800, 1801].map(|total| f.state(total)),
+        ["allowed", "asks"]
+    );
+    f.start("same");
+    f.change(Mutation::Remove {
+        rule_id: "again".into(),
+        expected_version: 1,
+    });
+    assert_eq!(
+        [1800, 1801].map(|total| f.state(total)),
+        ["allowed", "later"]
+    );
 }
 
 #[test]
@@ -1440,12 +1529,16 @@ fn a_second_change_does_not_start_any_sooner() {
     f.limit();
     let first = f.change(edit("amazon-limit", 1, 6000)).unwrap();
     let db = rusqlite::Connection::open(&f.path).unwrap();
-    let day = "UPDATE rule_changes SET until=until-86400";
+    let day = "UPDATE earlier_rules SET until=until-86400";
     db.execute(day, []).unwrap();
-    // The new one gets all its time, and is measured from the rule that counts until then.
+    // The new one gets all its time, and so does the first one.
     let second = f.change(edit("amazon-limit", 2, 7000)).unwrap();
     assert!(second >= first);
     let states = [5000, 5001, 7000, 7001].map(|total| f.state(total));
+    assert_eq!(states, ["allowed", "later", "later", "asks"]);
+    let done = "UPDATE earlier_rules SET until=1 WHERE version=1";
+    assert_eq!(db.execute(done, []).unwrap(), 1);
+    let states = [6000, 6001, 7000, 7001].map(|total| f.state(total));
     assert_eq!(states, ["allowed", "later", "later", "asks"]);
     // With no wait of its own, it starts with the first one.
     f.start("amazon-limit");
@@ -1457,4 +1550,10 @@ fn a_second_change_does_not_start_any_sooner() {
     assert_eq!(states, ["allowed", "allowed", "allowed", "later"]);
     f.start("amazon-limit");
     assert_eq!(f.state(9000), "allowed");
+    // The versions that no longer count are gone with the next change.
+    assert_eq!(f.change(edit("amazon-limit", 5, 9500)), None);
+    let left: u64 = db
+        .query_row("SELECT COUNT(*) FROM earlier_rules", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
 }

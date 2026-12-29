@@ -123,10 +123,13 @@ agent never waits two days for something that you want today. **Your rules** sho
 change that waits, when it starts and the rule as it was before. **Put it back** undoes the
 change with a passkey check and counts at once.
 
-Signet doesn't judge which changes allow more. Until a change starts, a purchase has to fit
-the rules as they were and as they are now. If you change the same rule again before then,
-it is still measured from the rule that you started with, and never starts sooner. Going
-back to that rule counts at once.
+Signet doesn't judge which changes allow more. Until a change starts, the rule as it was
+keeps counting beside the rule as it is. A purchase has to fit both, and it is the same rule
+that has to allow it in both. So a new rule can't take the place of one that you removed the
+day before. If you change a rule again before the first change starts, each earlier version
+counts for its own time, also one that only took something away. **Put it back** returns to
+the earliest of them. If the rule changed again since you opened the page, it asks you to
+look once more first.
 
 **When a changed rule may allow more**, in **Your rules**, sets the time, from none to 30
 days. A longer time counts at once. A shorter one starts only after the time that counts

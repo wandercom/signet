@@ -1,5 +1,6 @@
 //! What the owner sees and can do while a changed rule waits to allow more.
 use super::controls::*;
+use super::repeats::name;
 use super::waits::confirming;
 use super::*;
 
@@ -40,10 +41,14 @@ impl Inbox {
     fn first_rule(&mut self) -> Value {
         self.dashboard()["rules"][0].take()
     }
-    fn put_back(&mut self) -> Value {
-        self.confirm(OwnerIntent::PutRuleBack {
-            rule_id: "lamps".into(),
-        })
+    /// Puts back the first rule, as the page would from what it shows.
+    fn back(&mut self) -> OwnerIntent {
+        let rule = self.first_rule();
+        OwnerIntent::PutRuleBack {
+            rule_id: rule["id"].as_str().unwrap().into(),
+            version: rule["version"].as_u64().unwrap(),
+            to: rule["change"]["to"].as_u64().unwrap(),
+        }
     }
     fn set_delay(&mut self, seconds: i64) -> Value {
         self.confirm(OwnerIntent::SetRuleDelay { seconds })
@@ -56,7 +61,7 @@ impl Inbox {
     }
     /// Lets all that waits to allow more start.
     fn all_start(&self) {
-        self.sql("UPDATE rule_changes SET until=1");
+        self.sql("UPDATE earlier_rules SET until=1");
     }
 }
 
@@ -68,7 +73,7 @@ fn the_owner_sees_each_change_until_it_counts_in_full() {
     let rule = i.first_rule();
     assert_eq!(
         rule["change"],
-        json!({"from":from,"new":true,"before":null})
+        json!({"from":from,"new":true,"before":null,"to":0})
     );
     assert_eq!(rule["review"]["total_minor"], "5000");
     i.all_start();
@@ -103,9 +108,12 @@ fn a_rule_can_be_put_back_until_its_change_counts() {
     let gone = "this change already counts in full";
     let back = OwnerIntent::PutRuleBack {
         rule_id: "lamps".into(),
+        version: 1,
+        to: 0,
     };
-    i.refused_check(back.clone(), gone);
+    i.refused_check(back, gone);
     i.lamps(Some(1), Some(8000));
+    let back = i.back();
     let other = i.proposed(confirming("books", "books"));
     let mutation = Mutation::Remove {
         rule_id: "lamps".into(),
@@ -137,15 +145,15 @@ fn a_rule_can_be_put_back_until_its_change_counts() {
 
     // A removed rule comes back, and one that was new goes.
     i.lamps(Some(3), None);
-    i.put_back();
+    let back = i.back();
+    i.confirm(back);
     assert_eq!(i.first_rule()["review"]["total_minor"], "5000");
     assert_eq!(i.first_rule()["version"], 5);
     i.approve(&other);
     let rules = i.dashboard()["rules"].take();
     assert_eq!(rules[0]["id"], "books");
-    i.confirm(OwnerIntent::PutRuleBack {
-        rule_id: "books".into(),
-    });
+    let back = i.back();
+    i.confirm(back);
     assert_eq!(i.first_rule()["id"], "lamps");
     assert_eq!(i.dashboard()["rules"].as_array().unwrap().len(), 1);
 }
@@ -154,14 +162,51 @@ fn a_rule_can_be_put_back_until_its_change_counts() {
 fn a_change_that_starts_during_the_passkey_check_stays() {
     let mut i = Inbox::new();
     i.lamps(None, Some(5000));
-    let start = i.begin(OwnerIntent::PutRuleBack {
-        rule_id: "lamps".into(),
-    });
+    let back = i.back();
+    let start = i.begin(back);
     i.all_start();
     let answer = i.answer(&start);
     let done = i.finish(&start, &answer);
     refused(done, "this change already counts in full");
     assert_eq!(i.first_rule()["review"]["total_minor"], "5000");
+}
+
+#[test]
+fn a_page_that_is_behind_puts_nothing_back() {
+    let mut i = Inbox::new();
+    i.lamps(None, Some(5000));
+    i.all_start();
+    i.lamps(Some(1), Some(4000));
+    let behind = i.back();
+    i.lamps(Some(2), Some(8000));
+    let again = "this rule changed again";
+    i.refused_check(behind, again);
+    // The rule from before both changes comes back, unless its time ends in between.
+    let back = i.back();
+    let start = i.begin(back.clone());
+    assert_eq!(start["review"]["after"]["total_minor"], "5000");
+    i.sql("UPDATE earlier_rules SET until=1 WHERE version=1");
+    let answer = i.answer(&start);
+    refused(i.finish(&start, &answer), again);
+    i.refused_check(back, again);
+    assert_eq!(i.first_rule()["change"]["before"]["total_minor"], "4000");
+    let back = i.back();
+    i.confirm(back);
+    let rule = i.first_rule();
+    assert_eq!(rule["review"]["total_minor"], "4000");
+    assert_eq!(rule["change"], Value::Null);
+}
+
+#[test]
+fn a_rule_request_keeps_the_time_that_it_waited_until() {
+    let mut i = Inbox::new();
+    let books = i.proposed(confirming("books", "books"));
+    i.approve(&books);
+    let status = i.call(Command::ApprovalStatus {
+        proposal_id: name(&books),
+    });
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["expires_at"], books["expires_at"]);
 }
 
 #[test]
