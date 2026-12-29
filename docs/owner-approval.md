@@ -337,6 +337,27 @@ agent needs only its own protected seed and an independently trusted copy of
 places all three seeds together for initial provisioning and provides no
 same-user isolation.
 
+### Give each agent its own key
+
+Register every agent that you want to see, limit, mute or block on its own. Agents that
+share a key also share one place in the queue. Run this as the operator of the service:
+
+```sh
+signet owner-add-agent --database ./service/authority.sqlite \
+  --trust-config ./service/trust.json --owner-config ./service/owner.json \
+  --agent-label 'Second agent' --agent-key-file ./second-agent/agent.seed
+```
+
+It creates the key if the file isn't there. The key's directory must already exist with
+mode 0700. It adds the agent to the database, `trust.json` and `owner.json`, and prints
+the agent's `client_key`. Nothing that waits, no rule and no passkey changes. The queue is
+shared out [among the registered agents](authority-service.md), so each gets a little less.
+Restart `owner-serve` afterwards: a running service refuses the new agent until then.
+Then give the agent its key and every agent the new `trust.json`.
+
+A refused command changes nothing. If it is interrupted, run the same command again to
+finish it. An agent can't be removed. Block it in the app instead.
+
 ## Manual operator configuration
 
 After choosing and protecting the service boundary, an operator supplies the

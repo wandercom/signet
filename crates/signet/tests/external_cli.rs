@@ -778,3 +778,109 @@ async fn polling_a_purchase_or_rule_proposal_says_it_is_not_an_external_approval
         server.abort();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_can_register_another_agent_with_its_own_key() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let endpoint = format!("{origin}/api/agent");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    bootstrap(root, &origin, "localhost");
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let add = |label: &str, key: &str, trust: &str, ok| {
+        let args = [
+            "owner-add-agent",
+            "--database",
+            "service/authority.sqlite",
+            "--trust-config",
+            trust,
+            "--owner-config",
+            "service/owner.json",
+            "--agent-label",
+            label,
+            "--agent-key-file",
+            key,
+        ];
+        cli(root, &args, &[], ok)
+    };
+    let config = "service/trust.json";
+    let read = |name: &str| fs::read(root.join("service").join(name)).unwrap();
+    let files = || {
+        let mut names: Vec<_> = [root.to_owned(), root.join("service")]
+            .iter()
+            .flat_map(|dir| fs::read_dir(dir).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.starts_with("authority.sqlite-"))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = (read("trust.json"), read("owner.json"));
+
+    // A refusal changes no file and leaves none behind.
+    fs::create_dir(root.join("open")).unwrap();
+    fs::set_permissions(root.join("open"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut other: Value = serde_json::from_slice(&before.0).unwrap();
+    other["authority_id"] = json!("another service");
+    fs::write(root.join("other.json"), other.to_string()).unwrap();
+    let listed = files();
+    for (label, key, trust) in [
+        ("Local agent", "second.seed", config), // another agent has this name
+        ("", "second.seed", config),
+        ("Second", "service/agent.seed", config), // the first agent's own key
+        ("Second", "open/second.seed", config),
+        ("Second", "second.seed", "other.json"),
+        ("Second", "second.seed", "missing.json"),
+    ] {
+        add(label, key, trust, false);
+        assert_eq!((read("trust.json"), read("owner.json")), before);
+        assert_eq!(files(), listed, "{label} {key} {trust}");
+    }
+    assert!(!root.join("open/second.seed").exists());
+
+    let added = add("Second", "second.seed", config, true);
+    let mode = |name: &str| fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode("second.seed"), mode(config)), (0o600, 0o600));
+    let after = (read("trust.json"), read("owner.json"));
+    let trust: signet::authority::AuthorityConfig = serde_json::from_slice(&after.0).unwrap();
+    let owner: OwnerConfig = serde_json::from_slice(&after.1).unwrap();
+    assert_eq!(trust.agent_keys.len(), 2);
+    let second = added["client_key"].as_str().unwrap();
+    assert_eq!(trust.agent_keys[1], second);
+    assert_eq!(owner.agent_labels[second], "Second");
+    // A run that stopped before it replaced the files is finished by the next one.
+    fs::write(root.join(config), &before.0).unwrap();
+    assert_eq!(add("Second", "second.seed", config, true), added);
+    assert_eq!((read("trust.json"), read("owner.json")), after);
+
+    let database = root.join("service/authority.sqlite");
+    assert!(Authority::open(&database, serde_json::from_slice(&before.0).unwrap()).is_err());
+    let service = OwnerService::open(
+        Authority::open(&database, trust.clone()).unwrap(),
+        file_signer::load(&root.join("service/owner.seed")).unwrap(),
+        owner,
+    )
+    .unwrap();
+    let server =
+        tokio::spawn(async move { axum::serve(listener, http::router(service)).await.unwrap() });
+    // The same question from each is a request of its own, which only its agent can poll.
+    let agent = |command: &str, key: &str, rest: &[&str], ok| {
+        let digest = "a".repeat(64);
+        let mut args = vec![command, "--endpoint", &endpoint, "--trust-config", config];
+        args.extend(["--agent-key-file", key, "--issuer", "local-agent"]);
+        args.extend(["--request-digest", digest.as_str()]);
+        args.extend(rest);
+        cli(root, &args, b"Read the notes", ok)
+    };
+    let ask = |key| agent("agent-propose-external", key, &["--document", "-"], true);
+    let (one, two) = (ask("service/agent.seed"), ask("second.seed"));
+    assert_eq!(one["client_key"], json!(trust.agent_keys[0]));
+    assert_eq!(two["client_key"], json!(second));
+    assert_ne!(one["proposal_id"], two["proposal_id"]);
+    let id = two["proposal_id"].as_str().unwrap();
+    let poll = |key, ok| agent("agent-approval-status", key, &["--proposal-id", id], ok);
+    assert_eq!(poll("second.seed", true)["state"], "pending");
+    poll("service/agent.seed", false);
+    server.abort();
+}

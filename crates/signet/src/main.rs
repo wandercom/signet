@@ -341,6 +341,7 @@ fn is_external_name(arg: &[u8]) -> bool {
             | b"agent-propose-external"
             | b"agent-approval-status"
             | b"owner-bootstrap"
+            | b"owner-add-agent"
     )
 }
 

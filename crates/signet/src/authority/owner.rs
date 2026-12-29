@@ -378,6 +378,50 @@ fn rule_for_review(tx: &Transaction<'_>, rule: &Rule) -> Result<Option<Value>> {
     Ok(proposals::rule_review(tx, rule, &documents).ok())
 }
 
+/// Operator only: pin one more agent, under the owner's name for it, to an existing owner
+/// database. The same agent under the same name changes nothing. `prepare` gets the new
+/// configurations before anything is saved, and an error from it saves nothing. A service
+/// that is running keeps its old configuration, and refuses the new agent, until it restarts.
+pub fn add_agent(
+    database: &Path,
+    client_key: &str,
+    label: &str,
+    prepare: impl FnOnce(&AuthorityConfig, &OwnerConfig) -> Result<()>,
+) -> Result<()> {
+    check_parent(database)?;
+    let mut connection = connect(database)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let pinned = |table: &str| -> Result<String> {
+        let sql = format!("SELECT value FROM {table} WHERE key='config'");
+        Ok(tx.query_row(&sql, [], |r| r.get(0))?)
+    };
+    let mut trust: AuthorityConfig = serde_json::from_str(&pinned("meta")?)?;
+    let mut config: OwnerConfig = serde_json::from_str(&pinned("owner_meta")?)?;
+    if !valid_label(label) {
+        return reject("invalid agent name");
+    }
+    if config.agent_labels.get(client_key).map(String::as_str) != Some(label) {
+        if config.agent_labels.values().any(|name| name == label) {
+            return reject("another agent has this name");
+        }
+        trust.agent_keys.push(client_key.into());
+        trust.validate()?;
+        config.agent_labels.insert(client_key.into(), label.into());
+        for (table, value) in [
+            ("meta", serde_json::to_string(&trust)?),
+            ("owner_meta", serde_json::to_string(&config)?),
+        ] {
+            let sql = format!("UPDATE {table} SET value=?1 WHERE key='config'");
+            tx.execute(&sql, [value])?;
+        }
+        let added = json!({"client_key":client_key,"agent_label":label});
+        audit(&tx, "agent_added", &added, now())?;
+    }
+    prepare(&trust, &config)?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl OwnerService {
     /// Operator-only construction. Config and signer public key are pinned to the protected store.
     pub fn open(
