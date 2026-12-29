@@ -792,7 +792,15 @@ fn owner_approves_and_declines_external_requests_with_a_software_passkey() {
         "the enrolled, verified passkey declines: {}",
         reply.body
     );
-    let status = agent.status(&ledger, &ledger_id);
+    // The owner can undo a decline for a moment. Until then the agent hears nothing new.
+    let mut status = agent.status(&ledger, &ledger_id);
+    assert_eq!(status["state"], json!("pending"));
+    let patience = Instant::now() + Duration::from_secs(45);
+    while status["state"] == json!("pending") && Instant::now() < patience {
+        assert!(has_no_decision(&status));
+        std::thread::sleep(Duration::from_secs(1));
+        status = agent.status(&ledger, &ledger_id);
+    }
     assert_eq!(status["state"], json!("rejected"));
     assert!(
         has_no_decision(&status),

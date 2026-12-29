@@ -59,7 +59,11 @@ and review, owner session, credential epoch, revision and expiry. After verifica
   idempotency and reconciliation contract.
 - An external approval gives the requesting agent a signed decision for another
   system. Signet issues no grant, changes no rule and performs no external action.
-- A decline marks only that proposal rejected, after fresh verification.
+- A decline ends only the requests that it names, after fresh verification. Nothing
+  can approve them any more, and for 30 seconds the owner can undo it.
+
+No verified approval means no. A request that nobody answers expires, and every
+control below that takes something away leaves it that way.
 
 ### Reviewing an external request
 
@@ -78,6 +82,44 @@ The issuer decides what the request digest means. Signet binds the document
 hash and the digest separately. It cannot tell whether the description matches
 the requested effect. See [external decisions](authority-service.md#external-decisions)
 for verification and replay handling.
+
+### When there are too many requests
+
+One passkey check can decline many requests: pick them in the list, or choose
+**Decline all**. That covers the requests that the page had counted, never one that
+arrived later. Requests hidden by a mute are left out and stay hidden. If a request
+came back to the list since the page loaded, because of an undo or because a mute
+ended, nothing is declined and the page loads the new list.
+
+For 30 seconds after any decline, **Undo** puts the requests back in the list. It
+needs no passkey, because it only makes them wait again until the time at which
+they would have expired anyway. Until those 30 seconds are over, the agent sees
+the request as still pending, so an undo never takes back an answer that it has. The
+declined requests keep counting toward the agent's limit for those 30 seconds.
+
+The **Agents** view shows each registered agent with what it has waiting:
+
+| Control | What it does | Needs a passkey |
+| --- | --- | --- |
+| **Stop new requests** | Refuses every new request, from every agent. What already waits stays. Standing rules keep working. | No |
+| **Accept requests again** | Ends the stop. | Yes |
+| **Mute** | Hides one agent's requests from the list for an hour or a day, and closes one that is open. They still count for that agent, and expire as usual. | No |
+| **Show again** | Ends the mute early. | Yes |
+| **Block** | Refuses every message from one agent, also where a standing rule would allow the action. Declines what it has waiting, without an undo. A purchase grant that it already has can't be reserved. | No |
+| **Unblock** | Lets the agent ask again. What was declined stays declined. | Yes |
+
+Controls that only take something away act at once in a signed-in session, so they
+work while a flood is under way. Controls that give something back need a verified
+passkey. All of them are kept in the audit record and survive a restart.
+
+An agent here is the holder of one registered key. Two programs that share a key are
+one agent, and blocking it blocks both. A block doesn't recall a signed external
+approval that the agent already collected. That one ends at its own expiry, at most
+two minutes after it was signed. Work that the executor already reserved can still
+be completed and reconciled.
+
+Native rings have no request inbox yet, so these controls exist only in the
+SQLite service.
 
 ## Authentication and isolated signing
 

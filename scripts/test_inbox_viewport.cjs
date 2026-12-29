@@ -57,6 +57,30 @@ async function drive() {
     page().querySelector('.refresh').click();
     await until(() => title()?.textContent === 'Request 120' && page().activeElement !== page().body, at('the refresh ends'));
     check(page().activeElement === page().querySelector('.refresh'), at('Refresh keeps the focus'));
+
+    // Picking a request doesn't open it, and the button to decline the picked ones shows.
+    const fits = () => page().documentElement.scrollWidth <= frame.contentWindow.innerWidth;
+    const pick = page().querySelector('[data-pick="p0"]'), decline = page().getElementById('reject-picked');
+    pick.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+    const {left, top, width: wide, height: high} = pick.getBoundingClientRect();
+    check(page().elementFromPoint(left + wide / 2, top + high / 2) === pick, at('nothing covers the checkbox'));
+    check(!decline.offsetHeight, at('nothing is picked yet'));
+    pick.click();
+    check(decline.offsetHeight > 0 && decline.textContent === 'Decline 1 picked', at('the picked request counts'));
+    check(title().textContent === 'Request 120', at('picking opens nothing'));
+    check(fits(), at('the inbox fits the width'));
+    page().querySelector('.nav [data-view="agents"]').click();
+    page().querySelector('[data-action="block-review"]').click();
+    for (const action of ['stop', 'mute', 'block', 'resume', 'undo']) {
+      const button = page().querySelector(`[data-action="${action}"]`);
+      check(Boolean(button?.offsetHeight) === !['resume', 'undo'].includes(action), at(`the ${action} button`));
+    }
+    check(fits(), at('the agents fit the width'));
+    // Another device's font can be wider.
+    const wider = page().createElement('style');
+    wider.textContent = '.tile button { letter-spacing: .1em; }';
+    page().head.append(wider);
+    check(fits(), at('the agents fit the width in a wider font'));
     results.push(name);
   }
 
@@ -105,7 +129,9 @@ const server = http.createServer(async (request, response) => {
     response.statusCode = 502;
     response.end();
   } else if (request.url === '/api/dashboard') {
-    json(response, {waiting: COUNT, requests, rules: [], passkeys: [], policy_revision: 1, next: null});
+    json(response, {waiting: COUNT, requests, rules: [], passkeys: [], policy_revision: 1, next: null,
+      newest: COUNT, stopped: false, undo: [], agents: [{client_key: 'f'.repeat(64), agent_label: 'An agent',
+        waiting: COUNT, newest: COUNT, blocked: false, muted_until: null}]});
   } else if (request.url === '/api/request') {
     const found = requests.find(p => p.proposal_id === JSON.parse(text).proposal_id);
     // Slow enough that the loading state is painted.

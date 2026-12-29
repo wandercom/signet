@@ -142,6 +142,20 @@ impl Fixture {
             },
         )
     }
+    fn executor_message(&self, command: Command) -> SignedMessage {
+        sign(
+            &self.executor,
+            CLIENT_DOMAIN,
+            &Request {
+                authority_id: self.service.authority.config.authority_id.clone(),
+                client_key: public(&self.executor),
+                nonce: id(),
+                issued_at: now(),
+                expires_at: now() + 120,
+                command,
+            },
+        )
+    }
     fn call(&mut self, command: Command) -> Value {
         let signed = self.agent_message(command);
         self.service.agent_request(&signed).unwrap()
@@ -200,6 +214,7 @@ impl Fixture {
         (self.propose(ApprovedAction::Purchase { quote }, docs), p)
     }
 }
+mod controls;
 fn authenticator() -> Authenticator {
     WebauthnAuthenticator::new(SoftPasskey::new(true))
 }
@@ -243,21 +258,10 @@ fn purchase_approval_creates_one_grant_without_execution_or_rule_changes() {
     assert_eq!(result["executed"], false);
     let status = f.call(Command::ApprovalStatus { proposal_id: id });
     let grant_id = status["grant_id"].as_str().unwrap();
-    let signed = sign(
-        &f.executor,
-        CLIENT_DOMAIN,
-        &Request {
-            authority_id: f.service.authority.config.authority_id.clone(),
-            client_key: public(&f.executor),
-            nonce: super::super::id(),
-            issued_at: now(),
-            expires_at: now() + 120,
-            command: Command::ConsumePurchase {
-                grant_id: grant_id.into(),
-                purchase: p,
-            },
-        },
-    );
+    let signed = f.executor_message(Command::ConsumePurchase {
+        grant_id: grant_id.into(),
+        purchase: p,
+    });
     assert_eq!(
         f.service.agent_request(&signed).unwrap()["state"],
         "reserved"
@@ -687,21 +691,10 @@ fn removing_a_passkey_invalidates_unspent_purchase_authority() {
             credential_id: first,
         },
     );
-    let message = sign(
-        &f.executor,
-        CLIENT_DOMAIN,
-        &Request {
-            authority_id: f.service.authority.config.authority_id.clone(),
-            client_key: public(&f.executor),
-            nonce: id(),
-            issued_at: now(),
-            expires_at: now() + 120,
-            command: Command::ConsumePurchase {
-                grant_id: grant,
-                purchase,
-            },
-        },
-    );
+    let message = f.executor_message(Command::ConsumePurchase {
+        grant_id: grant,
+        purchase,
+    });
     assert!(f.service.agent_request(&message).is_err());
 }
 #[cfg(unix)]
@@ -894,6 +887,7 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
     for (path, body, field) in [
         ("/api/requests", json!({"before":1}), "requests"),
         ("/api/request", open.clone(), "review"),
+        ("/api/control", json!({"control":"stop_requests"}), "state"),
     ] {
         let (status, _, reply) = http_request(&app, "POST", path, &h, body.clone()).await;
         assert_eq!(status, 200);
@@ -905,6 +899,19 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
             assert!(reply[field].is_null());
         }
     }
+    // Nothing that gives an agent something back goes without a passkey.
+    let client_key = proposal["client_key"].clone();
+    for given_back in [
+        json!({"control":"resume_requests"}),
+        json!({"control":"unmute_agent","client_key":client_key}),
+        json!({"control":"unblock_agent","client_key":client_key}),
+        json!({"control":"approve","proposal_id":proposal["proposal_id"]}),
+    ] {
+        let (status, _, _) = http_request(&app, "POST", "/api/control", &h, given_back).await;
+        assert!(status.is_client_error());
+    }
+    let (_, _, dashboard) = http_request(&app, "POST", "/api/dashboard", &h, json!({})).await;
+    assert_eq!(dashboard["stopped"], true);
     // A visitor who isn't signed in can't learn whether a request waits.
     let (_, headers, visitor) = http_request(&app, "GET", "/api/session", &[], json!(null)).await;
     let visitor_cookie = headers["set-cookie"].to_str().unwrap();
@@ -1141,6 +1148,15 @@ fn external_assertions_require_uv_for_both_decisions_and_expire() {
     f.authenticate(&mut auth, decline);
     let response = f.response(&mut auth, &pending);
     assert!(f.finish(&pending, &response).is_err());
+    assert_eq!(
+        f.call(status.clone())["state"],
+        "pending",
+        "it can be undone"
+    );
+    let connection = &f.service.authority.connection;
+    connection
+        .execute("UPDATE queue_declines SET undo_until=0", [])
+        .unwrap();
     let outcome = f.call(status);
     assert_eq!(outcome["state"], "rejected");
     assert!(outcome.get("approval").is_none());

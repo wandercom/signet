@@ -183,6 +183,18 @@ async fn request(
     }
     response
 }
+async fn control(
+    State(state): State<Shared>,
+    h: HeaderMap,
+    Json(input): Json<OwnerControl>,
+) -> Response {
+    reply((|| {
+        let mut s = service(&state)?;
+        origin(s.as_ref(), &h, true)?;
+        let id = sid(s.as_ref(), &h)?;
+        s.control(&id, csrf(&h)?, &input)
+    })())
+}
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Enroll {
@@ -347,6 +359,7 @@ pub fn router(owner: impl OwnerApi + 'static) -> Router {
         .route("/api/dashboard", post(dashboard))
         .route("/api/requests", post(requests))
         .route("/api/request", post(request))
+        .route("/api/control", post(control))
         .route("/api/enroll/begin", post(enroll))
         .route("/api/enroll/finish", post(register))
         .route("/api/auth/begin", post(begin))

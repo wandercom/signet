@@ -392,6 +392,7 @@ impl NativeOwnerService {
                 intent,
                 revision: current.state.rings.revision(),
                 proposal_digest: None,
+                declines: Vec::new(),
             },
         )?;
         Ok(
