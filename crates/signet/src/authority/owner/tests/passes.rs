@@ -149,6 +149,21 @@ fn a_pass_is_refused_from_the_moment_it_ends() {
     Desk::new().refuses(|step| step.now = START + 3600);
 }
 #[test]
+fn an_ended_pass_is_refused_for_a_step_dated_just_before_its_end() {
+    let desk = Desk::new();
+    let mut step = desk.step();
+    step.now = START + 3599;
+    let shown = present_pass(&desk.signed, &step, &TestSigner(desk.agent.clone())).unwrap();
+    let list = desk.list(START + 3590, &[]);
+    desk.check_shown(&step, &shown, &list, START + 3599)
+        .unwrap();
+    let error = desk
+        .check_shown(&step, &shown, &list, START + 3600)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("has ended"), "{error}");
+}
+#[test]
 fn a_pass_is_refused_before_it_starts() {
     Desk::new().refuses(|step| step.now = START - 1);
 }
@@ -328,14 +343,14 @@ fn a_value_is_never_taken_for_another_kind_of_value() {
 #[test]
 fn a_whole_number_can_be_one_of_the_values() {
     let desk = Desk::with(|pass| {
-        let only = Allowed::OneOf(vec![json!(5), json!(-7), json!(9_007_199_254_740_993_u64)]);
+        let only = Allowed::OneOf(vec![json!(5), json!(-7), json!(9_007_199_254_740_991_u64)]);
         pass.parameters = BTreeMap::from([("value".into(), only)]);
     });
     for (value, good) in [
         (json!(5), true),
         (json!(-7), true),
-        (json!(9_007_199_254_740_993_u64), true),
-        (json!(9_007_199_254_740_992_u64), false),
+        (json!(9_007_199_254_740_991_u64), true),
+        (json!(9_007_199_254_740_990_u64), false),
         (json!(6), false),
         (json!(0), false),
         (json!("5"), false),
@@ -412,7 +427,7 @@ fn the_longest_pass_that_the_owner_can_read_still_works() {
 fn a_pass_that_the_owner_cannot_judge_is_never_asked_about() {
     let desk = Desk::new();
     let owner = public(&desk.owner);
-    let bad: [fn(&mut Pass); 18] = [
+    let bad: [fn(&mut Pass); 21] = [
         |p| p.holder = "00".repeat(32),
         |p| p.holder = "nobody".into(),
         |p| p.holder_name = String::new(),
@@ -443,6 +458,23 @@ fn a_pass_that_the_owner_cannot_judge_is_never_asked_about() {
         |p| {
             let long = json!("x".repeat(8192));
             p.parameters.insert("n".into(), Allowed::OneOf(vec![long]));
+        },
+        // A browser would show the owner 9007199254740992.
+        |p| {
+            let rounded = json!(9_007_199_254_740_993_u64);
+            p.parameters
+                .insert("n".into(), Allowed::OneOf(vec![rounded]));
+        },
+        |p| {
+            let rounded = json!([{"a":-9_007_199_254_740_993_i64}]);
+            p.parameters
+                .insert("n".into(), Allowed::OneOf(vec![rounded]));
+        },
+        // Short to read, and too long once every limit is written out as a policy.
+        |p| {
+            p.parameters = (0..500)
+                .map(|n| (n.to_string(), Allowed::UpTo(1)))
+                .collect();
         },
     ];
     for (n, change) in bad.iter().enumerate() {
@@ -561,7 +593,11 @@ fn the_owner_reads_a_pass_approves_it_and_takes_it_back() {
     let page = f.page();
     assert_eq!(page["passes"][0]["proposal_id"], id);
     assert_eq!(page["passes"][0]["agent_label"], "Personal agent");
-    assert_eq!(page["passes"][0]["review"]["checker"], "other-machine");
+    let review = &page["passes"][0]["review"];
+    assert_eq!(review["checker"], "other-machine");
+    assert_eq!(review["holder"], asked.holder);
+    assert_eq!(review["uses"], 1);
+    assert_eq!(review["limits"], r#"{"place":{"one_of":["staging"]}}"#);
     let take_back = OwnerControl::WithdrawPass {
         proposal_id: id.clone(),
     };
@@ -639,6 +675,118 @@ fn blocking_an_agent_takes_back_what_it_asked_for_and_what_it_carries() {
         .unwrap();
     ids.push(carried);
     assert_eq!(f.withdrawn().passes, ids.into_iter().collect());
+}
+#[test]
+fn blocking_an_agent_declines_what_others_asked_for_it_to_carry() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    f.authenticate(&mut auth, OwnerIntent::Login);
+    let mine = public(&f.agent);
+    let (first, second) = (f.pass(), f.pass());
+    let approved = f.ask_pass(first);
+    f.yes(&mut auth, &approved);
+    let waiting = f.ask_pass(Pass { uses: 2, ..second });
+    // The other agent asked for both, and this one would carry them.
+    let connection = &f.service.authority.connection;
+    let other = public(&key());
+    connection
+        .execute("UPDATE owner_proposals SET client=?1", [&other])
+        .unwrap();
+    f.change(OwnerControl::BlockAgent {
+        client_key: mine.clone(),
+    })
+    .unwrap();
+    let connection = &mut f.service.authority.connection;
+    for id in [&approved, &waiting] {
+        let state: String = connection
+            .query_row("SELECT state FROM owner_proposals WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "rejected");
+    }
+    // Nor is one signed that comes back later, or asked for now.
+    let tx = connection.transaction().unwrap();
+    let pass = Pass {
+        holder: mine,
+        ..Desk::new().pass
+    };
+    let signed = pass::mint(&TestSigner(key()), &approved, &pass).unwrap();
+    let error = pass::issued(&tx, &approved, &other, &pass, &signed, START).unwrap_err();
+    assert!(error.to_string().contains("blocked"), "{error}");
+}
+#[test]
+fn a_pass_for_a_blocked_agent_is_never_asked_about() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    let mut pass = f.pass();
+    pass.holder = public(&key());
+    f.service
+        .authority
+        .connection
+        .execute(
+            "INSERT INTO queue_agents(client,blocked) VALUES (?1,1)",
+            [&pass.holder],
+        )
+        .unwrap();
+    let message = f.agent_message(Command::ProposeApproval {
+        valid_for: None,
+        action: ApprovedAction::Pass { pass },
+        documents: BTreeMap::new(),
+    });
+    let error = f.service.agent_request(&message).unwrap_err().to_string();
+    assert!(error.contains("blocked"), "{error}");
+}
+#[test]
+fn a_yes_that_waited_while_the_room_filled_up_is_not_signed_yet() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    let pass = f.pass();
+    let id = f.ask_pass(pass);
+    f.yes(&mut auth, &id);
+    let connection = &f.service.authority.connection;
+    connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for n in 0..500 {
+        connection
+            .execute(
+                "INSERT INTO passes VALUES (?1,'agent','agent',?2,0)",
+                params![n.to_string(), now() + 600],
+            )
+            .unwrap();
+    }
+    let ask = Command::ApprovalStatus {
+        proposal_id: id.clone(),
+    };
+    let message = f.agent_message(ask);
+    let error = f.service.agent_request(&message).unwrap_err().to_string();
+    assert!(error.contains("too many passes"), "{error}");
+    f.service
+        .authority
+        .connection
+        .execute("DELETE FROM passes WHERE id='0'", [])
+        .unwrap();
+    assert_eq!(f.state(&id)["state"], "approved", "the yes was still there");
+}
+#[test]
+fn an_ended_pass_is_not_handed_out_again() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    let pass = f.pass();
+    let id = f.ask_pass(pass);
+    f.yes(&mut auth, &id);
+    assert_eq!(f.state(&id)["state"], "approved");
+    f.service
+        .authority
+        .connection
+        .execute("UPDATE passes SET ends=?1", [now()])
+        .unwrap();
+    let state = f.state(&id);
+    assert_eq!(state["state"], "expired");
+    assert!(state.get("pass").is_none());
 }
 #[test]
 fn a_changed_rule_leaves_a_waiting_pass_alone() {

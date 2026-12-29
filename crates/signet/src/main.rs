@@ -345,6 +345,7 @@ fn is_external_name(arg: &[u8]) -> bool {
             | b"pass-present"
             | b"pass-check"
             | b"withdrawn-passes"
+            | b"agent-key"
             | b"owner-bootstrap"
             | b"owner-add-agent"
     )

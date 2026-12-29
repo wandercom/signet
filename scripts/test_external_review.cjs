@@ -37,6 +37,11 @@ assert.ok(pass.includes('One of &quot;publish &lt;notes&gt;&quot;, &quot;any&quo
 assert.ok(pass.includes('A whole number from 1 to 3') && pass.includes('2 times'));
 assert.doesNotMatch(pass, /<(b|i|box|the|works|use|notes|me)>/);
 assert.ok(passCard({parameters: {}}).includes('Nothing else'));
+// Two passes that an agent carries can differ in their limits or their key alone.
+const carried = limits => vm.runInContext(`data.passes=[${JSON.stringify({proposal_id: 'one', agent_label: 'My agent', ends: 1, review: {
+  kind: 'pass', title: 'A pass', action: 'tool.use', checker: 'build', holder: 'e'.repeat(64), holder_name: 'Codex', uses: 2, limits}})}];passesOut()`, context);
+assert.ok(carried('{"na<me>":"any"}').includes('Only with {&quot;na&lt;me&gt;&quot;:&quot;any&quot;}') && carried('{}').includes('Nothing else goes with it'));
+assert.ok(carried('{}').includes('eeeeeeee…eeee') && carried('{}').includes('2 times') && carried('x'.repeat(201)).includes('x…'));
 assert.ok(passCard({parameters: {command: {one_of: ['any']}}}).includes('Only &quot;any&quot;'));
 
 // The first enrollment points at the existing backup form. No additional

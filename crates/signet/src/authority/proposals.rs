@@ -116,6 +116,7 @@ pub(crate) fn review(
                 return reject("a pass has no separate documents");
             }
             pass::validate(pass, &config.owner_key, now)?;
+            queue::not_blocked(tx, &pass.holder)?;
             pass::has_room(tx, now)?;
             Ok(pass::review(pass))
         }
@@ -402,6 +403,8 @@ pub(crate) fn status(
             result["expires_at"] = json!(ends);
             if withdrawn {
                 result["state"] = json!("withdrawn");
+            } else if ends <= now {
+                result["state"] = json!("expired");
             } else {
                 result["pass"] = serde_json::from_str(&signed)?;
             }

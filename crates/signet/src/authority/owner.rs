@@ -546,7 +546,7 @@ impl OwnerService {
             let action = serde_json::from_str(&action)?;
             if let ApprovedAction::Pass { pass } = &action {
                 let signed = pass::mint(&*self.signer, proposal_id, pass)?;
-                pass::issued(&tx, proposal_id, client, pass, &signed)?;
+                pass::issued(&tx, proposal_id, client, pass, &signed, time)?;
                 tx.execute(
                     "UPDATE owner_proposals SET state='approved' WHERE id=?1",
                     [proposal_id],

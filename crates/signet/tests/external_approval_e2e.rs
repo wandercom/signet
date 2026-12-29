@@ -1058,7 +1058,23 @@ fn a_pass_works_on_a_machine_that_cannot_reach_the_service_until_it_is_taken_bac
             .as_secs()
     };
 
-    let asked = json!({"holder": trust["agent_keys"][0], "holder_name": "Courier",
+    // The agent that carries it has a key that Signet never saw.
+    let own_key = |dir: &Path, name: &str| {
+        let mut run = signet(dir);
+        run.args(["agent-key", "--agent-key-file", name]);
+        run.output().expect("run agent-key")
+    };
+    let holder = succeeded(&own_key(&agent, "courier.seed"))["client_key"].clone();
+    let known = own_key(&agent, "agent.seed");
+    assert_eq!(succeeded(&known)["client_key"], trust["agent_keys"][0]);
+    assert_ne!(holder, trust["agent_keys"][0]);
+    let open = root.join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_refused(&own_key(&open, "new.seed"), "a key where others can read");
+    assert!(!open.join("new.seed").exists());
+
+    let asked = json!({"holder": holder, "holder_name": "Courier",
         "checker": "dock-machine", "purpose": "Release pallets overnight",
         "action": "pallet.release",
         "parameters": {"dock": {"one_of": ["dock 3", "dock 4"]}, "pallets": {"up_to": 2},
@@ -1117,7 +1133,7 @@ fn a_pass_works_on_a_machine_that_cannot_reach_the_service_until_it_is_taken_bac
             "--request",
             "@step.json",
             "--agent-key-file",
-            "agent.seed",
+            "courier.seed",
         ]);
         let shown = succeeded(&run.output().expect("run pass-present"));
         let mut run = signet(&machine);
@@ -1149,6 +1165,21 @@ fn a_pass_works_on_a_machine_that_cannot_reach_the_service_until_it_is_taken_bac
         wide[name] = value;
         assert_refused(&step(1, wide), name);
     }
+    // Someone carries the newer list over. The machine can tell that it is the owner's.
+    save(&machine, "carried.json", &newer);
+    let carried = || {
+        let mut run = signet(&machine);
+        run.args(["withdrawn-passes", "--trust-config", "trust.json"])
+            .args(["--list", "@carried.json"]);
+        run.output().expect("run withdrawn-passes")
+    };
+    let known = succeeded(&carried());
+    assert_eq!(known["withdrawn"], newer);
+    assert!(known["issued_at"].as_u64().is_some());
+    let mut forged = newer.clone();
+    forged["signature"] = json!(flip_hex_digit(newer["signature"].as_str().unwrap()));
+    save(&machine, "carried.json", &forged);
+    assert_refused(&carried(), "a list that the owner didn't sign");
     save(&machine, "withdrawn.json", &newer);
     assert_refused(&step(1, good.clone()), "a pass that the owner took back");
     fs::remove_file(machine.join("withdrawn.json")).expect("lose the list");

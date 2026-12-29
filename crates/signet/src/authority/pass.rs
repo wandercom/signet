@@ -20,6 +20,8 @@ const CLOCKS: i64 = 30;
 const LARGEST: u64 = 9_007_199_254_740_991;
 /// What the owner can still read in one sitting.
 const LONGEST_TEXT: usize = 8192;
+/// What the signed policy may take, so that a pass still fits in one message.
+const LONGEST_POLICY: usize = 48 * 1024;
 /// Passes that have not ended. The list of those taken back has to fit in one message.
 const MOST: u64 = 500;
 
@@ -80,6 +82,19 @@ fn visible(json: &str) -> bool {
                 | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
     })
 }
+/// Whether the owner's page shows this number as it is. A browser rounds a longer one.
+fn shown_exactly(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => {
+            !(n.is_i64() || n.is_u64())
+                || n.as_i64()
+                    .is_some_and(|whole| whole.unsigned_abs() <= LARGEST)
+        }
+        Value::Array(values) => values.iter().all(shown_exactly),
+        Value::Object(fields) => fields.values().all(shown_exactly),
+        _ => true,
+    }
+}
 pub(super) fn validate(pass: &Pass, owner_key: &str, now: i64) -> Result<()> {
     key(&pass.holder)?;
     if pass.holder == owner_key {
@@ -117,11 +132,19 @@ pub(super) fn validate(pass: &Pass, owner_key: &str, now: i64) -> Result<()> {
     {
         return reject("a pass has to end after it starts, and within 30 days");
     }
+    if !pass.parameters.values().all(|allowed| match allowed {
+        Allowed::OneOf(values) => values.iter().all(shown_exactly),
+        _ => true,
+    }) {
+        return reject("this pass has a number that the owner's page would round");
+    }
     let json = serde_json::to_string(pass)?;
     if !visible(&json) {
         return reject("this pass has a character that the owner can't see");
     }
-    if json.len() > LONGEST_TEXT {
+    // Many small limits, or text that a policy spells out, make a long policy.
+    let signed = serde_json::to_string(&policy(&"0".repeat(64), pass))?;
+    if json.len() > LONGEST_TEXT || signed.len() > LONGEST_POLICY {
         return reject("this pass is too long to read");
     }
     Ok(())
@@ -361,6 +384,8 @@ pub fn check_pass(
         },
     );
     match result.error.as_deref() {
+        // The step's own time can be a little behind, and the end is by the checker's clock.
+        None if result.allow && ends(&signed.token)? <= by.now => reject("this pass has ended"),
         None if result.allow => Ok(()),
         None => reject("the pass doesn't allow this"),
         Some("invalid presentation signature" | "PoP binding requires presentation signature") => {
@@ -368,6 +393,15 @@ pub fn check_pass(
         }
         Some(_) => reject("the owner didn't sign this pass"),
     }
+}
+/// The end that the owner signed.
+fn ends(token: &Token) -> Result<i64> {
+    token
+        .expires
+        .as_deref()
+        .and_then(|end| chrono::DateTime::parse_from_rfc3339(end).ok())
+        .map(|end| end.timestamp())
+        .ok_or(AuthorityError::Rejected("the pass has no end"))
 }
 /// Checks that the list is the owner's own. How old it may be is the checker's choice.
 pub fn verify_withdrawn(
@@ -386,13 +420,18 @@ pub fn verify_withdrawn(
     Ok(list)
 }
 
+/// Records a pass that the agent is about to get. Several can wait for their agent, so what
+/// held when they were asked for has to hold again now.
 pub(super) fn issued(
     tx: &Transaction<'_>,
     id: &str,
     client: &str,
     pass: &Pass,
     signed: &SignedPass,
+    now: i64,
 ) -> Result<()> {
+    queue::not_blocked(tx, &pass.holder)?;
+    has_room(tx, now)?;
     tx.execute(
         "INSERT INTO external_approvals(proposal_id,signed) VALUES (?1,?2)",
         params![id, serde_json::to_string(signed)?],
@@ -449,7 +488,8 @@ pub(super) fn withdrawn(
 /// The passes that agents carry now, the first to end first.
 pub(super) fn out(conn: &Connection, now: i64) -> Result<Vec<Value>> {
     conn.prepare(&format!(
-        "SELECT p.id,p.client,p.ends,{} FROM passes p
+        "SELECT p.id,p.client,p.ends,{},substr(json_extract(review,'$.parameters'),1,201)
+         FROM passes p
          JOIN owner_proposals USING (id) WHERE withdrawn=0 AND ends>?1 ORDER BY ends",
         inbox::SUMMARY
     ))?
@@ -459,11 +499,14 @@ pub(super) fn out(conn: &Connection, now: i64) -> Result<Vec<Value>> {
             r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
         ))
     })?
     .map(|row| {
-        let (id, client, ends, review) = row?;
-        let review = inbox::summary_review(serde_json::from_str(&review)?);
+        let (id, client, ends, review, limits) = row?;
+        let mut review = inbox::summary_review(serde_json::from_str(&review)?);
+        // Two passes for the same agent can differ in nothing but these.
+        review["limits"] = json!(limits);
         Ok(json!({"proposal_id":id,"client_key":client,"ends":ends,"review":review}))
     })
     .collect()
