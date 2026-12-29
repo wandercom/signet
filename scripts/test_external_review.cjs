@@ -45,11 +45,11 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     expires_at: 4000000000, review: {kind: 'external', title: 'Approve?', request_digest: digest}}));
   const textOf = id => `The whole <text> of ${id}.`;
   const shownText = id => `The whole &lt;text&gt; of ${id}.`;
-  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, uncollected, refusals, waits, list, time, typed;
+  let waiting, revision, asked, hold, holds, failing, signedIn, stored, tabs, answered, native, agents, stopped, undo, remembered, uncollected, refusals, waits, rules, delay, list, time, typed;
 
   const open = async (count, before) => {
     waiting = queue(count); revision = 1; asked = []; hold = null; holds = '/api/request'; failing = null; signedIn = true;
-    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; uncollected = {requests: [], more: false}; refusals = []; waits = {others: 86400, topics: []}; list = '1.0'; typed = {}; time = Math.floor(Date.now() / 1000);
+    stored = new Map(); tabs = []; native = stopped = false; undo = []; remembered = {requests: [], more: false}; uncollected = {requests: [], more: false}; refusals = []; waits = {others: 86400, topics: []}; rules = []; delay = {seconds: 172800, next: null}; list = '1.0'; typed = {}; time = Math.floor(Date.now() / 1000);
     agents = [{client_key: 'f'.repeat(64), agent_label: 'An <agent>', blocked: false, muted_until: null}];
     before?.();
     return openTab();
@@ -94,7 +94,7 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
       '/api/session': () => ({authenticated: signedIn, enrolled: true, csrf: 'c'}),
       '/api/dashboard': () => native ? {native_rings: true, policy_revision: revision, catalog: {rings: {}, rules: {}, assets: {}}, assignments: [],
         agents: Object.fromEntries(agents.map(a => [a.client_key, a.agent_label])), requests: [], rules: [], passkeys: []}
-        : ({waiting: listed().length, requests: summaries(listed()), rules: [], list, time,
+        : ({waiting: listed().length, requests: summaries(listed()), rules, rule_delay: delay, list, time,
         passkeys: [{id: 'key1', label: 'My key'}, {id: 'key2', label: 'My other key'}],
         newest: waiting[0]?.filed ?? null, stopped, undo, remembered, uncollected, refusals, waits, groups: groups(),
         agents: agents.map(a => ({waiting: waiting.length, newest: waiting[0]?.filed ?? null, ...a})),
@@ -1017,6 +1017,89 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
   assert.deepEqual(waitForms(), [{id: 'others', topic: '', label: 'Everything else, from any agent', times: chosen(times, 259200)},
     {id: '0', topic: 'external:de&lt;ploys', label: '“External action for de&lt;ploys”, from any agent', times: [' As long as everything else (3 days)', ...half]},
     {id: '1', topic: 'purchase', label: '“One-time purchase”, from any agent', times: [' As long as everything else (3 days)', ...chosen(times, 600)]}]);
+  // What a changed rule adds waits, so each such rule says until when, and has a way back.
+  const limit = total => ({kind: 'spend_limit', merchant: 'a <shop>', currency: 'USD', total_minor: total, requirements: 'Any'});
+  const starts = time + 172800, start = new Date(starts * 1000).toLocaleString();
+  page = await open(1, () => {
+    rules = [{id: 'plain', version: 1, rule: {}, review: limit('100'), change: null},
+      {id: 'more', version: 2, rule: {}, review: limit('9000'), change: {from: starts, new: false, before: limit('5000')}},
+      {id: 'lost', version: 2, rule: {}, review: limit('9100'), change: {from: starts, new: false, before: null}},
+      {id: 'new', version: 1, rule: {}, review: limit('700'), change: {from: starts, new: true, before: null}},
+      {id: 'gone', version: 3, rule: null, review: null, change: {from: starts, new: false, before: {kind: 'require_confirmation', category: '<toys>'}}},
+      {id: 'gone too', version: 3, rule: null, review: null, change: {from: starts, new: false, before: null}}];
+    waiting[0].review = {kind: 'rule_edit', title: 'More', rule_id: 'more', expected_version: 2, before: limit('1'), after: limit('2'), effect: 'Change it.'};
+  });
+  assert.match(page.html(), /What this takes away counts at once\. What it adds starts 2 days after your yes, and you can stop it until then\./);
+  // The news says when, only where something waits.
+  for (const [from, news] of [[starts, `The rule is changed. What it takes away counts now, and what it adds starts ${start}.`], [null, 'Your exact rule change is now active.']]) {
+    sent(page, 'committed', {allows_more_from: from});
+    await page.press('approve', 'p0');
+    assert.equal(page.nodes.notice.textContent, news);
+  }
+  await rulesView();
+  const tiles = Object.fromEntries(page.html().split('<article class="tile">').slice(1).map(tile => tile.split('</article>')[0]).map(tile => [/version">(.*?) ·/.exec(tile)[1], tile]));
+  assert.doesNotMatch(tiles.plain, /until|put-back|As it was/);
+  for (const [id, says, button] of [['more', 'You changed this rule. What it takes away already counts, and what it adds still needs your yes', 'Put it back'],
+    ['lost', 'You changed this rule. What it takes away already counts, and what it adds still needs your yes', 'Put it back'],
+    ['new', 'This rule is new. What it allows still needs your yes', 'Remove it again'],
+    ['gone', 'You removed this rule. What it kept back still needs your yes', 'Put it back'], ['gone too', 'You removed this rule. What it kept back still needs your yes', 'Put it back']]) {
+    assert.ok(tiles[id].includes(`<strong>${says}, until ${start}.</strong>`), id);
+    assert.match(tiles[id], new RegExp(`data-action="put-back" data-id="${id}"[^>]*>${button}, with passkey<`));
+  }
+  assert.match(tiles.more, /Up to USD 90\.00[^]*<summary>As it was before<[^]*Up to USD 50\.00/);
+  assert.match(tiles.lost, /<summary>As it was before<[^]*The earlier text is unavailable here\./);
+  assert.doesNotMatch(tiles.new + tiles.gone, /As it was before/);
+  assert.match(tiles.gone, /Always ask first\.[^]*&lt;toys&gt; purchases/);
+  assert.match(tiles['gone too'], /A removed rule/);
+  assert.doesNotMatch(page.html(), /<shop>|<toys>|No rule</);
+  sent(page, 'put_back');
+  asked.length = 0;
+  await page.press('put-back', 'more');
+  assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'put_rule_back', rule_id: 'more'});
+  assert.equal(page.nodes.notice.textContent, 'The rule is as it was before the change. Nothing was approved.');
+  // The owner sets how long that is. A shorter time waits too, and the page says so.
+  const delays = () => [...page.html().split('id="delay-time"')[1].split('</select>')[0].matchAll(/<option value="(\d+)" (selected)?>(.*?)</g)].map(m => `${m[1]}${m[2] ? '*' : ''} ${m[3]}`);
+  const offered = ['0 At once', '3600 1 hour', '86400 1 day', '172800 2 days', '604800 7 days', '2592000 30 days'];
+  assert.deepEqual(delays(), chosen(offered, 172800));
+  assert.doesNotMatch(page.html(), /it is still/);
+  for (const [seconds, from, news] of [['0', starts, `Saved. The shorter time starts ${start}.`], ['604800', null, 'Saved. It counts for each change from now on.']]) {
+    typed = {seconds};
+    sent(page, 'rule_delay_set', {from});
+    asked.length = 0;
+    await page.submit('delay-form');
+    assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'set_rule_delay', seconds: Number(seconds)});
+    assert.equal(page.nodes.notice.textContent, news);
+  }
+  delay = {seconds: 172800, next: {seconds: 7200, from: starts}};
+  await page.press('refresh');
+  assert.ok(page.html().includes(`<p>Until ${start}, it is still 2 days.</p>`));
+  assert.deepEqual(delays(), ['0 At once', '3600 1 hour', '7200* 2 hours', ...offered.slice(2)]);
+  // Without a wait, a request says nothing of one. With native rings, there is none to set.
+  for (const none of [{seconds: 0, next: null}, undefined]) {
+    page = await open(1, () => {delay = none; waiting[0].review = {kind: 'rule_add', title: 'New', rule_id: 'n', before: null, after: limit('2'), effect: 'Add it.'};});
+    assert.match(page.html(), /data-action="approve"/);
+    assert.doesNotMatch(page.html(), /What it adds starts/);
+    await rulesView();
+    assert.equal(page.html().includes('<form id="delay-form"'), Boolean(none));
+  }
+  // The preview shows it too, there and back.
+  page = await openTab(true);
+  await page.settle();
+  const held = () => page.state(`data.rules.map(r => r.id + ' ' + r.version + ' ' + (r.rule.total_minor || r.rule.max_total_minor || '') + ' ' + Boolean(r.change)).join()`);
+  await page.press('select', 'limit');
+  await page.press('approve', 'limit');
+  await page.press('select', 'electronics');
+  await page.press('approve', 'electronics');
+  assert.equal(held(), 'amazon-limit 2 8000 true,electronics-confirm 1  true');
+  await rulesView();
+  await page.press('put-back', 'amazon-limit');
+  await page.press('put-back', 'electronics-confirm');
+  assert.equal(held(), 'amazon-limit 3 5000 false');
+  for (const [seconds, now, next] of [['0', 172800, 0], ['604800', 604800, undefined]]) {
+    typed = {seconds};
+    await page.submit('delay-form');
+    assert.deepEqual([page.state('data.rule_delay.seconds'), page.state('data.rule_delay.next?.seconds')], [now, next]);
+  }
   // How long is left reads well for minutes and for weeks.
   page = await open(1);
   for (const [left, says] of [[1, '0:01'], [3599, '59:59'], [3600, '1 hour'], [7199, '1 hour'], [7200, '2 hours'], [86399, '23 hours'], [86400, '1 day'], [86401, '24 hours'], [172799, '47 hours'], [172800, '2 days'], [2592000, '30 days']]) {

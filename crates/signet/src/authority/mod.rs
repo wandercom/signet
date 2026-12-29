@@ -1,5 +1,6 @@
 //! Durable, authenticated authority boundary; deliberately separate from legacy MCP dispatch.
 //! Deploy in a process/account whose database, config and owner signer agents cannot modify.
+mod changes;
 mod external;
 pub use external::{verify_external_approval, ExternalApprovalFacts};
 mod inbox;
@@ -22,7 +23,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, path::Path, time::Duration};
+use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
 fn reject<T>(reason: &'static str) -> Result<T> {
     Err(AuthorityError::Rejected(reason))
@@ -166,6 +167,7 @@ impl Authority {
         proposals::schema(&connection)?;
         queue::schema(&connection)?;
         waits::schema(&connection)?;
+        changes::schema(&connection)?;
         let share = inbox::share(config.agent_keys.len())?;
         Ok(Self {
             connection,
@@ -194,6 +196,7 @@ impl Authority {
         proposals::schema(&connection)?;
         queue::schema(&connection)?;
         waits::schema(&connection)?;
+        changes::schema(&connection)?;
         let share = inbox::share(config.agent_keys.len())?;
         Ok(Self {
             connection,
@@ -462,10 +465,11 @@ fn dispatch(
             )
         }
         Command::Snapshot => {
+            let starts = changes::starts(tx, now)?;
             let mut stmt =
                 tx.prepare("SELECT id,version,body FROM rules WHERE body IS NOT NULL ORDER BY id")?;
             let rules=stmt.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,u64>(1)?,row.get::<_,String>(2)?)))?
-                .map(|row|{let (id,version,body)=row?;Ok(json!({"id":id,"version":version,"rule":serde_json::from_str::<Value>(&body)?}))}).collect::<Result<Vec<_>>>()?;
+                .map(|row|{let (id,version,body)=row?;Ok(json!({"id":id,"version":version,"rule":serde_json::from_str::<Value>(&body)?,"allows_more_from":starts.get(&id)}))}).collect::<Result<Vec<_>>>()?;
             let mut stmt = tx.prepare(
                 "SELECT id,state,detail,body FROM executions WHERE client=?1 OR ?2 ORDER BY id",
             )?;
@@ -476,7 +480,7 @@ fn dispatch(
         }
         Command::PreparePurchase { quote: signed } if !executor => {
             let q = quote(c, signed, &r.client_key, now)?;
-            if let Some(reason) = needs_approval(tx, &q.purchase)? {
+            if let Some(reason) = needs_approval(tx, &q.purchase, now)? {
                 return Ok(
                     json!({"state":"requires_owner_approval","reason":reason,"policy_revision":rev,"executed":false}),
                 );
@@ -674,42 +678,55 @@ fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation) -> Result<()> {
     }
     Ok(())
 }
-fn apply_mutation(tx: &Transaction<'_>, m: &Mutation) -> Result<()> {
-    match m {
-        Mutation::Add { rule_id, rule } => {
-            tx.execute(
-                "INSERT INTO rules VALUES (?1,1,?2)",
-                params![rule_id, serde_json::to_string(rule)?],
-            )?;
+/// Returns when what the change adds starts, if not at once.
+fn apply_mutation(tx: &Transaction<'_>, m: &Mutation, now: i64) -> Result<Option<i64>> {
+    let (id, new) = match m {
+        Mutation::Add { rule_id, rule } | Mutation::Edit { rule_id, rule, .. } => {
+            (rule_id, Some(serde_json::to_string(rule)?))
         }
-        Mutation::Edit { rule_id, rule, .. } => {
-            tx.execute(
-                "UPDATE rules SET version=version+1,body=?1 WHERE id=?2",
-                params![serde_json::to_string(rule)?, rule_id],
-            )?;
-        }
-        Mutation::Remove { rule_id, .. } => {
-            tx.execute(
-                "UPDATE rules SET version=version+1,body=NULL WHERE id=?1",
-                [rule_id],
-            )?;
-        }
+        Mutation::Remove { rule_id, .. } => (rule_id, None),
         Mutation::RevokeGrant { grant_id } => {
             tx.execute("UPDATE grants SET revoked=1 WHERE id=?1", [grant_id])?;
+            return Ok(None);
         }
-    }
-    Ok(())
+    };
+    let old: Option<String> = tx
+        .query_row("SELECT body FROM rules WHERE id=?1", [id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    tx.execute(
+        "INSERT INTO rules VALUES (?1,1,?2)
+         ON CONFLICT(id) DO UPDATE SET version=version+1,body=excluded.body",
+        params![id, new],
+    )?;
+    changes::note(tx, id, old, new.as_deref(), now)
 }
 fn same_reorder(a: &Purchase, b: &Purchase) -> bool {
     let mut a = a.clone();
     a.total_minor = b.total_minor;
     a == *b
 }
-fn needs_approval(tx: &Transaction<'_>, p: &Purchase) -> Result<Option<&'static str>> {
-    let mut stmt = tx.prepare("SELECT body FROM rules WHERE body IS NOT NULL ORDER BY id")?;
-    let rules = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+/// Why the owner has to decide this purchase, or nothing if the rules allow it: those that
+/// count now, and also those from before each change that still waits.
+fn needs_approval(tx: &Transaction<'_>, p: &Purchase, now: i64) -> Result<Option<&'static str>> {
+    let rules = tx
+        .prepare("SELECT body FROM rules WHERE body IS NOT NULL ORDER BY id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let reason = ask_under(tx, rules, p)?;
+    if reason.is_some() {
+        return Ok(reason);
+    }
+    let Some(before) = changes::rules_before(tx, now)? else {
+        return Ok(None);
+    };
+    Ok(ask_under(tx, before, p)?.map(|_| "a rule change that allows this has not started yet"))
+}
+fn ask_under(
+    tx: &Transaction<'_>,
+    rules: Vec<String>,
+    p: &Purchase,
+) -> Result<Option<&'static str>> {
     let mut ceiling: Option<u64> = None;
     let mut reorders = Vec::new();
     for body in rules {
@@ -826,8 +843,25 @@ fn commit_rule_grant(
         return reject("purchase grant cannot mutate rules");
     };
     validate_mutation(tx, &mutation)?;
-    apply_mutation(tx, &mutation)?;
+    let starts = apply_mutation(tx, &mutation, now)?;
     consume(tx, grant_id)?;
+    let rule = match &mutation {
+        Mutation::Add { rule_id, .. }
+        | Mutation::Edit { rule_id, .. }
+        | Mutation::Remove { rule_id, .. } => Some(rule_id.as_str()),
+        Mutation::RevokeGrant { .. } => None,
+    };
+    let new_rev = next_revision(tx, rule, rev, now)?;
+    audit(
+        tx,
+        "rule_commit",
+        &json!({"grant_id":grant_id,"mutation":mutation,"policy_revision":new_rev}),
+        now,
+    )?;
+    Ok(json!({"state":"committed","policy_revision":new_rev,"allows_more_from":starts}))
+}
+/// Counts a change of this rule, or of a grant, which ends every unspent grant.
+fn next_revision(tx: &Transaction<'_>, rule: Option<&str>, rev: u64, now: i64) -> Result<u64> {
     let new_rev = rev
         .checked_add(1)
         .filter(|x| *x <= i64::MAX as u64)
@@ -836,18 +870,6 @@ fn commit_rule_grant(
         "UPDATE meta SET value=?1 WHERE key='revision'",
         [new_rev.to_string()],
     )?;
-    let rule = match &mutation {
-        Mutation::Add { rule_id, .. }
-        | Mutation::Edit { rule_id, .. }
-        | Mutation::Remove { rule_id, .. } => Some(rule_id.as_str()),
-        Mutation::RevokeGrant { .. } => None,
-    };
     waits::keep(tx, rule, rev, new_rev, now)?;
-    audit(
-        tx,
-        "rule_commit",
-        &json!({"grant_id":grant_id,"mutation":mutation,"policy_revision":new_rev}),
-        now,
-    )?;
-    Ok(json!({"state":"committed","policy_revision":new_rev}))
+    Ok(new_rev)
 }

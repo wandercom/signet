@@ -372,7 +372,13 @@ is spent at issuance, so the same approval cannot manufacture replacement grants
 Add requires a never-used rule ID; edit/remove require the exact current version.
 Removed IDs retain tombstones to prevent remove/re-add replay. Content cannot be
 changed at commit. Mutation, grant consumption, revision increment and audit record
-share one transaction. Every mutation invalidates all earlier unspent grants and
+share one transaction. What a mutation adds to the purchases that need no owner starts
+only after the owner's [wait](owner-approval.md#when-a-changed-rule-starts-to-allow-more),
+two days unless they set another. Until then `prepare_purchase` checks a purchase against
+the rules from before the mutation as well, and answers `requires_owner_approval` with
+`a rule change that allows this has not started yet`. The commit and `snapshot` give the
+time as `allows_more_from`, in Unix seconds, or null when nothing waits. Rules that were
+there before an update of the service count in full. Every mutation invalidates all earlier unspent grants and
 signed approvals by advancing the global policy revision. Proposals that still wait for
 the owner move on to the new one, except those about the same rule and those that
 revoke a grant. Revoke-grant is also
