@@ -299,9 +299,13 @@ async fn run(cli: Cli) -> Result<(), DesktopError> {
             let program = std::env::current_exe()
                 .and_then(std::fs::canonicalize)
                 .map_err(|e| DesktopError::Other(format!("cannot locate this program: {e}")))?;
-            // The browser starts the program with no arguments of ours, so a
-            // folder given on this command line has to be carried by a launcher.
-            let custom = cli.dir.as_deref();
+            // The browser may start without the install command's arguments
+            // or environment, so carry an override in the launcher.
+            let custom = cli.dir.as_deref().or_else(|| {
+                let env_override = cfg!(unix)
+                    && std::env::var_os("SIGNET_PASSKEY_DIR").is_some_and(|dir| !dir.is_empty());
+                env_override.then(|| store.dir())
+            });
             let written = browser::install(&folder, &program, &extension_id, custom)?;
             println!("Wrote {}", written.display());
             println!("Host name: {HOST_NAME}");
