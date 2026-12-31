@@ -37,6 +37,8 @@ const chrome =
 
 const children = [];
 const work = mkdtempSync(join(tmpdir(), 'signet-passkey-e2e-'));
+// Even programs launched indirectly by Chrome get a disposable home.
+const env = { HOME: work, TMPDIR: work, PATH: process.env.PATH };
 let failed = false;
 
 function cleanup() {
@@ -69,7 +71,7 @@ function check(condition, what, detail) {
 
 // Start a program and collect its output by line.
 function start(name, command, argv, options = {}) {
-  const child = spawn(command, argv, { stdio: ['pipe', 'pipe', 'pipe'], ...options });
+  const child = spawn(command, argv, { env, stdio: ['pipe', 'pipe', 'pipe'], ...options });
   children.push(child);
   const lines = [];
   const waiters = [];
@@ -110,7 +112,7 @@ function start(name, command, argv, options = {}) {
 }
 
 function run(command, argv) {
-  return execFileSync(command, argv, { encoding: 'utf8' });
+  return execFileSync(command, argv, { env, encoding: 'utf8' });
 }
 
 // A minimal DevTools protocol client.
@@ -147,12 +149,11 @@ class Devtools {
   }
 }
 
-// Run an expression in the page as if the person had just clicked, and wait
-// for the promise it returns.
-async function inPage(devtools, session, expression, timeout = 60000) {
+// Readiness checks and untouched calls must opt out of DevTools' gesture.
+async function inPage(devtools, session, expression, { userGesture = true, timeout = 60000 } = {}) {
   const evaluation = devtools.send(
     'Runtime.evaluate',
-    { expression, awaitPromise: true, returnByValue: true, userGesture: true },
+    { expression, awaitPromise: true, returnByValue: true, userGesture },
     session
   );
   const result = await Promise.race([
@@ -165,6 +166,43 @@ async function inPage(devtools, session, expression, timeout = 60000) {
     throw new Error(`page threw: ${JSON.stringify(result.exceptionDetails.exception || result.exceptionDetails)}`);
   }
   return result.result.value;
+}
+
+async function waitForSite(devtools, session, loaderId) {
+  for (let tries = 0; ; tries++) {
+    // Page.navigate can return while the old, already active page is still visible.
+    const { frameTree } = await devtools.send('Page.getFrameTree', {}, session);
+    if (!loaderId || frameTree.frame.loaderId === loaderId) {
+      const ready = await inPage(devtools, session,
+        'window === top && typeof window.site?.login === "function"', { userGesture: false }).catch(() => false);
+      if (ready) return;
+    }
+    if (tries > 100) throw new Error('the test site did not load in the expected top-level document');
+    await sleep(100);
+  }
+}
+
+// Run in the synthetic page. Observe only the public request types, never
+// credential payloads. A marker on the same window's posted-message queue
+// follows all earlier posts, including a request that never reaches the phone.
+function observeCredentialRequests() {
+  const requests = [];
+  window.addEventListener('message', event => {
+    if (event.source !== window || event.origin !== location.origin) return;
+    const data = event.data;
+    if (data?.channel !== 'signet-passkey' || data.to !== 'bridge') return;
+    if (data.type === 'get' || data.type === 'create') requests.push(data.type);
+  });
+  return () => new Promise(resolve => {
+    const marker = crypto.randomUUID();
+    function receive(event) {
+      if (event.source !== window || event.origin !== location.origin || event.data !== marker) return;
+      window.removeEventListener('message', receive);
+      resolve(requests.splice(0));
+    }
+    window.addEventListener('message', receive);
+    window.postMessage(marker, location.origin);
+  });
 }
 
 async function main() {
@@ -189,7 +227,7 @@ async function main() {
   const ticket = await pairing.line(/^signet-pair:/);
   const phone = start('phone', bin('examples/phone_sim'), [
     '--ticket', ticket, '--name', 'E2E phone',
-    '--decisions', 'approve,approve,deny', '--then', 'deny',
+    '--decisions', 'approve,approve,deny,approve', '--then', 'deny',
   ]);
   const code = (await phone.line(/^code \d{6}$/)).split(' ')[1];
   await pairing.line(/answered/);
@@ -200,7 +238,8 @@ async function main() {
   const profile = join(work, 'profile');
   const browser = start('chrome', chrome, [
     '--headless=new', '--no-sandbox', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-    '--no-proxy-server', `--user-data-dir=${profile}`, '--remote-debugging-port=0',
+    '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
+    `--user-data-dir=${profile}`, '--remote-debugging-port=0',
     `--load-extension=${extension}`, `--disable-extensions-except=${extension}`, 'about:blank',
   ]);
   const portFile = join(profile, 'DevToolsActivePort');
@@ -230,12 +269,7 @@ async function main() {
   const { targetId } = await devtools.send('Target.createTarget', { url: siteUrl });
   const { sessionId } = await devtools.send('Target.attachToTarget', { targetId, flatten: true });
   await devtools.send('Runtime.enable', {}, sessionId);
-  for (let tries = 0; ; tries++) {
-    const ready = await inPage(devtools, sessionId, 'typeof window.site === "object"').catch(() => false);
-    if (ready) break;
-    if (tries > 100) throw new Error('the test site did not load');
-    await sleep(100);
-  }
+  await waitForSite(devtools, sessionId);
 
   console.log('Through the phone:');
   const available = await inPage(
@@ -277,7 +311,7 @@ async function main() {
   // A virtual authenticator stands in for the browser's own passkey support,
   // so a call the extension hands back has somewhere to go.
   await devtools.send('WebAuthn.enable', {}, sessionId);
-  await devtools.send('WebAuthn.addVirtualAuthenticator', {
+  const { authenticatorId } = await devtools.send('WebAuthn.addVirtualAuthenticator', {
     options: {
       protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
       isUserVerified: true, automaticPresenceSimulation: true,
@@ -290,8 +324,82 @@ async function main() {
   cli('sites', 'remove', 'localhost');
   const localSignIn = await inPage(devtools, sessionId, 'window.site.login()');
   check(localSignIn.verified === true, "a site not listed signs in with the browser's authenticator", localSignIn);
-  await sleep(300);
-  check(phone.lines.length === seen, 'the phone was not asked for either', phone.lines.slice(seen));
+
+  console.log('On a recorded site before and after interaction:');
+  cli('sites', 'add', 'localhost');
+  cli('new-passkeys', 'on');
+  if (cli('sites', 'list').trim() !== 'localhost') throw new Error('localhost must be recorded for phone use');
+
+  // D1/D4. Keep the virtual authenticator, but replace the document and
+  // its sticky activation. Even the readiness probe must leave it untouched.
+  const navigation = await devtools.send('Page.navigate', { url: siteUrl }, sessionId);
+  if (navigation.errorText || !navigation.loaderId) throw new Error('expected a new top-level navigation');
+  await waitForSite(devtools, sessionId, navigation.loaderId);
+  const evaluate = expression => inPage(devtools, sessionId, expression, { userGesture: false });
+  await evaluate(`const readCredentialRequests = (${observeCredentialRequests})();`);
+  if (await evaluate('navigator.userActivation?.hasBeenActive === false') !== true) {
+    throw new Error('expected hasBeenActive === false before recorded-site sign-in');
+  }
+
+  // The site accepts either enrolled key. Only a native assertion advances
+  // the browser credential's counter, even if the phone would also approve.
+  const browserCredential = async () => {
+    const { credentials } = await devtools.send('WebAuthn.getCredentials', { authenticatorId }, sessionId);
+    if (credentials.length !== 1) throw new Error('expected one enrolled browser credential');
+    const { credentialId, signCount } = credentials[0];
+    if (!credentialId || !Number.isInteger(signCount)) throw new Error('missing virtual credential ID or counter');
+    return { credentialId, signCount };
+  };
+  const before = await browserCredential();
+  const untouched = await evaluate('window.site.login()');
+  const inactiveRequests = await evaluate('readCredentialRequests()');
+  check(inactiveRequests.length === 0, 'untouched sign-in sent no request to the extension', inactiveRequests);
+  const after = await browserCredential();
+  check(untouched.verified === true && after.credentialId === before.credentialId &&
+      after.signCount > before.signCount,
+    'the untouched recorded site signed in with the browser credential',
+    { result: untouched, before: before.signCount, after: after.signCount });
+
+  const key = { key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65 };
+  await devtools.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key }, sessionId);
+  await devtools.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, sessionId);
+  if (await evaluate('navigator.userActivation.hasBeenActive') !== true) {
+    throw new Error('the key press did not activate the document');
+  }
+
+  // D3. Cancel conditional autofill without selecting a credential. Native
+  // WebAuthn reports the cancellation even on an active, recorded site.
+  const conditional = await evaluate(`(async () => {
+    const controller = new AbortController();
+    const pending = navigator.credentials.get({
+      mediation: 'conditional',
+      publicKey: { rpId: location.hostname, challenge: crypto.getRandomValues(new Uint8Array(32)) },
+      signal: controller.signal,
+    }).then(() => false, error => error.name === 'AbortError');
+    const sent = await readCredentialRequests();
+    controller.abort();
+    const cancelled = await pending;
+    return { cancelled, requests: sent.concat(await readCredentialRequests()) };
+  })()`);
+  check(conditional.cancelled === true, 'conditional autofill stayed cancellable by the browser after interaction');
+  check(conditional.requests.length === 0,
+    'conditional autofill sent no request to the extension after interaction', conditional.requests);
+
+  // D2/D4. The next decision is the last approval. An early phone request
+  // consumes it and leaves a denial for this login. Wait for the decision
+  // before counting requests back through both earlier fallback checks.
+  const from = phone.lines.length;
+  const interacted = await evaluate('window.site.login()');
+  const activeRequests = await evaluate('readCredentialRequests()');
+  check(activeRequests.includes('get'), 'the observer saw the activated sign-in reach the extension', activeRequests);
+  const decision = await phone.line(/^request sign-in /, { from });
+  const final = await browserCredential();
+  check(interacted.verified === true && interacted.userVerified === true && decision.includes('-> approved') &&
+      final.credentialId === after.credentialId && final.signCount === after.signCount,
+    'after interaction the phone approved and the browser credential stayed unused', { interacted, decision });
+  const requests = phone.lines.slice(seen).filter(line => /^request /.test(line));
+  check(from === seen && requests.length === 1 && requests[0] === decision,
+    'neither fallback, the untouched sign-in nor conditional autofill asked the phone', phone.lines.slice(seen));
 
   console.log(failed ? 'FAILED' : 'All checks passed.');
 }
