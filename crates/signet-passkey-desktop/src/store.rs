@@ -11,6 +11,7 @@
 use crate::DesktopError;
 use signet_passkey::{IdentityKeys, Pairing, PublicIdentity, SoftwareIdentity};
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -91,8 +92,7 @@ pub fn default_dir() -> Result<PathBuf, DesktopError> {
         .ok_or_else(|| DesktopError::Storage("no home folder; pass --dir".into()))
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -100,9 +100,16 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    options.open(path)
+}
+
+fn rollback_file(path: &Path, action: &str, error: DesktopError) -> DesktopError {
+    match std::fs::remove_file(path) {
+        Err(cleanup) if cleanup.kind() != std::io::ErrorKind::NotFound => {
+            DesktopError::storage(action, format!("{cleanup} (after {error})"))
+        }
+        _ => error,
+    }
 }
 
 impl Store {
@@ -130,10 +137,10 @@ impl Store {
                 "the device name must be 1 to 60 printable characters".into(),
             ));
         }
-        if self.dir.join(KEY_FILE).exists() {
-            return Err(DesktopError::AlreadyInitialized(
-                self.dir.display().to_string(),
-            ));
+        let key_path = self.dir.join(KEY_FILE);
+        let initialized_error = || DesktopError::AlreadyInitialized(self.dir.display().to_string());
+        if key_path.symlink_metadata().is_ok() {
+            return Err(initialized_error());
         }
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| DesktopError::storage("create folder", e))?;
@@ -152,17 +159,42 @@ impl Store {
         let mut encoded =
             zeroize::Zeroizing::new(serde_json::to_vec_pretty(&key).expect("key file serializes"));
         encoded.push(b'\n');
-        write_private(&self.dir.join(KEY_FILE), &encoded)
-            .map_err(|e| DesktopError::storage("write machine key", e))?;
-        self.write_state(&State {
-            v: STATE_VERSION,
-            device_name: device_name.trim().to_owned(),
-            relay,
-            pairings: Vec::new(),
-            sites: BTreeSet::new(),
-            new_passkeys: true,
-            recent: Vec::new(),
+        let mut key_file = create_private(&key_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                initialized_error()
+            } else {
+                DesktopError::storage("create machine key", e)
+            }
         })?;
+        let written = key_file
+            .write_all(&encoded)
+            .and_then(|()| key_file.sync_all());
+        drop(key_file);
+        written
+            .map_err(|e| DesktopError::storage("write machine key", e))
+            .and_then(|()| {
+                // Exclusive ownership of the key excludes other initializers here.
+                // Let rename report a directory obstructing the settings path.
+                match self.dir.join(STATE_FILE).symlink_metadata() {
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(DesktopError::Storage("settings already exist".into()));
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(DesktopError::storage("inspect settings", e));
+                    }
+                    _ => {}
+                }
+                self.write_state(&State {
+                    v: STATE_VERSION,
+                    device_name: device_name.trim().to_owned(),
+                    relay,
+                    pairings: Vec::new(),
+                    sites: BTreeSet::new(),
+                    new_passkeys: true,
+                    recent: Vec::new(),
+                })
+            })
+            .map_err(|e| rollback_file(&key_path, "remove incomplete machine key", e))?;
         Ok(identity.public())
     }
 
@@ -216,12 +248,20 @@ impl Store {
         let temporary = self
             .dir
             .join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
-        std::fs::write(&temporary, &bytes)
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
             .map_err(|e| DesktopError::storage("write settings", e))?;
-        std::fs::rename(&temporary, self.dir.join(STATE_FILE)).map_err(|e| {
-            let _ = std::fs::remove_file(&temporary);
-            DesktopError::storage("replace settings", e)
-        })
+        let written = file.write_all(&bytes);
+        drop(file);
+        written
+            .map_err(|e| DesktopError::storage("write settings", e))
+            .and_then(|()| {
+                std::fs::rename(&temporary, self.dir.join(STATE_FILE))
+                    .map_err(|e| DesktopError::storage("replace settings", e))
+            })
+            .map_err(|e| rollback_file(&temporary, "remove temporary settings", e))
     }
 
     fn lock(&self) -> Result<Lock, DesktopError> {
