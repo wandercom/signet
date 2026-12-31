@@ -36,6 +36,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::watch;
 
+// Maximum HTTP response body the desktop accepts for a mailbox poll.
+const MAX_POLL_RESPONSE_BYTES: usize = 512 * 1024;
+
 /// Source of the current time, Unix seconds. Injected so expiry can be tested.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -333,6 +336,33 @@ async fn deposit(
     Ok((StatusCode::ACCEPTED, Json(receipt)).into_response())
 }
 
+fn poll_page<'a>(eligible: impl Iterator<Item = &'a Stored>) -> serde_json::Result<PollResponse> {
+    let mut response = PollResponse {
+        messages: Vec::new(),
+    };
+    // Include the empty wrapper once, then account for each message and comma.
+    let mut buffer = serde_json::to_vec(&response)?;
+    let mut remaining = MAX_POLL_RESPONSE_BYTES - buffer.len();
+    for stored in eligible {
+        let message = RelayMessage {
+            id: stored.id.clone(),
+            from: stored.from.clone(),
+            slot: stored.slot.clone(),
+            body: signet_passkey::relay::encode(&stored.body),
+            expires_at: stored.expires_at,
+        };
+        buffer.clear();
+        serde_json::to_writer(&mut buffer, &message)?;
+        let size = buffer.len() + usize::from(!response.messages.is_empty());
+        if size > remaining {
+            break;
+        }
+        remaining -= size;
+        response.messages.push(message);
+    }
+    Ok(response)
+}
+
 async fn poll(
     State(shared): State<Arc<Shared>>,
     Path(owner): Path<String>,
@@ -359,7 +389,7 @@ async fn poll(
     let peers: HashSet<String> = request.peers.iter().cloned().collect();
     let mut first = true;
 
-    loop {
+    let page = loop {
         let mut wake = {
             let now = shared.now();
             let mut inner = shared.lock();
@@ -389,27 +419,24 @@ async fn poll(
             mailbox
                 .queue
                 .retain(|message| message.expires_at > now && peers.contains(&message.from));
-            let messages: Vec<RelayMessage> = mailbox
+            let mut eligible = mailbox
                 .queue
                 .iter()
                 .filter(|message| message.slot == request.slot)
-                .map(|message| RelayMessage {
-                    id: message.id.clone(),
-                    from: message.from.clone(),
-                    slot: message.slot.clone(),
-                    body: signet_passkey::relay::encode(&message.body),
-                    expires_at: message.expires_at,
-                })
-                .collect();
-            if !messages.is_empty() || tokio::time::Instant::now() >= deadline {
-                return Ok(Json(PollResponse { messages }).into_response());
+                .peekable();
+            if eligible.peek().is_some() || tokio::time::Instant::now() >= deadline {
+                break poll_page(eligible);
             }
             mailbox.signal.subscribe()
         };
         // Woken by a deposit, by the mailbox being swept, or by the deadline.
         // Each case re-reads the mailbox above.
         let _ = tokio::time::timeout_at(deadline, wake.changed()).await;
-    }
+    };
+    Ok(match page {
+        Ok(page) => Json(page).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    })
 }
 
 async fn rendezvous_put(
