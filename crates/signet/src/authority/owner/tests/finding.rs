@@ -103,6 +103,39 @@ fn words_find_a_request_by_anything_in_it() {
 }
 
 #[test]
+fn words_find_a_waiting_pass_by_parameter_name_and_allowed_value() {
+    let mut i = Inbox::new();
+    let starts_at = now();
+    let mut propose = |name: &str| {
+        let allowed = Allowed::OneOf(vec![json!("indigo")]);
+        let pass = Pass {
+            holder: public(&i.agent),
+            holder_name: "Print agent".into(),
+            checker: "print-shop".into(),
+            purpose: "Print a card".into(),
+            action: "print".into(),
+            parameters: BTreeMap::from([(name.into(), allowed)]),
+            uses: 1,
+            starts_at,
+            ends_at: starts_at + 3600,
+        };
+        let proposal = i.propose(ApprovedAction::Pass { pass }, BTreeMap::new());
+        proposal["proposal_id"].as_str().unwrap().to_owned()
+    };
+    let shade = propose("paperShade");
+    let effect = propose("effect");
+    let meaning = propose("meaning");
+
+    // All allow indigo. Only the pass with the requested name should match.
+    assert_eq!(i.words("InDiGo pApErShAdE"), [shade]);
+    assert!(i.words("paperShade amber").is_empty());
+    // These words count only where the user chose them as names.
+    assert_eq!(i.words("effect indigo"), [effect]);
+    assert_eq!(i.words("meaning"), [meaning]);
+    assert!(i.words("parameters").is_empty());
+}
+
+#[test]
 fn a_search_keeps_to_one_agent_and_topic_and_to_the_owners_list() {
     let mut i = Inbox::new();
     let first = public(&i.agent);
