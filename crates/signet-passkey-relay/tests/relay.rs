@@ -124,6 +124,81 @@ fn bodies(response: &PollResponse) -> Vec<Vec<u8>> {
         .collect()
 }
 
+// D1–D3, C1–C3: an oversized reply strands the mailbox. A smaller arbitrary
+// batch can also pass a size check while leaving room for another envelope.
+#[tokio::test]
+async fn busy_mailbox_returns_full_bounded_pages_until_acknowledged() {
+    use signet_passkey::relay::{encode, reply_slot, RelayMessage};
+
+    fn page_ids(reply: Reply, pending: &[RelayMessage]) -> Vec<String> {
+        const LIMIT: usize = 512 * 1024;
+        assert_eq!(reply.status, StatusCode::OK);
+        let bytes = reply.body.len();
+        assert!(bytes <= LIMIT, "poll used {bytes} bytes, limit {LIMIT}");
+
+        let PollResponse { messages } = reply.json();
+        assert!(
+            pending.starts_with(&messages),
+            "expected the oldest intact envelopes, {} still pending",
+            pending.len()
+        );
+        // A prefix is maximal iff adding the next deposit would exceed the
+        // limit. Serialize the public reply, including its wrapper and commas.
+        if messages.len() < pending.len() {
+            let extended = PollResponse {
+                messages: pending[..=messages.len()].to_vec(),
+            };
+            let size = serde_json::to_vec(&extended).unwrap().len();
+            assert!(size > LIMIT, "another envelope fits in {size} bytes");
+        }
+        messages.into_iter().map(|message| message.id).collect()
+    }
+
+    let h = harness();
+    let owner = SoftwareIdentity::generate();
+    let senders: [_; 4] = std::array::from_fn(|_| SoftwareIdentity::generate());
+    let slot = reply_slot(b"synthetic-request");
+    let mut request = poll_request(&senders.each_ref());
+    request.slot = Some(slot.clone());
+    assert!(page_ids(h.poll_with(&owner, &request).await, &[]).is_empty());
+
+    // Interleave eight deposits per sender so grouping by sender breaks order.
+    let mut expected = Vec::<RelayMessage>::new();
+    for n in 0u8..32 {
+        let sender = &senders[usize::from(n) % senders.len()];
+        let envelope = [n; 16 * 1024];
+        let reply = h.deposit(sender, &owner, Some(&slot), &envelope).await;
+        assert!(reply.status.is_success(), "deposit {n}: {}", reply.status);
+        let receipt: DepositReceipt = reply.json();
+        assert!(expected.iter().all(|message| message.id != receipt.id));
+        expected.push(RelayMessage {
+            id: receipt.id,
+            from: fp(sender),
+            slot: Some(slot.clone()),
+            body: encode(&envelope),
+            expires_at: receipt.expires_at,
+        });
+    }
+
+    let mut pending = expected.as_slice();
+    let first = page_ids(h.poll_with(&owner, &request).await, pending);
+    assert!(!first.is_empty());
+    let mut ids = page_ids(h.poll_with(&owner, &request).await, pending);
+    assert_eq!(ids, first, "unacknowledged poll changed the page");
+
+    // Each ack returns the next page, including the final empty one.
+    for _ in 0..expected.len() {
+        if ids.is_empty() {
+            break;
+        }
+        pending = &pending[ids.len()..];
+        request.ack = ids;
+        ids = page_ids(h.poll_with(&owner, &request).await, pending);
+    }
+    assert!(pending.is_empty(), "{} receipts left unread", pending.len());
+    assert!(ids.is_empty(), "expected an empty poll after the last ack");
+}
+
 #[tokio::test]
 async fn a_message_is_delivered_until_acknowledged() {
     let h = harness();
