@@ -170,14 +170,14 @@
 
   async function handle(type, container, args) {
     const fallback = () => browser[type].apply(container, args);
+    // A page nobody has interacted with does not get to reach the phone.
+    if (!(navigator.userActivation && navigator.userActivation.hasBeenActive)) {
+      return fallback();
+    }
     const options = args[0];
     const publicKey = options && options.publicKey;
     // Not a passkey call, or sign-in through the browser's autofill list.
     if (!publicKey || options.mediation === 'conditional') return fallback();
-    // A page nobody has interacted with does not get to reach the phone.
-    if (type === 'create' && !(navigator.userActivation && navigator.userActivation.hasBeenActive)) {
-      return fallback();
-    }
     let json;
     try {
       json = type === 'create' ? creationJSON(publicKey) : requestJSON(publicKey);
