@@ -599,6 +599,32 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     assert.deepEqual({...calls('/api/auth/finish')[0][1]}, {purpose: 'reject_waiting', client_key, through: id ? 5 : 6, list});
   }
 
+  // D1–D2: Show more counts the sixth request overall, but only a dashboard
+  // refresh lets the group decline it. Start each click from its own inbox so
+  // a failed passkey challenge cannot refresh the other case.
+  for (const refresh of [false, true]) {
+    page = await open(5, () => {
+      list = '2.0';
+      for (const request of waiting) request.issuer = request.review.issuer;
+    });
+    assert.match(page.html(), /Waiting for your say · 5/);
+    waiting.unshift({...waiting[0], filed: 6, proposal_id: 'newer'});
+    await page.press('more');
+    assert.match(page.html(), /Waiting for your say · 6/);
+    assert.ok(page.rows().includes('p2'), 'Show more must append the next page');
+    if (refresh) await page.press('refresh');
+
+    const group = page.html().match(/data-action="reject-group" data-id="([^"]+)"[^>]*>\s*Decline (\d+)</);
+    assert.ok(group, 'missing group decline button');
+    assert.equal(group[2], refresh ? '6' : '5');
+    await page.press('reject-group', group[1]);
+    const attempts = calls('/api/auth/begin').map(([, {purpose, client_key, topic, through, list}]) =>
+      ({purpose, client_key, topic, through, list}));
+    assert.deepEqual(attempts, [{
+      purpose: 'reject_waiting', client_key: key, topic: 'external:local-agent', through: refresh ? 6 : 5, list: '2.0'
+    }]);
+  }
+
   // A request that came back to the list, by an undo or because a mute ended, loads the
   // whole list again, so that "Decline all" never counts one that the page didn't show.
   page = await open(5);
