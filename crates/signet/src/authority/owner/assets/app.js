@@ -94,7 +94,13 @@ async function refresh({firstEnrollment=false}={}) {
       session=await api('/api/session');
       // Signed out, so nothing is left to hide, unless another tab hid it while this one asked.
       if(!session.authenticated) {if(hidden()===before) hide(false);}
-      else if(!hidden()) {data=await api('/api/dashboard',{});if(data.time)ahead=Date.now()-data.time*1000;if(data.native_rings&&view==='inbox')view='rings';}
+      else if(!hidden()) {
+        data=await api('/api/dashboard',{});
+        // Pagination can advance the overall cutoff while the group counts stay the same.
+        data.groupNewest=data.newest;
+        if(data.time)ahead=Date.now()-data.time*1000;
+        if(data.native_rings&&view==='inbox')view='rings';
+      }
       if(look && data.requests) {data.requests=[]; data.next=null; if(!await loadMore()) return refresh();}
     } catch(error) {
       opening=false; data={};
@@ -538,7 +544,7 @@ function changeAgents(change) {
 const agentActions = {
   'reject-picked': ()=>perform({purpose:'reject_selected',proposal_ids:[...picked]}),
   'pick-shown': async()=>{picked=new Set(data.requests.slice(0,MOST_PICKED).map(p=>p.proposal_id));render();document.getElementById('reject-picked')?.focus();},
-  'reject-group': i=>{const {client_key,topic}=data.groups.groups[i];return perform({purpose:'reject_waiting',client_key,topic,through:data.newest,list:data.list});},
+  'reject-group': i=>{const {client_key,topic}=data.groups.groups[i];return perform({purpose:'reject_waiting',client_key,topic,through:data.groupNewest,list:data.list});},
   look: i=>{const {client_key,topic}=data.groups.groups[i];return lookFor({text:'',client_key,topic,ending:Boolean(look?.ending)});},
   'look-agent': id=>lookFor({text:'',client_key:id,ending:false}),
   'look-everywhere': ()=>lookFor(null),
