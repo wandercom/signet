@@ -318,19 +318,35 @@ pub(crate) fn find<'a>(
     }
     Ok(json!({"requests":requests,"after":after}))
 }
-/// Every text in a review, each on its own line. The names of its fields and what Signet
-/// explains in it are the same in every request, so they are left out.
-fn gather(value: &Value, all: &mut String) {
+/// Searchable text in a review, each on its own line. Pass parameter names are supplied
+/// by the agent. Schema field names and generated explanations are left out.
+fn gather(review: &Value, all: &mut String) {
+    let pass_review = review.get("kind").and_then(Value::as_str) == Some("pass");
+    gather_text(review, all, pass_review);
+}
+
+fn gather_text(value: &Value, all: &mut String, pass_review: bool) {
     match value {
         Value::String(text) => {
             all.push('\n');
             all.push_str(text);
         }
-        Value::Array(items) => items.iter().for_each(|item| gather(item, all)),
-        Value::Object(fields) => fields
-            .iter()
-            .filter(|(name, _)| !["effect", "meaning"].contains(&name.as_str()))
-            .for_each(|(_, field)| gather(field, all)),
+        Value::Array(items) => items.iter().for_each(|item| gather_text(item, all, false)),
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                match (name.as_str(), field) {
+                    ("effect" | "meaning", _) => {}
+                    ("parameters", Value::Object(parameters)) if pass_review => {
+                        for (name, allowed) in parameters {
+                            all.push('\n');
+                            all.push_str(name);
+                            gather_text(allowed, all, false);
+                        }
+                    }
+                    _ => gather_text(field, all, false),
+                }
+            }
+        }
         _ => {}
     }
 }
