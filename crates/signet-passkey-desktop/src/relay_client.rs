@@ -8,13 +8,18 @@ use crate::DesktopError;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::{header, Method, Request, StatusCode};
+use openssl::ssl::{SslConnector, SslMethod};
+use openssl::x509::X509VerifyResult;
 use signet_passkey::relay::{
     deposit_path, normalize_relay_url, poll_path, rendezvous_path, DepositReceipt, PollRequest,
     PollResponse, RelayAuth,
 };
 use signet_passkey::IdentityKeys;
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_openssl::SslStream;
 
 /// Largest reply the client will read.
 const MAX_REPLY_BYTES: usize = 512 * 1024;
@@ -30,6 +35,7 @@ pub struct RelayClient {
     port: u16,
     authority: String,
     prefix: String,
+    https: bool,
 }
 
 struct Prepared {
@@ -46,15 +52,12 @@ impl RelayClient {
         let base = normalize_relay_url(address)?;
         let url =
             url::Url::parse(&base).map_err(|_| DesktopError::Other("relay address".into()))?;
-        if url.scheme() != "http" {
-            // `normalize_relay_url` only lets plain HTTP through for this
-            // machine, so anything that reaches the network arrives here.
-            return Err(DesktopError::TlsNotBuilt);
-        }
         let host = url
             .host_str()
             .ok_or_else(|| DesktopError::Other("relay address".into()))?;
-        let port = url.port_or_known_default().unwrap_or(80);
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| DesktopError::Other("relay address".into()))?;
         Ok(Self {
             authority: match url.port() {
                 Some(port) => format!("{host}:{port}"),
@@ -63,6 +66,7 @@ impl RelayClient {
             host: host.trim_matches(|c| c == '[' || c == ']').to_owned(),
             port,
             prefix: url.path().trim_end_matches('/').to_owned(),
+            https: url.scheme() == "https",
             base,
         })
     }
@@ -91,45 +95,82 @@ impl RelayClient {
     }
 
     async fn send(&self, prepared: Prepared) -> Result<(StatusCode, Bytes), DesktopError> {
-        let unreachable = |error: &dyn std::fmt::Display| {
-            DesktopError::RelayUnreachable(format!("{}: {error}", self.base))
-        };
+        let time_limit = prepared.wait.saturating_add(SLACK);
         let exchange = async {
             let stream = tokio::net::TcpStream::connect((self.host.as_str(), self.port))
                 .await
-                .map_err(|e| unreachable(&e))?;
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .map_err(|e| self.unreachable(e))?;
+            if self.https {
+                // The connector loads default trust roots and verifies the URL host.
+                let mut stream = SslConnector::builder(SslMethod::tls_client())
+                    .and_then(|builder| builder.build().configure())
+                    .and_then(|config| config.into_ssl(&self.host))
+                    .and_then(|ssl| SslStream::new(ssl, stream))
+                    .map_err(|e| self.unreachable(format_args!("TLS setup: {e}")))?;
+                Pin::new(&mut stream)
+                    .connect()
                     .await
-                    .map_err(|e| unreachable(&e))?;
-            // Drives the connection; ends when the exchange does.
-            tokio::spawn(connection);
-            let mut request = Request::builder()
-                .method(prepared.method)
-                .uri(format!("{}{}", self.prefix, prepared.path))
-                .header(header::HOST, &self.authority)
-                .header(header::CONTENT_LENGTH, prepared.body.len());
-            if let Some(authorization) = &prepared.authorization {
-                request = request.header(header::AUTHORIZATION, authorization);
+                    .map_err(|error| {
+                        let verification = stream.ssl().verify_result();
+                        if verification == X509VerifyResult::OK {
+                            self.unreachable(format_args!("TLS handshake: {error}"))
+                        } else {
+                            self.unreachable(format_args!("TLS certificate: {verification}"))
+                        }
+                    })?;
+                self.send_http(stream, prepared).await
+            } else {
+                self.send_http(stream, prepared).await
             }
-            let request = request
-                .body(Full::new(Bytes::from(prepared.body)))
-                .map_err(|e| DesktopError::Other(format!("relay request: {e}")))?;
+        };
+        tokio::time::timeout(time_limit, exchange)
+            .await
+            .map_err(|_| self.unreachable("timed out"))?
+    }
+
+    async fn send_http(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        prepared: Prepared,
+    ) -> Result<(StatusCode, Bytes), DesktopError> {
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .map_err(|e| self.unreachable(e))?;
+        let mut request = Request::builder()
+            .method(prepared.method)
+            .uri(format!("{}{}", self.prefix, prepared.path))
+            .header(header::HOST, &self.authority)
+            .header(header::CONTENT_LENGTH, prepared.body.len());
+        if let Some(authorization) = &prepared.authorization {
+            request = request.header(header::AUTHORIZATION, authorization);
+        }
+        let request = request
+            .body(Full::new(Bytes::from(prepared.body)))
+            .map_err(|e| DesktopError::Other(format!("relay request: {e}")))?;
+        let reply = async {
             let response = sender
                 .send_request(request)
                 .await
-                .map_err(|e| unreachable(&e))?;
+                .map_err(|e| self.unreachable(e))?;
             let status = response.status();
             let body = Limited::new(response.into_body(), MAX_REPLY_BYTES)
                 .collect()
                 .await
-                .map_err(|e| unreachable(&e))?
+                .map_err(|e| self.unreachable(e))?
                 .to_bytes();
-            Ok::<_, DesktopError>((status, body))
+            Ok((status, body))
         };
-        tokio::time::timeout(prepared.wait + SLACK, exchange)
-            .await
-            .map_err(|_| unreachable(&"timed out"))?
+        tokio::pin!(reply);
+        // Drive the connection within the exchange so the deadline closes it too.
+        tokio::select! {
+            result = &mut reply => result,
+            _ = connection => reply.await,
+        }
+    }
+
+    fn unreachable(&self, error: impl std::fmt::Display) -> DesktopError {
+        DesktopError::RelayUnreachable(format!("{}: {error}", self.base))
     }
 
     fn refused(status: StatusCode, body: &[u8]) -> DesktopError {

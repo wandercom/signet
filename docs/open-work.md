@@ -63,14 +63,12 @@ what is built and tested, and the decisions still open are in
 
 Still to do there, in order:
 
-1. TLS in the relay client, so the computer can reach a relay that is not on
-   the same machine.
-2. Mount the relay's routes in Herald. Decided November 26, 2026; needs this
+1. Mount the relay's routes in Herald. Decided November 26, 2026; needs this
    work merged first, and Jeremy's approval to deploy.
-3. Keep the machine key in the operating system's key store.
-4. A cancel message, so dismissing a request on the computer clears it on the
+2. Keep the machine key in the operating system's key store.
+3. A cancel message, so dismissing a request on the computer clears it on the
    phone.
-5. The phone app, and with it the push the relay must send to wake it.
+4. The phone app, and with it the push the relay must send to wake it.
 
 ## Proposed: rules for dealing with other parties' agents
 

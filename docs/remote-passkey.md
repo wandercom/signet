@@ -22,9 +22,9 @@ with the site's side verified by an independent WebAuthn implementation
 (webauthn-rs).
 
 What does not exist: the phone app. In every test a simulator stands in for
-the phone, with keys in ordinary memory. The computer side reaches a relay on
-the same machine only, because its TLS client is not built. Nothing was
-deployed and no real passkey was enrolled. No independent review has been done.
+the phone, with keys in ordinary memory. The computer side supports HTTPS to
+a relay and permits plain HTTP on loopback only. Nothing was deployed and no
+real passkey was enrolled. No independent review has been done.
 
 ## The problem
 
@@ -256,6 +256,9 @@ cannot attribute to a known key. The relay bounds its own memory (256 MiB of
 messages in all), but a stranger with many made-up keys can use up its limits,
 and only a limit per network address stops that. Not done yet; see the build order.
 
+The desktop client checks the relay's certificate against OpenSSL's default
+trust roots and verifies the DNS name or IP address from the relay URL.
+
 ## The computer side
 
 `signet-passkey` is one program with two faces: a command line for the owner,
@@ -310,8 +313,6 @@ Known limits of this slice:
 
 - The machine key is a file readable by the owner's account (mode 0600), not a
   key in the operating system's key store.
-- The relay client speaks plain HTTP to a relay on the same machine. It refuses
-  any other address until TLS is built.
 - Cancelling on the computer does not reach the phone; the request there simply
   expires. The protocol has no cancel message yet.
 - Requests go to the first paired phone. There is no chooser for several.
@@ -353,7 +354,7 @@ code it prints, load `extensions/passkey-chromium` unpacked, and run
 | 1. Protocol core | `signet-passkey`: messages, sealing, pairing, reference authenticator and requester, site-binding check, WebAuthn encoding, and what both devices say to the relay. | Done. |
 | 2. Relay and local program | `signet-passkey-relay`; `signet-passkey` commands, settings and native-messaging host. | Done as a reference, tested over real HTTP on one machine. |
 | 3. Browser extension | Chromium extension; end-to-end test in Chrome against a local site, with the simulator standing in for the phone. | Done; passes in Chrome for Testing 153. |
-| 3a. Reach a real relay | TLS in the relay client. Mount the relay's routes in Herald. Machine key in the OS key store. | Next. Herald change waits on this work merging; deployment needs Jeremy's approval. |
+| 3a. Reach a real relay | TLS in the relay client. Mount the relay's routes in Herald. Machine key in the OS key store. | Client TLS is implemented. Herald and OS key storage are pending. The Herald change waits on this work merging, and deployment needs Jeremy's approval. |
 | 4. Phone app | iOS app: Secure Enclave keys, Face ID, push, request screen, pairing by QR code. | Needs Xcode, an Apple developer account and a push key. Cannot be built or signed from a Linux host. The relay will also need to send the push. |
 | 5. OS providers and import | macOS provider extension, Windows plugin, credential import on iOS. | Needs slice 4 and Apple's credential-provider entitlement. |
 
