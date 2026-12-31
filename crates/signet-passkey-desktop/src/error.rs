@@ -16,10 +16,6 @@ pub enum DesktopError {
     /// The relay answered, and said no.
     #[error("the relay refused: {code} (HTTP {status})")]
     RelayRefused { status: u16, code: String },
-    #[error(
-        "this build reaches a relay over plain HTTP on this machine only; https is not built yet"
-    )]
-    TlsNotBuilt,
     #[error("{0}")]
     Other(String),
 }

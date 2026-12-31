@@ -14,10 +14,11 @@
 //! decides and signs. The protocol is in the `signet-passkey` crate and the
 //! design in `docs/remote-passkey.md`.
 //!
-//! Limits of this slice, stated once: the machine key is a file readable by
-//! the user's account, not a key in the operating system's key store; and the
-//! relay client speaks plain HTTP to a relay on this machine only. Reaching a
-//! relay over the network needs TLS, which is not built yet.
+//! The computer stores its machine key outside the operating system's key
+//! store in a file readable by the user's account.
+//!
+//! The relay client verifies the relay's certificate for HTTPS and permits
+//! plain HTTP on loopback only.
 #![forbid(unsafe_code)]
 
 pub mod browser;
