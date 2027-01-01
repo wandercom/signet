@@ -24,7 +24,10 @@ pub fn is_extension_id(id: &str) -> bool {
 
 /// The per-user folder `browser` reads native-messaging manifests from, on
 /// macOS and Linux. `None` on Windows, where Chrome uses the registry.
-pub fn manifest_dir(browser: Browser, home: &Path) -> Option<PathBuf> {
+///
+/// `config_home` is the value of `XDG_CONFIG_HOME`. On Linux the browsers keep
+/// their profiles there instead of in `~/.config`, if it is an absolute path.
+pub fn manifest_dir(browser: Browser, home: &Path, config_home: Option<&Path>) -> Option<PathBuf> {
     let (mac, linux) = match browser {
         Browser::Chrome => ("Google/Chrome", "google-chrome"),
         Browser::ChromeForTesting => ("Google/Chrome for Testing", "google-chrome-for-testing"),
@@ -40,7 +43,9 @@ pub fn manifest_dir(browser: Browser, home: &Path) -> Option<PathBuf> {
         )
     } else if cfg!(unix) {
         Some(
-            home.join(".config")
+            config_home
+                .filter(|folder| folder.is_absolute())
+                .map_or_else(|| home.join(".config"), Path::to_path_buf)
                 .join(linux)
                 .join("NativeMessagingHosts"),
         )
@@ -50,7 +55,7 @@ pub fn manifest_dir(browser: Browser, home: &Path) -> Option<PathBuf> {
 }
 
 /// The manifest's contents.
-pub fn manifest(program: &Path, extension_id: &str) -> serde_json::Value {
+pub fn manifest(program: &str, extension_id: &str) -> serde_json::Value {
     serde_json::json!({
         "name": HOST_NAME,
         "description": "Signet remote passkey approval",
@@ -82,14 +87,17 @@ pub fn install(
             "the program path must be absolute".into(),
         ));
     }
-    std::fs::create_dir_all(folder).map_err(|e| DesktopError::storage("create folder", e))?;
     let target = match store_dir {
         None => program.to_path_buf(),
         Some(dir) => write_launcher(dir, program)?,
     };
+    let target = target
+        .to_str()
+        .ok_or_else(|| DesktopError::Other("the program path is not UTF-8".into()))?;
+    std::fs::create_dir_all(folder).map_err(|e| DesktopError::storage("create folder", e))?;
     let path = folder.join(format!("{HOST_NAME}.json"));
     let mut body =
-        serde_json::to_vec_pretty(&manifest(&target, extension_id)).expect("manifest serializes");
+        serde_json::to_vec_pretty(&manifest(target, extension_id)).expect("manifest serializes");
     body.push(b'\n');
     std::fs::write(&path, body).map_err(|e| DesktopError::storage("write manifest", e))?;
     Ok(path)

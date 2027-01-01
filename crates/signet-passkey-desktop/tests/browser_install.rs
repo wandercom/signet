@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use signet_passkey_desktop::browser;
 use tempfile::TempDir;
 
 const EXTENSION_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
@@ -103,23 +104,25 @@ fn run(command: &mut Command) -> io::Result<Vec<u8>> {
 #[test]
 fn manifest_host_keeps_the_environment_selected_store() -> TestResult {
     let profile = Profile::new()?;
-    let store = tempfile::Builder::new().prefix("team dir ").tempdir()?;
+    let parent = tempfile::tempdir()?;
+    let store = parent.path().join("team dir");
     // D1: falling back to a working default store must still fail the exact listing.
     profile.seed(None, "default.test")?;
-    profile.seed(Some(store.path()), "selected.test")?;
-    let program = profile.install(Some(store.path()), None)?;
+    profile.seed(Some(&store), "selected.test")?;
+    let program = profile.install(Some(&store), None)?;
     profile.assert_only_site(&program, "selected.test")
 }
 
 #[test]
 fn explicit_directory_wins_over_the_install_environment() -> TestResult {
     let profile = Profile::new()?;
-    let env_store = tempfile::tempdir()?;
-    let explicit_store = tempfile::tempdir()?;
+    let parent = tempfile::tempdir()?;
+    let env_store = parent.path().join("environment");
+    let explicit_store = parent.path().join("explicit");
     // D2: reversing precedence would list the other valid store's site.
-    profile.seed(Some(env_store.path()), "environment.test")?;
-    profile.seed(Some(explicit_store.path()), "explicit.test")?;
-    let program = profile.install(Some(env_store.path()), Some(explicit_store.path()))?;
+    profile.seed(Some(&env_store), "environment.test")?;
+    profile.seed(Some(&explicit_store), "explicit.test")?;
+    let program = profile.install(Some(&env_store), Some(&explicit_store))?;
     profile.assert_only_site(&program, "explicit.test")
 }
 
@@ -131,5 +134,46 @@ fn unset_and_empty_directory_install_the_executable_directly() -> TestResult {
         let program = profile.install(env_dir, None)?;
         assert_eq!(program, profile.binary, "SIGNET_PASSKEY_DIR = {env_dir:?}");
     }
+    Ok(())
+}
+
+// Chrome, Chromium and the others look under XDG_CONFIG_HOME when it is set,
+// so a manifest anywhere else is never found.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_manifest_goes_where_the_browser_keeps_its_configuration() -> TestResult {
+    let manifest = "chromium/NativeMessagingHosts/io.github.jmcentire.signet_passkey.json";
+    let install = ["browser", "install", "--extension-id", EXTENSION_ID];
+    let profile = Profile::new()?;
+    let mut command = profile.cli(None);
+    run(command.args(install).args(["--browser", "chromium"]))?;
+    assert!(profile.config.path().join(manifest).is_file());
+    assert!(!profile.home.path().join(".config").exists());
+
+    // Unset, empty and relative all mean the default, as the specification says.
+    for config in [None, Some(""), Some("relative")] {
+        let profile = Profile::new()?;
+        let mut command = profile.cli(None);
+        command.env_remove("XDG_CONFIG_HOME");
+        if let Some(config) = config {
+            command.env("XDG_CONFIG_HOME", config);
+        }
+        run(command.args(install).args(["--browser", "chromium"]))?;
+        assert!(profile.home.path().join(".config").join(manifest).is_file());
+    }
+    Ok(())
+}
+
+// Linux allows such a name; a manifest, which is JSON, cannot hold it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_path_that_is_not_utf8_is_an_error() -> TestResult {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = tempfile::tempdir()?;
+    let program = folder.path().join(OsStr::from_bytes(b"signet-\xff"));
+    let hosts = folder.path().join("hosts");
+    let refused = browser::install(&hosts, &program, EXTENSION_ID, None).unwrap_err();
+    assert!(refused.to_string().contains("UTF-8"), "{refused}");
+    assert!(!hosts.exists(), "nothing was written");
     Ok(())
 }

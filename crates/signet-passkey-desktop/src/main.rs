@@ -287,7 +287,10 @@ async fn run(cli: Cli) -> Result<(), DesktopError> {
                 Some(folder) => folder,
                 None => std::env::var_os("HOME")
                     .map(PathBuf::from)
-                    .and_then(|home| browser::manifest_dir(browser, &home))
+                    .and_then(|home| {
+                        let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+                        browser::manifest_dir(browser, &home, config_home.as_deref())
+                    })
                     .ok_or_else(|| {
                         DesktopError::Other(
                             "on this system the browser finds the program through the registry; \
