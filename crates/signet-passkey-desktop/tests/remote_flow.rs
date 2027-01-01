@@ -467,6 +467,154 @@ async fn one_page_cannot_flood_the_phone() {
     assert_eq!(owner.shown.len(), 6, "the seventh never reached the phone");
 }
 
+// A call the browser gets back never reached the phone, so it must not use up
+// the page's requests.
+#[tokio::test]
+async fn calls_left_to_the_browser_do_not_count_against_the_page() {
+    let mut world = paired().await;
+    let mut owner = Scripted::always(false);
+    let (create, _) = world.create_options();
+    let mut large = create.clone();
+    large["excludeCredentials"] = (0..64)
+        .map(|n| json!({ "type": "public-key", "id": format!("{n:04}").repeat(75) }))
+        .collect();
+    for _ in 0..7 {
+        let call = request("create", ORIGIN, large.clone());
+        assert!(is_native(&world.call(&mut owner, call).await));
+    }
+    let reply = world
+        .call(&mut owner, request("create", ORIGIN, create))
+        .await;
+    assert!(error_of(&reply).1.contains("declined"), "{reply:?}");
+}
+
+// Create a passkey, or sign in, and change the computer's folder while the
+// phone is being asked.
+async fn with_change_while_waiting(
+    world: &mut World,
+    call: HostRequest,
+    change: impl Fn(&Store),
+) -> HostReply {
+    let mut owner = Scripted::always(true);
+    let store = world.store.clone();
+    let mut progress = |reply: &HostReply| {
+        assert!(matches!(reply, HostReply::Pending { .. }));
+        change(&store);
+    };
+    tokio::select! {
+        reply = flow::handle(&world.store, call, &system_now, &mut progress) => reply,
+        _ = world.phone.serve(&mut owner, &system_now) => unreachable!("the phone serves forever"),
+    }
+}
+
+#[tokio::test]
+async fn a_site_removed_during_a_sign_in_stays_removed() {
+    let mut world = paired().await;
+    let (options, state) = world.create_options();
+    let HostReply::Credential { credential } = world
+        .call(
+            &mut Scripted::always(true),
+            request("create", ORIGIN, options),
+        )
+        .await
+    else {
+        panic!("expected a credential");
+    };
+    let parsed: RegisterPublicKeyCredential = serde_json::from_value(credential).unwrap();
+    let passkey = world
+        .site
+        .finish_passkey_registration(&parsed, &state)
+        .unwrap();
+    let (challenge, _) = world.site.start_passkey_authentication(&[passkey]).unwrap();
+    let options = serde_json::to_value(&challenge).unwrap()["publicKey"].clone();
+    let reply = with_change_while_waiting(&mut world, request("get", ORIGIN, options), |store| {
+        assert!(store.update(|state| state.sites.remove(SITE)).unwrap());
+    })
+    .await;
+    assert!(matches!(reply, HostReply::Credential { .. }), "{reply:?}");
+    assert!(world.store.load().unwrap().sites.is_empty());
+}
+
+// The site would otherwise hold a passkey that its sign-ins never reach.
+#[tokio::test]
+async fn a_new_passkey_whose_site_cannot_be_recorded_is_an_error() {
+    let mut world = paired().await;
+    let (options, _) = world.create_options();
+    let reply =
+        with_change_while_waiting(&mut world, request("create", ORIGIN, options), |store| {
+            std::fs::write(store.dir().join("state.json"), "damaged").unwrap();
+        })
+        .await;
+    let (name, message) = error_of(&reply);
+    assert_eq!(name, "UnknownError");
+    assert!(message.contains("could not record"), "{message}");
+}
+
+// The simulator's own rule: the owner decides once, and the answer arrives even
+// if the relay turns it away the first time.
+#[tokio::test]
+async fn an_answer_the_relay_did_not_take_is_sent_again() {
+    use signet_passkey::relay::{reply_slot, PollRequest};
+    use signet_passkey::{Requester, REQUEST_TTL_SECS};
+
+    let mut world = paired().await;
+    let pairing = world.store.load().unwrap().pairings[0].clone();
+    let relay = signet_passkey_desktop::RelayClient::new(pairing.relay.as_ref().unwrap()).unwrap();
+    let mut requester = Requester::new(Box::new(world.store.identity().unwrap()));
+    requester.add_pairing(pairing.clone()).unwrap();
+    let (options, _) = world.create_options();
+    let options = signet_passkey_desktop::options::parse_create(&options)
+        .unwrap()
+        .options;
+    let now = system_now();
+    let envelope = requester
+        .begin_create(&pairing.id, ORIGIN, &options, None, now)
+        .unwrap()
+        .envelope;
+    let slot = reply_slot(&envelope);
+    let phone = pairing.peer.fingerprint();
+    let read = |peers: &[&str]| PollRequest {
+        peers: peers.iter().map(|peer| peer.to_string()).collect(),
+        slot: Some(slot.clone()),
+        wait_secs: 0,
+        ack: Vec::new(),
+    };
+    // The computer doesn't accept the phone's messages yet.
+    relay
+        .poll(requester.identity(), &read(&[]), now)
+        .await
+        .unwrap();
+    relay
+        .deposit(
+            requester.identity(),
+            &phone,
+            None,
+            envelope,
+            REQUEST_TTL_SECS,
+            now,
+        )
+        .await
+        .unwrap();
+    let mut owner = Scripted::always(true);
+    for _ in 0..2 {
+        let refused = world.phone.serve_once(&mut owner, 0, &system_now).await;
+        assert!(refused.unwrap_err().contains("not_accepted"));
+    }
+    relay
+        .poll(requester.identity(), &read(&[&phone]), now)
+        .await
+        .unwrap();
+    let sent = world.phone.serve_once(&mut owner, 0, &system_now).await;
+    assert_eq!(sent, Ok(1));
+    let response = relay
+        .poll(requester.identity(), &read(&[&phone]), now)
+        .await
+        .unwrap();
+    let answer = signet_passkey::relay::decode(&response.messages[0].body).unwrap();
+    assert!(requester.finish(&answer, system_now()).is_ok());
+    assert_eq!(owner.shown.len(), 1, "the owner was asked once");
+}
+
 #[tokio::test]
 async fn a_wrong_code_saves_nothing() {
     let relay = start_relay().await;

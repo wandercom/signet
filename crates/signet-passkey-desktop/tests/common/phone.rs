@@ -21,6 +21,18 @@ pub struct Phone {
     relay: Option<RelayClient>,
     to_ack: Vec<String>,
     handled: HashSet<String>,
+    /// Answers the relay has not taken yet.
+    unsent: Vec<Unsent>,
+}
+
+/// An answer to one request, kept until the relay has it. The owner has decided
+/// and is not asked again.
+struct Unsent {
+    request: String,
+    computer: String,
+    slot: String,
+    envelope: Vec<u8>,
+    expires_at: i64,
 }
 
 /// An owner who answers from a prepared list, then with a fixed answer, and
@@ -66,6 +78,7 @@ impl Phone {
             relay: None,
             to_ack: Vec::new(),
             handled: HashSet::new(),
+            unsent: Vec::new(),
         }
     }
 
@@ -133,6 +146,31 @@ impl Phone {
         Ok(response.messages)
     }
 
+    /// Leave the answers that are ready at the relay. A request is acknowledged
+    /// once its answer is there, or is too late to be of use.
+    async fn send(&mut self, now: i64) -> Result<usize, String> {
+        let mut sent = 0;
+        while let Some(answer) = self.unsent.first() {
+            if answer.expires_at > now {
+                let relay = self.relay.as_ref().ok_or("not paired")?;
+                relay
+                    .deposit(
+                        self.authenticator.identity(),
+                        &answer.computer,
+                        Some(&answer.slot),
+                        answer.envelope.clone(),
+                        answer.expires_at - now,
+                        now,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                sent += 1;
+            }
+            self.to_ack.push(self.unsent.remove(0).request);
+        }
+        Ok(sent)
+    }
+
     /// Read the mailbox once, waiting up to `wait_secs`, and answer what
     /// arrived. Returns how many requests were answered.
     pub async fn serve_once(
@@ -141,10 +179,13 @@ impl Phone {
         wait_secs: u64,
         clock: &dyn Fn() -> i64,
     ) -> Result<usize, String> {
-        let mut answered = 0;
+        let mut answered = self.send(clock()).await?;
         for message in self.read(wait_secs, clock()).await? {
+            if self.unsent.iter().any(|a| a.request == message.id) {
+                continue;
+            }
             self.to_ack.push(message.id.clone());
-            if !self.handled.insert(message.id) {
+            if !self.handled.insert(message.id.clone()) {
                 continue;
             }
             let Ok(request) = decode(&message.body) else {
@@ -164,19 +205,15 @@ impl Phone {
             }) else {
                 continue;
             };
-            let relay = self.relay.as_ref().ok_or("not paired")?;
-            relay
-                .deposit(
-                    self.authenticator.identity(),
-                    &computer,
-                    Some(&reply_slot(&request)),
-                    response,
-                    DEFAULT_MESSAGE_TTL_SECS,
-                    clock(),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            answered += 1;
+            self.to_ack.retain(|id| *id != message.id);
+            self.unsent.push(Unsent {
+                request: message.id,
+                computer,
+                slot: reply_slot(&request),
+                envelope: response,
+                expires_at: clock() + DEFAULT_MESSAGE_TTL_SECS,
+            });
+            answered += self.send(clock()).await?;
         }
         Ok(answered)
     }

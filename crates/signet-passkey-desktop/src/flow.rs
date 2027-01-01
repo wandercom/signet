@@ -177,26 +177,6 @@ pub async fn handle(
 
     // From here the request goes to the phone.
     let now = clock();
-    let allowed = store.update(|state| {
-        state.recent.retain(|(_, at)| *at > now - 60 && *at <= now);
-        let count = state.recent.iter().filter(|(o, _)| o == origin).count();
-        if count >= MAX_PER_MINUTE {
-            return false;
-        }
-        state.recent.push((origin.to_owned(), now));
-        true
-    });
-    match allowed {
-        Ok(true) => {}
-        Ok(false) => {
-            return HostReply::error(
-                NOT_ALLOWED,
-                "This page has sent too many passkey requests to your phone. Wait a minute.",
-            )
-        }
-        Err(error) => return HostReply::error(NOT_ALLOWED, &error.to_string()),
-    }
-
     let identity = match store.identity() {
         Ok(identity) => identity,
         Err(error) => return HostReply::error(NOT_ALLOWED, &error.to_string()),
@@ -233,6 +213,28 @@ pub async fn handle(
 
     if envelope.len() > MAX_ENVELOPE_BYTES {
         return HostReply::native("the options are too large to send");
+    }
+
+    // Counted only now: a call handed back to the browser above costs the page
+    // nothing.
+    let allowed = store.update(|state| {
+        state.recent.retain(|(_, at)| *at > now - 60 && *at <= now);
+        let count = state.recent.iter().filter(|(o, _)| o == origin).count();
+        if count >= MAX_PER_MINUTE {
+            return false;
+        }
+        state.recent.push((origin.to_owned(), now));
+        true
+    });
+    match allowed {
+        Ok(true) => {}
+        Ok(false) => {
+            return HostReply::error(
+                NOT_ALLOWED,
+                "This page has sent too many passkey requests to your phone. Wait a minute.",
+            )
+        }
+        Err(error) => return HostReply::error(NOT_ALLOWED, &error.to_string()),
     }
 
     let slot = reply_slot(&envelope);
@@ -321,12 +323,21 @@ pub async fn handle(
     let Some(completed) = outcome else {
         return HostReply::error(NOT_ALLOWED, "No answer came from your phone in time.");
     };
-    if matches!(
-        completed,
-        Completed::Assertion { .. } | Completed::Attestation { .. }
-    ) {
-        // Remember that this site's passkey lives on the phone.
-        let _ = store.update(|state| state.sites.insert(rp_id.clone()));
+    // Remember that this site's passkey lives on the phone. Only for a new one:
+    // the owner may have taken the site off the list during a sign-in.
+    if matches!(completed, Completed::Attestation { .. }) {
+        if let Err(error) = store.update(|state| state.sites.insert(rp_id.clone())) {
+            // The site must not register a passkey that its sign-ins would
+            // never be sent to.
+            return HostReply::error(
+                "UnknownError",
+                &format!(
+                    "The passkey was not added to the site, because this computer could not \
+                     record that it is on your phone: {error}. Delete it on the phone, and try \
+                     again."
+                ),
+            );
+        }
     }
     let cred_props = create.is_some() && options["extensions"]["credProps"] == true;
     outcome_reply(completed, request.kind, cred_props)
