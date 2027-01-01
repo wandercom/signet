@@ -19,7 +19,8 @@ the closer look that lists cannot give a release nobody has examined yet:
     commit the package records, and that commit is one the registry recorded
     from the repository's own CI, or is on a branch or tag of that repository.
     A release that fails this and was then examined by hand is listed, with
-    what was found, in dependency_provenance_reviewed.json;
+    what was found, in dependency_provenance_reviewed.json. That settles exactly
+    the differences that were examined, in the archive with that checksum;
   - build scripts and proc-macros (code that runs at build time) are listed.
 
 This cannot prove a dependency is safe. It shows that none is on a public list,
@@ -31,7 +32,11 @@ cargo cache (`cargo fetch --locked`). Not part of `make check`.
 
     python3 -B scripts/dependency_provenance_check.py [--base REF] [--min-age-days N] [--all]
 
-Exit status 0 when nothing needs attention, 1 otherwise.
+Exit status 0 when nothing needs attention, 1 otherwise. An advisory for a
+package that is the same at the base ref is printed as "on base" and does not
+change the exit status, with --all either: this check is about what a change
+brings in, and `cargo audit` in CI covers the whole lockfile. A malicious-package
+record always needs attention.
 """
 
 from __future__ import annotations
@@ -93,6 +98,11 @@ def blob_id(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
+def fingerprint(differences: list[str]) -> str:
+    """Stands for a list of differences in dependency_provenance_reviewed.json."""
+    return hashlib.sha256("\n".join(sorted(differences)).encode(errors="surrogateescape")).hexdigest()
+
+
 def provenance(name: str, version: str, source: str, scratch: str, registry_commit: tuple[str, str] | None) -> list[str]:
     """Compare a package's published files with its repository. Returns problems."""
     info_path = os.path.join(source, ".cargo_vcs_info.json")
@@ -117,7 +127,7 @@ def provenance(name: str, version: str, source: str, scratch: str, registry_comm
             if git(["fetch", "-q", "--depth", "1", url, commit], work).returncode != 0:
                 return problems + [f"commit {commit[:10]} could not be fetched from {slug}"]
     tree = {}
-    for line in git(["ls-tree", "-r", commit], work).stdout.decode().splitlines():
+    for line in os.fsdecode(git(["ls-tree", "-r", "-z", commit], work).stdout).split("\0")[:-1]:
         meta, path = line.split("\t", 1)
         mode, _, oid = meta.split()
         tree[path] = (mode, oid)
@@ -129,7 +139,7 @@ def provenance(name: str, version: str, source: str, scratch: str, registry_comm
             prefix = "/".join(parts[:end])
             entry = tree.get(prefix)
             if entry and entry[0] == "120000" and depth < 6:
-                target = git(["cat-file", "blob", entry[1]], work).stdout.decode()
+                target = os.fsdecode(git(["cat-file", "blob", entry[1]], work).stdout)
                 resolved = os.path.normpath(os.path.join(os.path.dirname(prefix), target))
                 return lookup("/".join([resolved, *parts[end:]]), depth + 1)
         entry = tree.get(path)
@@ -187,7 +197,8 @@ def main() -> int:
         return 1
     base = packages(base_text.stdout)
     registry = sorted(key for key, (source, _) in current.items() if source and source.startswith("registry+"))
-    added = {key for key in registry if key not in base}
+    # A package can change its source or checksum and keep its version.
+    added = {key for key in registry if current[key] != base.get(key)}
     changed = registry if args.all else sorted(added)
     exceptions = json.loads((ROOT / "scripts" / "dependency_age_exceptions.json").read_text())
     reviewed = json.loads((ROOT / "scripts" / "dependency_provenance_reviewed.json").read_text())
@@ -236,15 +247,18 @@ def main() -> int:
                 trusted = meta.get("trustpub_data") or {}
                 recorded = (trusted["repository"], trusted["sha"]) if trusted.get("repository") and trusted.get("sha") else None
                 differences = provenance(name, version, source, scratch, recorded)
-                if differences and label in reviewed:
-                    # A person looked at exactly this release. Cargo.lock pins
-                    # its checksum, so the finding cannot go stale. Only the
-                    # difference from the source is settled by that; whatever
-                    # else is wrong still needs attention.
-                    print(f"  reviewed  {label}: {reviewed[label]}")
+                review = reviewed.get(label)
+                found = {"checksum": checksum, "differences": fingerprint(differences)}
+                if differences and review and found == {key: review[key] for key in found}:
+                    # A person looked at exactly this archive and exactly these
+                    # differences. Anything else, such as a source that can't
+                    # be fetched today, still needs attention.
+                    print(f"  reviewed  {label}: {review['found']}")
                     print(f"            (was: {'; '.join(differences)[:300]})")
                 else:
                     problems += differences
+                    if differences and review:
+                        problems.append(f"not what was reviewed (differences {found['differences']})")
                 manifest = open(os.path.join(source, "Cargo.toml")).read()
                 if os.path.exists(os.path.join(source, "build.rs")) or re.search(r'^build = "', manifest, re.M):
                     build_time.append(label + " (build script)")

@@ -1,32 +1,152 @@
 {
-  "aead@0.5.2": "Published from the head of release pull request 1285. The aead folder at that commit is the same git tree as tag aead-v0.5.2. Checked 2026-11-26.",
-  "signature@2.2.0": "Published from the head of release pull request 1397. Same git tree as tag signature-v2.2.0. Checked 2026-11-26.",
-  "universal-hash@0.5.1": "Published from the head of release pull request 1312. Same git tree as tag universal-hash-v0.5.1. Checked 2026-11-26.",
-  "aes-gcm@0.10.3": "Published from the head of release pull request 552. Same git tree as tag aes-gcm-v0.10.3. Checked 2026-11-26.",
-  "ed25519@2.2.3": "Published from the head of release pull request 748. Same git tree as tag ed25519/v2.2.3. Checked 2026-11-26.",
-  "pkcs8@0.10.2": "Published from the head of release pull request 983. Same git tree as tag pkcs8/v0.10.2. Checked 2026-11-26.",
-  "windows-core@0.62.2": "Published from the head of pull request 3787 in microsoft/windows-rs. The crate folder is the same git tree as default-branch commit d468916ac2. Checked 2026-11-26.",
-  "windows-result@0.4.1": "Published from the head of pull request 3787. Same git tree as default-branch commit d468916ac2. Checked 2026-11-26.",
-  "windows-strings@0.5.1": "Published from the head of pull request 3787. Same git tree as default-branch commit d468916ac2. Checked 2026-11-26.",
-  "windows-sys@0.61.2": "Published from the head of pull request 3787. Same git tree as default-branch commit d468916ac2. Checked 2026-11-26.",
-  "windows-targets@0.53.5": "Published from the head of pull request 3787. Same git tree as default-branch commit d468916ac2. Checked 2026-11-26.",
-  "windows-implement@0.60.2": "Published from the head of pull request 3787. Same git tree as default-branch commit 2670070e0a. Checked 2026-11-26.",
-  "windows-interface@0.59.3": "Published from the head of pull request 3787. Same git tree as default-branch commit 2670070e0a. Checked 2026-11-26.",
-  "windows-sys@0.60.2": "Published from the head of pull request 3629. Same git tree as default-branch commit 3d19e0068c. Checked 2026-11-26.",
-  "generic-array@0.14.7": "13 files differ from the repository only in line endings (published from a Windows checkout); 1 identical. Checked 2026-11-26.",
-  "half@2.7.1": "17 files differ only in line endings; 4 identical. Checked 2026-11-26.",
-  "nu-ansi-term@0.50.3": "All 25 files differ only in line endings. Checked 2026-11-26.",
-  "vcpkg@0.2.15": "486 files differ only in line endings; 345 identical. Checked 2026-11-26.",
-  "tracing@0.1.44": "The 41 files that are in the repository are identical, including all of src. The package also carries a test-macros folder that is not in the repository at that commit: 48 generated macro tests and one shell script, left in the maintainer's working directory from his hds/macro-gen branch. The manifest does not reference them (build = false), so nothing that depends on tracing compiles or runs them. Read 2026-11-26; no network, process or file-writing code in them beyond the script's own cargo check loop.",
-  "async-stream@0.3.6": "Packaged from a modified working tree. One difference: the tokio-test dev-dependency is commented out in the manifest, with a link to cargo issue 4242. Checked 2026-11-26.",
-  "idna@1.1.0": "Packaged from a modified working tree. One difference: the keyword no_std is spelled no-std in the manifest. Checked 2026-11-26.",
-  "percent-encoding@2.3.2": "Packaged from a modified working tree. One difference: the category no_std is spelled no-std in the manifest. Checked 2026-11-26.",
-  "webauthn-authenticator-rs@0.5.5": "Packaged from a modified working tree. One difference: webauthn-rs-core is a required dependency in the published manifest and optional in the repository. Test-only dependency here. Checked 2026-11-26.",
-  "http-body-util@0.1.3": "Marked as packaged from a modified working tree; every published file is identical to the repository. Checked 2026-11-26.",
-  "fallible-streaming-iterator@0.1.9": "Published before cargo recorded source commits. All 7 files identical to tag v0.1.9. Checked 2026-11-26.",
-  "foreign-types@0.3.2": "Published before cargo recorded source commits. All 5 files identical to tag v0.3.2. Checked 2026-11-26.",
-  "foreign-types-shared@0.1.1": "Published before cargo recorded source commits. All 4 files identical to the foreign-types-shared folder at tag v0.3.2. Checked 2026-11-26.",
-  "hex-conservative@0.2.2": "Records no source commit. All 19 files identical to tag hex-conservative-0.2.2. Checked 2026-11-26.",
-  "openssl-macros@0.1.1": "Declares no repository. All 4 files identical to the openssl-macros folder of rust-openssl/rust-openssl at the recorded commit 29d993ffaa. Checked 2026-11-26.",
-  "rand_core@0.9.5": "Manifest names rust-random/rand; the crate now lives in rust-random/rand_core. All 11 files identical to that repository at the recorded commit a34dab2669. Checked 2026-11-26."
+  "aead@0.5.2": {
+    "checksum": "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0",
+    "differences": "96e328c2a3551a6aafee7125b0621050bf2a8fbd834fde65a55a488c6962c6a9",
+    "found": "Published from the head of release pull request 1285. The aead folder at that commit is the same git tree as tag aead-v0.5.2. Checked 2026-11-26."
+  },
+  "signature@2.2.0": {
+    "checksum": "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de",
+    "differences": "4396cf5b794d6a41a0821e8991330cbf3be5371745383c4d963a3f25ff023111",
+    "found": "Published from the head of release pull request 1397. Same git tree as tag signature-v2.2.0. Checked 2026-11-26."
+  },
+  "universal-hash@0.5.1": {
+    "checksum": "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea",
+    "differences": "c740c3e4c29d7a1d88f4963e120c7b00af711308dc6df9b5ef49972a875d12fd",
+    "found": "Published from the head of release pull request 1312. Same git tree as tag universal-hash-v0.5.1. Checked 2026-11-26."
+  },
+  "aes-gcm@0.10.3": {
+    "checksum": "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1",
+    "differences": "e3475881f7a9d74d728bc15f0d3a5002c18efc89be08a752acad03805daf9eba",
+    "found": "Published from the head of release pull request 552. Same git tree as tag aes-gcm-v0.10.3. Checked 2026-11-26."
+  },
+  "ed25519@2.2.3": {
+    "checksum": "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53",
+    "differences": "7d314431e7d3ad00e1b4b896b2b4b7395cfc8634cd9978002e301c3bad6bcb12",
+    "found": "Published from the head of release pull request 748. Same git tree as tag ed25519/v2.2.3. Checked 2026-11-26."
+  },
+  "pkcs8@0.10.2": {
+    "checksum": "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7",
+    "differences": "49488d569555e6d0089e940c46828ffbe3da00bdb952ec613841ec8f8cbf54b7",
+    "found": "Published from the head of release pull request 983. Same git tree as tag pkcs8/v0.10.2. Checked 2026-11-26."
+  },
+  "windows-core@0.62.2": {
+    "checksum": "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb",
+    "differences": "12d3e8f73e2f95ad2d878ef390806662753ffe594767babc0dc3eb48cbe7568f",
+    "found": "Published from the head of pull request 3787 in microsoft/windows-rs. The crate folder is the same git tree as default-branch commit d468916ac2. Checked 2026-11-26."
+  },
+  "windows-result@0.4.1": {
+    "checksum": "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5",
+    "differences": "12d3e8f73e2f95ad2d878ef390806662753ffe594767babc0dc3eb48cbe7568f",
+    "found": "Published from the head of pull request 3787. Same git tree as default-branch commit d468916ac2. Checked 2026-11-26."
+  },
+  "windows-strings@0.5.1": {
+    "checksum": "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091",
+    "differences": "12d3e8f73e2f95ad2d878ef390806662753ffe594767babc0dc3eb48cbe7568f",
+    "found": "Published from the head of pull request 3787. Same git tree as default-branch commit d468916ac2. Checked 2026-11-26."
+  },
+  "windows-sys@0.61.2": {
+    "checksum": "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc",
+    "differences": "12d3e8f73e2f95ad2d878ef390806662753ffe594767babc0dc3eb48cbe7568f",
+    "found": "Published from the head of pull request 3787. Same git tree as default-branch commit d468916ac2. Checked 2026-11-26."
+  },
+  "windows-targets@0.53.5": {
+    "checksum": "4945f9f551b88e0d65f3db0bc25c33b8acea4d9e41163edf90dcd0b19f9069f3",
+    "differences": "12d3e8f73e2f95ad2d878ef390806662753ffe594767babc0dc3eb48cbe7568f",
+    "found": "Published from the head of pull request 3787. Same git tree as default-branch commit d468916ac2. Checked 2026-11-26."
+  },
+  "windows-implement@0.60.2": {
+    "checksum": "053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf",
+    "differences": "12d3e8f73e2f95ad2d878ef390806662753ffe594767babc0dc3eb48cbe7568f",
+    "found": "Published from the head of pull request 3787. Same git tree as default-branch commit 2670070e0a. Checked 2026-11-26."
+  },
+  "windows-interface@0.59.3": {
+    "checksum": "3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358",
+    "differences": "12d3e8f73e2f95ad2d878ef390806662753ffe594767babc0dc3eb48cbe7568f",
+    "found": "Published from the head of pull request 3787. Same git tree as default-branch commit 2670070e0a. Checked 2026-11-26."
+  },
+  "windows-sys@0.60.2": {
+    "checksum": "f2f500e4d28234f72040990ec9d39e3a6b950f9f22d3dba18416c35882612bcb",
+    "differences": "a94af2fd80ca92aa7ac4533b139e3b09c40dddc755735ff470c2007cc8eb5848",
+    "found": "Published from the head of pull request 3629. Same git tree as default-branch commit 3d19e0068c. Checked 2026-11-26."
+  },
+  "generic-array@0.14.7": {
+    "checksum": "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a",
+    "differences": "2f9da7733bf0748e892232fbac9f49d10db943a8ae295d51e2f159c45f52ea73",
+    "found": "13 files differ from the repository only in line endings (published from a Windows checkout); 1 identical. Checked 2026-11-26."
+  },
+  "half@2.7.1": {
+    "checksum": "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b",
+    "differences": "6655764705eeb14495085c17a6c858caf259e2d479457b816cd8b34997a4d549",
+    "found": "17 files differ only in line endings; 4 identical. Checked 2026-11-26."
+  },
+  "nu-ansi-term@0.50.3": {
+    "checksum": "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5",
+    "differences": "3ed0166acd4dae811c9b08b6c0800d7e2797d626e4634ad968b4ae75a0e56bb7",
+    "found": "All 25 files differ only in line endings. Checked 2026-11-26."
+  },
+  "vcpkg@0.2.15": {
+    "checksum": "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426",
+    "differences": "0fee295b44caad91f96fb7a8b8485a2673dfbf7b06d4091ca78e3adcbc937ff3",
+    "found": "486 files differ only in line endings; 345 identical. Checked 2026-11-26."
+  },
+  "tracing@0.1.44": {
+    "checksum": "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100",
+    "differences": "99da89f87025260417e34dfafaefbd795ba4d18c163f03b888a828bd73ef6a77",
+    "found": "The 41 files that are in the repository are identical, including all of src. The package also carries a test-macros folder that is not in the repository at that commit: 48 generated macro tests and one shell script, left in the maintainer's working directory from his hds/macro-gen branch. The manifest does not reference them (build = false), so nothing that depends on tracing compiles or runs them. Read 2026-11-26; no network, process or file-writing code in them beyond the script's own cargo check loop."
+  },
+  "async-stream@0.3.6": {
+    "checksum": "0b5a71a6f37880a80d1d7f19efd781e4b5de42c88f0722cc13bcb6cc2cfe8476",
+    "differences": "49927d513724c3d1eca053ad4bcb047ab53de59a0fe54108ac65b64a2a8b9884",
+    "found": "Packaged from a modified working tree. One difference: the tokio-test dev-dependency is commented out in the manifest, with a link to cargo issue 4242. Checked 2026-11-26."
+  },
+  "idna@1.1.0": {
+    "checksum": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
+    "differences": "3266e0bf3e061f971f763c48c582f3306ac269fa8e7f0cdee00185e59fe745ff",
+    "found": "Packaged from a modified working tree. One difference: the keyword no_std is spelled no-std in the manifest. Checked 2026-11-26."
+  },
+  "percent-encoding@2.3.2": {
+    "checksum": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+    "differences": "3266e0bf3e061f971f763c48c582f3306ac269fa8e7f0cdee00185e59fe745ff",
+    "found": "Packaged from a modified working tree. One difference: the category no_std is spelled no-std in the manifest. Checked 2026-11-26."
+  },
+  "webauthn-authenticator-rs@0.5.5": {
+    "checksum": "779e9c80ff248c7e12ea967f909249101f6e86f70fccd742d4b66c490c1710b4",
+    "differences": "72d5d81f8526cbfda6ff7765f088b73786c1f2233f49c63621f91e3a1cbc7414",
+    "found": "Packaged from a modified working tree. One difference: webauthn-rs-core is a required dependency in the published manifest and optional in the repository. Test-only dependency here. Checked 2026-11-26."
+  },
+  "http-body-util@0.1.3": {
+    "checksum": "b021d93e26becf5dc7e1b75b1bed1fd93124b374ceb73f43d4d4eafec896a64a",
+    "differences": "1ae4dfba312a8b62f5bf6c15128245377a9bb0eb9382539fdeee43e8c2a12a2e",
+    "found": "Marked as packaged from a modified working tree; every published file is identical to the repository. Checked 2026-11-26."
+  },
+  "fallible-streaming-iterator@0.1.9": {
+    "checksum": "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a",
+    "differences": "a15b5e319c4d4dd070be532610aa045a0f271d862bedbad518cb5e2608f60cd5",
+    "found": "Published before cargo recorded source commits. All 7 files identical to tag v0.1.9. Checked 2026-11-26."
+  },
+  "foreign-types@0.3.2": {
+    "checksum": "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1",
+    "differences": "a15b5e319c4d4dd070be532610aa045a0f271d862bedbad518cb5e2608f60cd5",
+    "found": "Published before cargo recorded source commits. All 5 files identical to tag v0.3.2. Checked 2026-11-26."
+  },
+  "foreign-types-shared@0.1.1": {
+    "checksum": "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b",
+    "differences": "a15b5e319c4d4dd070be532610aa045a0f271d862bedbad518cb5e2608f60cd5",
+    "found": "Published before cargo recorded source commits. All 4 files identical to the foreign-types-shared folder at tag v0.3.2. Checked 2026-11-26."
+  },
+  "hex-conservative@0.2.2": {
+    "checksum": "fda06d18ac606267c40c04e41b9947729bf8b9efe74bd4e82b61a5f26a510b9f",
+    "differences": "a15b5e319c4d4dd070be532610aa045a0f271d862bedbad518cb5e2608f60cd5",
+    "found": "Records no source commit. All 19 files identical to tag hex-conservative-0.2.2. Checked 2026-11-26."
+  },
+  "openssl-macros@0.1.1": {
+    "checksum": "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c",
+    "differences": "02462f16dcf86267f8ffd13deb67e44ad52a1b7a289d0bf5249f63bb4c853b6e",
+    "found": "Declares no repository. All 4 files identical to the openssl-macros folder of rust-openssl/rust-openssl at the recorded commit 29d993ffaa. Checked 2026-11-26."
+  },
+  "rand_core@0.9.5": {
+    "checksum": "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c",
+    "differences": "a69ba0b5464581c6e48e584fccc78e00dbdc7256958995405c77e74d23e98d0b",
+    "found": "Manifest names rust-random/rand; the crate now lives in rust-random/rand_core. All 11 files identical to that repository at the recorded commit a34dab2669. Checked 2026-11-26."
+  }
 }
