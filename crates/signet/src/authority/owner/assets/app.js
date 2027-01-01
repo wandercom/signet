@@ -187,14 +187,17 @@ function revealReview() {
 // Add the next requests to the list, and return them. Nothing, if the list has changed.
 async function loadMore() {
   const known=new Set(data.requests.map(p=>p.proposal_id));
-  let added=[];
+  let page, added;
   do {
-    const page=await api(look?'/api/find':'/api/requests',look?{...look,after:data.next}:{before:data.next});
+    page=await api(look?'/api/find':'/api/requests',look?{...look,after:data.next}:{before:data.next});
     if(page.policy_revision!==data.policy_revision || page.list!==data.list) return null;
     added=page.requests.filter(p=>!known.has(p.proposal_id));
-    data.requests.push(...added);
-    if(look) data.next=page.after; else {data.waiting=page.waiting; data.newest=page.newest; data.next=page.next;}
+    data.next=look?page.after:page.next;
   } while(data.next && !added.length);
+  // A page of repeats can count new arrivals. If the next fetch fails, the
+  // old "Decline all" button stays on screen and must keep its cutoff.
+  data.requests.push(...added);
+  if(!look) {data.waiting=page.waiting; data.newest=page.newest;}
   return added;
 }
 async function showMore() {

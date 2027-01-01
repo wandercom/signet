@@ -625,6 +625,31 @@ process.exitCode = 1; // Until they all ran: a page that never settles must not 
     }]);
   }
 
+  // The first page can repeat the dashboard rows while counting a new arrival.
+  // If the next page fails, "Decline all" still offers the old count.
+  let arrival;
+  page = await open(6, () => {
+    for (const request of waiting) {
+      request.filed += 10; // The cutoff is an ID, not the number waiting.
+      request.review.request_digest = request.filed.toString(16).padStart(64, '0');
+    }
+    arrival = waiting.shift();
+  });
+  waiting.unshift(arrival);
+  const fetchPage = page.context.fetch;
+  page.context.fetch = (path, init) => {
+    if (path === '/api/requests' && calls(path).length === 1) failing = path;
+    return fetchPage(path, init);
+  };
+  await page.press('more');
+  assert.deepEqual(calls('/api/requests').map(([, body]) => body.before), [16, 14]);
+  assert.equal(page.nodes.error.textContent, 'The service is away.');
+  assert.match(page.html(), /data-action="reject-all">Decline all 5</);
+  await page.press('reject-all');
+  assert.deepEqual(calls('/api/auth/begin').map(([, body]) => body), [
+    {purpose: 'reject_waiting', client_key: null, through: 15, list: '1.0'}
+  ]);
+
   // A request that came back to the list, by an undo or because a mute ended, loads the
   // whole list again, so that "Decline all" never counts one that the page didn't show.
   page = await open(5);
