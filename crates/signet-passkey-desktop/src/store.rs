@@ -22,6 +22,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// The folder's name, in the folder for per-user configuration.
+const FOLDER: &str = "signet-passkey";
 const KEY_FILE: &str = "machine-key.json";
 const STATE_FILE: &str = "state.json";
 const LOCK_FILE: &str = "state.lock";
@@ -66,10 +68,11 @@ struct KeyFile {
     secret: String,
 }
 
-fn encode_state(state: &State) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec_pretty(state).expect("settings serialize");
+fn encode_state(state: &State) -> Result<Vec<u8>, DesktopError> {
+    let mut bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| DesktopError::storage("encode settings", e))?;
     bytes.push(b'\n');
-    bytes
+    Ok(bytes)
 }
 
 /// The folder this computer's files live in.
@@ -84,23 +87,42 @@ impl Drop for KeyFile {
     }
 }
 
-/// The folder used when none is given: `SIGNET_PASSKEY_DIR` if set, otherwise
+fn variable(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The folder the environment names: `SIGNET_PASSKEY_DIR`, or on Linux one in
+/// `XDG_CONFIG_HOME`. A program started without that variable uses another.
+pub fn environment_dir() -> Option<PathBuf> {
+    variable("SIGNET_PASSKEY_DIR").or_else(|| {
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            return None;
+        }
+        // The specification says to ignore a relative path, which would name
+        // another folder in every working directory.
+        variable("XDG_CONFIG_HOME")
+            .filter(|folder| folder.is_absolute())
+            .map(|folder| folder.join(FOLDER))
+    })
+}
+
+/// The folder used when none is given: the one the environment names, otherwise
 /// the per-user configuration folder for this operating system.
 pub fn default_dir() -> Result<PathBuf, DesktopError> {
-    if let Some(dir) = std::env::var_os("SIGNET_PASSKEY_DIR").filter(|dir| !dir.is_empty()) {
-        return Ok(PathBuf::from(dir));
-    }
-    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let base = if cfg!(target_os = "windows") {
-        var("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        var("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
-    } else {
-        var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".config")))
+    let usual = || {
+        let base = if cfg!(target_os = "windows") {
+            variable("APPDATA")
+        } else if cfg!(target_os = "macos") {
+            variable("HOME").map(|home| home.join("Library/Application Support"))
+        } else {
+            variable("HOME").map(|home| home.join(".config"))
+        };
+        base.map(|base| base.join(FOLDER))
     };
-    base.map(|base| base.join("signet-passkey"))
+    environment_dir()
+        .or_else(usual)
         .ok_or_else(|| DesktopError::Storage("no home folder; pass --dir".into()))
 }
 
@@ -128,6 +150,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Wait until the names in `folder` are on disk.
 #[cfg(unix)]
 fn sync_folder(folder: &Path) -> std::io::Result<()> {
+    step("folder to be synced")?;
     use std::io::ErrorKind::{InvalidInput, Unsupported};
     match std::fs::File::open(folder)?.sync_all() {
         // Some file systems can't do this for a folder.
@@ -262,8 +285,10 @@ impl Store {
             kind: "signet-passkey-machine-key".into(),
             secret: signet_passkey::relay::encode(&identity.to_secret_bytes()),
         };
-        let mut key =
-            zeroize::Zeroizing::new(serde_json::to_vec_pretty(&key).expect("key file serializes"));
+        let mut key = zeroize::Zeroizing::new(
+            serde_json::to_vec_pretty(&key)
+                .map_err(|e| DesktopError::storage("encode machine key", e))?,
+        );
         key.push(b'\n');
         let settings = encode_state(&State {
             v: STATE_VERSION,
@@ -273,7 +298,7 @@ impl Store {
             sites: BTreeSet::new(),
             new_passkeys: true,
             recent: Vec::new(),
-        });
+        })?;
         self.set_up(&key, &settings)
             .map_err(|e| DesktopError::storage("set up", e))
             .map_err(|error| match self.clear_unfinished_setup() {
@@ -463,7 +488,7 @@ impl Store {
     }
 
     fn write_state(&self, state: &State) -> Result<(), DesktopError> {
-        let bytes = encode_state(state);
+        let bytes = encode_state(state)?;
         let temporary = self
             .dir
             .join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
@@ -478,7 +503,11 @@ impl Store {
                 std::fs::rename(&temporary, self.dir.join(STATE_FILE))
                     .map_err(|e| DesktopError::storage("replace settings", e))
             })
-            .map_err(|e| rollback_file(&temporary, "remove temporary settings", e))
+            .map_err(|e| rollback_file(&temporary, "remove temporary settings", e))?;
+        // Until the folder is on disk too, a power loss can bring back the old
+        // settings.
+        sync_folder(&self.dir)
+            .map_err(|e| DesktopError::storage("settings replaced, but perhaps not for good", e))
     }
 
     /// Hold the lock until the returned file is dropped. The operating system

@@ -240,7 +240,7 @@ MUTATIONS = [
      "if count >= MAX_PER_MINUTE {", "if false {",
      "one_page_cannot_flood_the_phone"),
     ("pairing saved only with the code on the phone", "signet-passkey-desktop/src/pair.rs",
-     "if typed != expected {", "if false {",
+     "if !bool::from(typed.as_bytes().ct_eq(expected.as_bytes())) {", "if false {",
      "a_wrong_code_saves_nothing"),
     ("machine key file is private", "signet-passkey-desktop/src/store.rs",
      "options.mode(0o600);", "options.mode(0o644);",

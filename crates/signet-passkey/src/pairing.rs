@@ -22,7 +22,7 @@ use crate::{
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const TICKET_PREFIX: &str = "signet-pair:";
 const MAX_NAME: usize = 60;
@@ -125,10 +125,17 @@ impl std::fmt::Debug for PairingTicket {
     }
 }
 
+/// However reading or answering a ticket ends, its secret is cleared.
+impl Drop for PairingTicket {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
 impl PairingTicket {
     /// The string form shown to the other device.
     pub fn encode(&self) -> String {
-        let json = serde_json::to_vec(self).expect("ticket serializes");
+        let json = Zeroizing::new(serde_json::to_vec(self).expect("ticket serializes"));
         format!("{TICKET_PREFIX}{}", b64(&json))
     }
 
@@ -137,7 +144,7 @@ impl PairingTicket {
             .trim()
             .strip_prefix(TICKET_PREFIX)
             .ok_or(PasskeyError::Pairing("not a pairing ticket"))?;
-        let ticket: Self = serde_json::from_slice(&unb64(body)?)
+        let ticket: Self = serde_json::from_slice(&Zeroizing::new(unb64(body)?))
             .map_err(|_| PasskeyError::Pairing("ticket contents"))?;
         if ticket.v != PROTOCOL_VERSION {
             return Err(PasskeyError::Unsupported("protocol version"));
@@ -153,10 +160,8 @@ impl PairingTicket {
     /// Where on the relay the reply to this ticket is left. Derived from the
     /// one-time secret, so only a device that read the ticket can find it.
     pub fn rendezvous_id(&self) -> Result<String, PasskeyError> {
-        let mut secret = unb64(&self.secret)?;
-        let id = crate::relay::rendezvous_id(&secret);
-        secret.zeroize();
-        Ok(id)
+        let secret = Zeroizing::new(unb64(&self.secret)?);
+        Ok(crate::relay::rendezvous_id(&secret))
     }
 }
 
@@ -199,7 +204,6 @@ pub struct PairingOffer {
 impl Drop for PairingOffer {
     fn drop(&mut self) {
         self.secret.zeroize();
-        self.ticket.secret.zeroize();
     }
 }
 
@@ -299,7 +303,7 @@ pub fn accept_ticket(
     if !valid_name(&ticket.issuer_name) {
         return Err(PasskeyError::Pairing("device name"));
     }
-    let mut secret = unb64(&ticket.secret)?;
+    let secret = Zeroizing::new(unb64(&ticket.secret)?);
     if secret.len() != 32 {
         return Err(PasskeyError::Pairing("ticket contents"));
     }
@@ -328,7 +332,6 @@ pub fn accept_ticket(
         mac: hex::encode(mac(&secret, &message)),
         sig: b64(&identity.sign(&message)?),
     };
-    secret.zeroize();
     let accept = serde_json::to_vec(&accept).map_err(|_| PasskeyError::Pairing("reply"))?;
     let (enc, ct) = ticket.issuer.seal(
         &reply_info(&ticket.pairing_id, &ticket.issuer),
@@ -343,13 +346,13 @@ pub fn accept_ticket(
     .map_err(|_| PasskeyError::Pairing("reply"))?;
     Ok((
         Pairing {
-            id: ticket.pairing_id,
-            peer: ticket.issuer,
-            peer_name: ticket.issuer_name,
+            id: ticket.pairing_id.clone(),
+            peer: ticket.issuer.clone(),
+            peer_name: ticket.issuer_name.clone(),
             peer_role: ticket.issuer_role,
             created_at: now,
             revoked: false,
-            relay: ticket.relay,
+            relay: ticket.relay.clone(),
             confirm_nonce: nonce,
         },
         reply,

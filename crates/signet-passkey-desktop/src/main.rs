@@ -105,7 +105,9 @@ fn native_host() -> i32 {
     };
     drop(input);
     let send = |reply: &HostReply, id: &str| {
-        let _ = native::write_message(&mut std::io::stdout().lock(), &reply.to_message(id));
+        let _ = reply
+            .to_message(id)
+            .and_then(|message| native::write_message(&mut std::io::stdout().lock(), &message));
     };
     let request: HostRequest = match serde_json::from_slice(&request) {
         Ok(request) => request,
@@ -173,7 +175,7 @@ async fn run(cli: Cli) -> Result<(), DesktopError> {
             println!("Open Signet on the phone and scan or paste this ticket.");
             println!("It works once and expires in 10 minutes. Anyone who sees it can pair");
             println!("in your place, so show it only to your own phone.\n");
-            println!("{}\n", started.ticket);
+            println!("{}\n", *started.ticket);
             println!("Waiting for the phone...");
             let Some(answered) = started.wait(&system_now).await? else {
                 return Err(DesktopError::Other(
@@ -288,7 +290,11 @@ async fn run(cli: Cli) -> Result<(), DesktopError> {
                 None => std::env::var_os("HOME")
                     .map(PathBuf::from)
                     .and_then(|home| {
-                        let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+                        let config_home = ["CHROME_CONFIG_HOME", "XDG_CONFIG_HOME"]
+                            .into_iter()
+                            .filter_map(std::env::var_os)
+                            .map(PathBuf::from)
+                            .find(|folder| folder.is_absolute());
                         browser::manifest_dir(browser, &home, config_home.as_deref())
                     })
                     .ok_or_else(|| {
@@ -303,12 +309,9 @@ async fn run(cli: Cli) -> Result<(), DesktopError> {
                 .and_then(std::fs::canonicalize)
                 .map_err(|e| DesktopError::Other(format!("cannot locate this program: {e}")))?;
             // The browser may start without the install command's arguments
-            // or environment, so carry an override in the launcher.
-            let custom = cli.dir.as_deref().or_else(|| {
-                let env_override = cfg!(unix)
-                    && std::env::var_os("SIGNET_PASSKEY_DIR").is_some_and(|dir| !dir.is_empty());
-                env_override.then(|| store.dir())
-            });
+            // or environment, so carry a folder they chose in the launcher.
+            let chosen = cli.dir.is_some() || (cfg!(unix) && store::environment_dir().is_some());
+            let custom = chosen.then(|| store.dir());
             let written = browser::install(&folder, &program, &extension_id, custom)?;
             println!("Wrote {}", written.display());
             println!("Host name: {HOST_NAME}");

@@ -131,6 +131,12 @@ pub async fn handle(
     if request.mediation.as_deref() == Some("silent") {
         return HostReply::native("the page asked for no prompt");
     }
+    if !matches!(
+        request.mediation.as_deref(),
+        None | Some("optional" | "required")
+    ) {
+        return HostReply::native("the page asked for another kind of prompt");
+    }
     let (Some(origin), Some(options)) = (request.origin.as_deref(), request.options.as_ref())
     else {
         return HostReply::native("incomplete request");

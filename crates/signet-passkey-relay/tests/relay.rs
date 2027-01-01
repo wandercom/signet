@@ -426,6 +426,27 @@ async fn messages_expire_and_sizes_and_counts_are_bounded() {
     assert_eq!(too_many.status, StatusCode::BAD_REQUEST);
 }
 
+// The page limit is fixed, and the message limit is a setting that can exceed it.
+#[tokio::test]
+async fn a_message_that_no_page_can_hold_is_refused() {
+    let h = harness_with(|config| config.max_message_bytes = 1024 * 1024);
+    let (phone, computer) = (SoftwareIdentity::generate(), SoftwareIdentity::generate());
+    h.poll(&phone, &[&computer]).await;
+    let largest = |fits: bool| if fits { 392_000 } else { 393_200 };
+    for (fits, status) in [
+        (false, StatusCode::PAYLOAD_TOO_LARGE),
+        (true, StatusCode::ACCEPTED),
+    ] {
+        let body = vec![7u8; largest(fits)];
+        let reply = h.deposit(&computer, &phone, None, &body).await;
+        assert_eq!(reply.status, status);
+    }
+    let after = h.deposit(&computer, &phone, None, b"after").await;
+    assert_eq!(after.status, StatusCode::ACCEPTED);
+    let page = h.poll(&phone, &[&computer]).await;
+    assert_eq!(bodies(&page)[0].len(), largest(true));
+}
+
 #[tokio::test]
 async fn the_relay_holds_a_bounded_amount_for_everyone_together() {
     let h = harness_with(|config| config.max_total_bytes = 10);

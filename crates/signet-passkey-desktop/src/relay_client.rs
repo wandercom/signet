@@ -212,9 +212,10 @@ impl RelayClient {
         now: i64,
     ) -> impl Future<Output = Result<PollResponse, DesktopError>> + Send + 'a {
         let path = poll_path(&identity.public().fingerprint());
-        let body = serde_json::to_vec(request).expect("poll request serializes");
         let wait = Duration::from_secs(request.wait_secs);
-        let prepared = self.signed(identity, path, body, wait, now);
+        let prepared = serde_json::to_vec(request)
+            .map_err(|e| DesktopError::Other(format!("could not encode the request: {e}")))
+            .and_then(|body| self.signed(identity, path, body, wait, now));
         async move {
             let (status, body) = self.send(prepared?).await?;
             if status != StatusCode::OK {

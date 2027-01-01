@@ -360,13 +360,19 @@ async fn deposit(
         id: random_id(),
         expires_at: now + ttl,
     };
-    mailbox.queue.push(Stored {
+    let stored = Stored {
         id: receipt.id.clone(),
         from: caller.fingerprint,
         slot: query.slot,
         body: Body::new(body.to_vec(), &message_bytes),
         expires_at: receipt.expires_at,
-    });
+    };
+    // A message that no page can hold would never be read, and would keep back
+    // every one after it. `max_message_bytes` may be set that high.
+    if !poll_page(std::iter::once(&stored)).is_ok_and(|page| !page.messages.is_empty()) {
+        return Err(Reject::TooLarge);
+    }
+    mailbox.queue.push(stored);
     mailbox.signal.send_modify(|version| *version += 1);
     Ok((StatusCode::ACCEPTED, Json(receipt)).into_response())
 }

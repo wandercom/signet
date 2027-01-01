@@ -60,7 +60,10 @@ impl Profile {
     }
 
     fn install(&self, env_dir: Option<&Path>, flag_dir: Option<&Path>) -> TestResult<PathBuf> {
-        let mut command = self.cli(env_dir);
+        self.install_with(self.cli(env_dir), flag_dir)
+    }
+
+    fn install_with(&self, mut command: Command, flag_dir: Option<&Path>) -> TestResult<PathBuf> {
         if let Some(dir) = flag_dir {
             command.arg("--dir").arg(dir);
         }
@@ -131,9 +134,54 @@ fn unset_and_empty_directory_install_the_executable_directly() -> TestResult {
     // D2: either default case acquiring a launcher changes the manifest path.
     for env_dir in [None, Some(Path::new(""))] {
         let profile = Profile::new()?;
-        let program = profile.install(env_dir, None)?;
+        let mut command = profile.cli(env_dir);
+        command.env_remove("XDG_CONFIG_HOME");
+        let program = profile.install_with(command, None)?;
         assert_eq!(program, profile.binary, "SIGNET_PASSKEY_DIR = {env_dir:?}");
     }
+    Ok(())
+}
+
+// The browser may be started without the variable the settings were found by.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn manifest_host_keeps_the_store_found_through_the_configuration_folder() -> TestResult {
+    let profile = Profile::new()?;
+    profile.seed(None, "configured.test")?;
+    let usual = |program: &Path| {
+        let mut command = profile.command(program);
+        command.env_remove("XDG_CONFIG_HOME");
+        command
+    };
+    let init = [
+        "init",
+        "--name",
+        "usual",
+        "--relay",
+        "http://127.0.0.1:8080",
+    ];
+    run(usual(&profile.binary).args(init))?;
+    run(usual(&profile.binary).args(["sites", "add", "usual.test"]))?;
+    let program = profile.install(None, None)?;
+    let listing = run(usual(&program).args(["sites", "list"]))?;
+    assert_eq!(String::from_utf8(listing)?.trim(), "configured.test");
+    Ok(())
+}
+
+// A relative path would mean another store in every working directory.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_relative_configuration_folder_is_ignored() -> TestResult {
+    let profile = Profile::new()?;
+    let relative = |arguments: &[&str]| {
+        let mut command = profile.cli(None);
+        command.env("XDG_CONFIG_HOME", "relative").args(arguments);
+        run(&mut command)
+    };
+    relative(&["init", "--name", "a", "--relay", "http://127.0.0.1:8080"])?;
+    assert!(!profile.home.path().join("relative").exists());
+    let usual = profile.home.path().join(".config/signet-passkey");
+    assert!(usual.join("state.json").is_file());
     Ok(())
 }
 
@@ -145,10 +193,20 @@ fn the_manifest_goes_where_the_browser_keeps_its_configuration() -> TestResult {
     let manifest = "chromium/NativeMessagingHosts/io.github.jmcentire.signet_passkey.json";
     let install = ["browser", "install", "--extension-id", EXTENSION_ID];
     let profile = Profile::new()?;
+    profile.seed(None, "site.test")?;
     let mut command = profile.cli(None);
     run(command.args(install).args(["--browser", "chromium"]))?;
     assert!(profile.config.path().join(manifest).is_file());
     assert!(!profile.home.path().join(".config").exists());
+
+    // Chrome's own variable comes first.
+    let chrome = tempfile::tempdir()?;
+    fs::remove_file(profile.config.path().join(manifest))?;
+    let mut command = profile.cli(None);
+    command.env("CHROME_CONFIG_HOME", chrome.path());
+    run(command.args(install).args(["--browser", "chromium"]))?;
+    assert!(chrome.path().join(manifest).is_file());
+    assert!(!profile.config.path().join(manifest).exists());
 
     // Unset, empty and relative all mean the default, as the specification says.
     for config in [None, Some(""), Some("relative")] {

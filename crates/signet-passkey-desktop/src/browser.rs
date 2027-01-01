@@ -25,8 +25,9 @@ pub fn is_extension_id(id: &str) -> bool {
 /// The per-user folder `browser` reads native-messaging manifests from, on
 /// macOS and Linux. `None` on Windows, where Chrome uses the registry.
 ///
-/// `config_home` is the value of `XDG_CONFIG_HOME`. On Linux the browsers keep
-/// their profiles there instead of in `~/.config`, if it is an absolute path.
+/// `config_home` is the value of `CHROME_CONFIG_HOME`, or else of
+/// `XDG_CONFIG_HOME`. On Linux the browsers keep their profiles there instead of
+/// in `~/.config`, if it is an absolute path.
 pub fn manifest_dir(browser: Browser, home: &Path, config_home: Option<&Path>) -> Option<PathBuf> {
     let (mac, linux) = match browser {
         Browser::Chrome => ("Google/Chrome", "google-chrome"),
@@ -96,8 +97,8 @@ pub fn install(
         .ok_or_else(|| DesktopError::Other("the program path is not UTF-8".into()))?;
     std::fs::create_dir_all(folder).map_err(|e| DesktopError::storage("create folder", e))?;
     let path = folder.join(format!("{HOST_NAME}.json"));
-    let mut body =
-        serde_json::to_vec_pretty(&manifest(target, extension_id)).expect("manifest serializes");
+    let mut body = serde_json::to_vec_pretty(&manifest(target, extension_id))
+        .map_err(|e| DesktopError::storage("write manifest", e))?;
     body.push(b'\n');
     std::fs::write(&path, body).map_err(|e| DesktopError::storage("write manifest", e))?;
     Ok(path)
@@ -113,8 +114,10 @@ fn write_launcher(store_dir: &Path, program: &Path) -> Result<PathBuf, DesktopEr
             .ok_or_else(|| DesktopError::Other("a path contains a quote or is not UTF-8".into()))?;
         Ok(format!("'{text}'"))
     };
-    let store_dir = std::fs::canonicalize(store_dir)
-        .map_err(|e| DesktopError::storage("settings folder", e))?;
+    let store_dir = std::fs::canonicalize(store_dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => DesktopError::NotInitialized,
+        _ => DesktopError::storage("settings folder", e),
+    })?;
     let script = format!(
         "#!/bin/sh\nSIGNET_PASSKEY_DIR={} exec {} \"$@\"\n",
         quoted(&store_dir)?,

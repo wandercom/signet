@@ -90,12 +90,19 @@ impl HostReply {
     }
 
     /// The message as sent: the reply with the protocol version and request id.
-    pub fn to_message(&self, id: &str) -> serde_json::Value {
-        let mut value = serde_json::to_value(self).expect("reply serializes");
-        let object = value.as_object_mut().expect("reply is an object");
-        object.insert("v".into(), HOST_PROTOCOL.into());
-        object.insert("id".into(), id.into());
-        value
+    pub fn to_message(&self, id: &str) -> std::io::Result<serde_json::Value> {
+        #[derive(serde::Serialize)]
+        struct Message<'a> {
+            v: u8,
+            id: &'a str,
+            #[serde(flatten)]
+            reply: &'a HostReply,
+        }
+        Ok(serde_json::to_value(Message {
+            v: HOST_PROTOCOL,
+            id,
+            reply: self,
+        })?)
     }
 }
 
@@ -121,7 +128,7 @@ pub fn read_message(input: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
 
 /// Write one message.
 pub fn write_message(output: &mut impl Write, message: &serde_json::Value) -> std::io::Result<()> {
-    let body = serde_json::to_vec(message).expect("message serializes");
+    let body = serde_json::to_vec(message)?;
     output.write_all(&(body.len() as u32).to_ne_bytes())?;
     output.write_all(&body)?;
     output.flush()
@@ -138,10 +145,12 @@ mod tests {
             phone: "Jeremy's phone".into(),
             expires_at: 99,
         };
-        write_message(&mut wire, &reply.to_message("call-1")).unwrap();
+        write_message(&mut wire, &reply.to_message("call-1").unwrap()).unwrap();
         write_message(
             &mut wire,
-            &HostReply::native("not paired").to_message("call-1"),
+            &HostReply::native("not paired")
+                .to_message("call-1")
+                .unwrap(),
         )
         .unwrap();
         let mut reader = wire.as_slice();

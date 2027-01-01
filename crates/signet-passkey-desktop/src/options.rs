@@ -27,8 +27,19 @@ pub enum OptionsError {
     TooLarge,
 }
 
+/// The one kind of credential there is. A list that names another, or names
+/// none, is for the browser to judge: dropping the entry could turn a list of
+/// allowed passkeys into "any passkey".
+#[derive(serde::Deserialize)]
+enum CredentialType {
+    #[serde(rename = "public-key")]
+    PublicKey,
+}
+
 #[derive(serde::Deserialize)]
 struct Descriptor {
+    #[serde(rename = "type")]
+    _type: CredentialType,
     id: String,
 }
 
@@ -48,6 +59,8 @@ struct User {
 
 #[derive(serde::Deserialize)]
 struct Parameter {
+    #[serde(rename = "type")]
+    _type: CredentialType,
     alg: i64,
 }
 
@@ -214,6 +227,42 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_names_another_credential_type_is_left_to_the_browser() {
+        let create = |parameter: serde_json::Value, excluded: serde_json::Value| {
+            parse_create(&json!({
+                "rp": { "name": "Example" },
+                "user": { "id": "dQ", "name": "ada", "displayName": "Ada" },
+                "challenge": "Yw",
+                "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }, parameter],
+                "excludeCredentials": [excluded]
+            }))
+        };
+        let get = |allowed: serde_json::Value| {
+            parse_get(&json!({ "challenge": "Yw", "allowCredentials": [allowed] }))
+        };
+        let parameter = json!({ "type": "public-key", "alg": -257 });
+        let descriptor = json!({ "type": "public-key", "id": "aWQ" });
+        assert!(create(parameter.clone(), descriptor.clone()).is_ok());
+        assert!(get(descriptor.clone()).is_ok());
+        for other in [
+            json!("password"),
+            json!("Public-Key"),
+            json!(""),
+            json!(null),
+        ] {
+            let with = |mut entry: serde_json::Value| {
+                entry["type"] = other.clone();
+                entry
+            };
+            assert!(create(with(parameter.clone()), descriptor.clone()).is_err());
+            assert!(create(parameter.clone(), with(descriptor.clone())).is_err());
+            assert!(get(with(descriptor.clone())).is_err());
+        }
+        assert!(create(json!({ "alg": -7 }), descriptor).is_err());
+        assert!(get(json!({ "id": "aWQ" })).is_err());
+    }
+
+    #[test]
     fn malformed_and_oversized_options_are_told_apart() {
         assert_eq!(
             parse_get(&json!({ "rpId": "example.com" })),
@@ -223,7 +272,9 @@ mod tests {
             parse_get(&json!({ "challenge": 7 })),
             Err(OptionsError::Malformed)
         );
-        let many: Vec<_> = (0..65).map(|n| json!({ "id": format!("id{n}") })).collect();
+        let many: Vec<_> = (0..65)
+            .map(|n| json!({ "type": "public-key", "id": format!("id{n}") }))
+            .collect();
         assert_eq!(
             parse_get(&json!({ "challenge": "Yw", "allowCredentials": many })),
             Err(OptionsError::TooLarge)

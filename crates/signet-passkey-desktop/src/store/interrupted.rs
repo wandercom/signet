@@ -162,7 +162,7 @@ fn a_setup_killed_at_any_step_can_be_run_again_or_had_finished() {
     }
     // The first and last points, so that the loop can't pass by doing nothing.
     assert_eq!(places.first().unwrap(), "folder created");
-    assert_eq!(places.last().unwrap(), "setup folder removed");
+    assert_eq!(places.last().unwrap(), "folder to be synced");
     // Nothing is finished until the second file, the key, is in place, and
     // from then on it always is.
     let key = places
@@ -201,7 +201,7 @@ fn a_recovery_killed_at_any_step_can_be_run_again() {
         places.push(place);
     }
     assert!(places.iter().any(|place| place == "settings taken back"));
-    assert_eq!(places.last().unwrap(), "setup folder removed");
+    assert_eq!(places.last().unwrap(), "folder to be synced");
 }
 
 #[test]
@@ -257,4 +257,18 @@ fn a_folder_of_another_account_is_refused() {
     assert!(check_private_folder(&dir, account).is_ok());
     let refused = check_private_folder(&dir, account + 1).unwrap_err();
     assert!(refused.to_string().contains("another account"));
+}
+
+#[test]
+fn a_change_is_reported_saved_only_once_the_folder_is_on_disk() {
+    let scratch = tempfile::tempdir().unwrap();
+    let store = Store::open(scratch.path().join("signet"));
+    store.init("Laptop", RELAY).unwrap();
+    CUT.set(Some((0, Cut::Fail)));
+    let saved = store.update(|state| state.new_passkeys = false);
+    assert!(CUT.take().is_none(), "the folder was not synced");
+    assert!(saved.unwrap_err().to_string().contains("replaced"));
+    // What was replaced is whole, and the change can be made again.
+    assert!(!store.load().unwrap().new_passkeys);
+    store.update(|state| state.new_passkeys = true).unwrap();
 }

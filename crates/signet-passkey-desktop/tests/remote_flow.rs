@@ -335,12 +335,14 @@ async fn a_sign_in_that_must_not_prompt_or_cannot_be_carried_stays_with_the_brow
         .store
         .update(|state| state.sites.insert(SITE.to_owned()))
         .unwrap();
-    // The page asked for an answer without a prompt.
+    // The page asked for an answer without a prompt, or at once.
     let get = json!({ "challenge": "Y2hhbGxlbmdl", "rpId": SITE });
-    let mut silent = request("get", ORIGIN, get.clone());
-    silent.mediation = Some("silent".into());
-    let reply = world.call(&mut owner, silent).await;
-    assert!(is_native(&reply), "{reply:?}");
+    for mediation in ["silent", "immediate"] {
+        let mut call = request("get", ORIGIN, get.clone());
+        call.mediation = Some(mediation.into());
+        let reply = world.call(&mut owner, call).await;
+        assert!(is_native(&reply), "{mediation}: {reply:?}");
+    }
     // Each id is allowed, and together they are more than the relay carries.
     let mut large = get;
     large["allowCredentials"] = (0..64)
@@ -681,6 +683,57 @@ async fn pairing_the_same_phone_again_replaces_its_record_and_unpairing_removes_
     assert!(pair::unpair(&world.store, "Test phone").unwrap().is_empty());
 }
 
+/// Pair `store` with one more phone, or with the same one again.
+async fn pair_with(store: &Store, phone: &mut Phone) {
+    let started = pair::start(store, system_now()).unwrap();
+    let code = phone.pair(&started.ticket, system_now()).await.unwrap();
+    let answered = started.wait(&system_now).await.unwrap().unwrap();
+    answered.confirm(store, &code).unwrap();
+}
+
+#[tokio::test]
+async fn pairing_the_first_phone_again_keeps_it_first() {
+    let mut world = paired().await;
+    pair_with(&world.store, &mut Phone::new("Second phone")).await;
+    let before = world.store.load().unwrap().pairings;
+    pair_with(&world.store, &mut world.phone).await;
+    let after = world.store.load().unwrap();
+    assert_eq!(after.pairings.len(), 2);
+    assert_ne!(
+        after.pairings[0].id, before[0].id,
+        "the record is the new one"
+    );
+    assert_eq!(after.pairings[1], before[1]);
+    let first = after.active_pairing().unwrap().peer.fingerprint();
+    assert_eq!(first, world.phone.fingerprint());
+}
+
+#[tokio::test]
+async fn a_name_two_phones_share_unpairs_neither() {
+    let world = paired().await;
+    let mut other = Phone::new("Test phone");
+    pair_with(&world.store, &mut other).await;
+    let before = world.store.load().unwrap();
+    let refused = pair::unpair(&world.store, "Test phone").unwrap_err();
+    for phone in [&world.phone, &other] {
+        assert!(refused.to_string().contains(&phone.fingerprint()));
+    }
+    assert_eq!(world.store.load().unwrap(), before);
+
+    // An id comes before a name, which the other phone chose itself.
+    let id = before.pairings[0].id.clone();
+    world
+        .store
+        .update(|state| state.pairings[1].peer_name = id.clone())
+        .unwrap();
+    assert_eq!(pair::unpair(&world.store, &id).unwrap(), ["Test phone"]);
+    let left = world.store.load().unwrap().pairings;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].peer.fingerprint(), other.fingerprint());
+    let fingerprint = other.fingerprint();
+    assert_eq!(pair::unpair(&world.store, &fingerprint).unwrap(), [id]);
+}
+
 #[tokio::test]
 async fn the_status_any_page_can_ask_for_names_nobody() {
     let world = paired().await;
@@ -689,7 +742,7 @@ async fn the_status_any_page_can_ask_for_names_nobody() {
     let mut nothing = |_: &HostReply| {};
     let reply = flow::handle(&world.store, status, &system_now, &mut nothing).await;
     assert_eq!(
-        reply.to_message("s"),
+        reply.to_message("s").unwrap(),
         json!({ "v": 1, "id": "s", "result": "status", "paired": true, "new_passkeys": true })
     );
 }
