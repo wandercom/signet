@@ -400,7 +400,9 @@ The same author wrote the code and its tests, so four outside checks were added.
   page received objects of the standard types, that a denial arrives as
   `NotAllowedError`, and that calls not meant for the phone still reach the
   browser's own authenticator. It needs a browser, so it is not part of
-  `make check`; run it with `make passkey-e2e`.
+  `make check`; run it with `make passkey-e2e`. It last passed on November 26,
+  2026. The extension changed on January 1, 2027 and has not been through a real
+  browser since, only through `scripts/test_passkey_extension.cjs`.
 - **Disabled checks must break a test.** `scripts/passkey_mutation_check.py`
   switches off each of 63 security checks in turn, across the three crates, in
   a temporary copy of the workspace, and runs the tests. 62 cause a test to
