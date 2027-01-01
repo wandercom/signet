@@ -9,7 +9,8 @@ Status: a tested reference, loaded unpacked. It is not packaged, signed or
 published. The phone app it is meant to talk to does not exist yet; tests use a
 simulator. **Do not use it to create a passkey for a real account:** the
 simulator loses its keys when it exits, and the authenticator identifier sites
-would record is provisional.
+would record is provisional. Until both are settled the manifest limits the
+extension to `http://localhost`.
 
 ## Parts
 
@@ -26,15 +27,17 @@ worker.
 
 ## Permissions
 
-`nativeMessaging`, to start the local program, and content scripts on `https`
-pages and `http://localhost`. It reads no page content and makes no network
-requests of its own.
+`nativeMessaging`, to start the local program, and content scripts on
+`http://localhost`. It reads no page content and makes no network requests of
+its own.
 
 ## Loading it
 
 1. Open the browser's extensions page, switch on developer mode, choose "Load
    unpacked" and pick this folder. Note the 32-letter id shown.
-2. Run `signet-passkey browser install --extension-id <id>`.
+2. Run `signet-passkey browser install --extension-id <id>`. That is for Chrome.
+   For another browser add `--browser` with `chromium`, `chrome-for-testing`,
+   `brave` or `edge`, because each one looks in a folder of its own.
 
 `make passkey-e2e` does this in a throwaway profile and checks the whole chain.
 `node scripts/test_passkey_extension.cjs` checks the scripts' rules without a

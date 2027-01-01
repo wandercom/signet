@@ -20,6 +20,8 @@
   // How long the bridge has to say it is there before a call is left to the
   // browser.
   const BRIDGE_MS = 1500;
+  // How long an answer about whether a phone is paired is reused.
+  const STATUS_MS = 10000;
   const browser = {
     create: CredentialsContainer.prototype.create,
     get: CredentialsContainer.prototype.get,
@@ -51,11 +53,17 @@
       const post = message =>
         window.postMessage({ channel: CHANNEL, to: 'bridge', id, ...message }, window.location.origin);
       const timer = setTimeout(() => {
-        if (waiting.delete(id)) resolve({ result: 'native' });
+        if (waiting.delete(id)) settle({ result: 'native' });
       }, BRIDGE_MS);
-      waiting.set(id, { settle: resolve, timer });
+      let abort;
+      // However the call ends, it stops listening to the page's signal.
+      const settle = reply => {
+        if (abort) signal.removeEventListener('abort', abort);
+        resolve(reply);
+      };
+      waiting.set(id, { settle, timer });
       if (signal) {
-        const abort = () => {
+        abort = () => {
           if (!waiting.delete(id)) return;
           clearTimeout(timer);
           post({ type: 'cancel' });
@@ -122,6 +130,13 @@
     };
   }
 
+  // Extensions a site can insist on. The phone has neither, so the browser
+  // decides what becomes of the call. Others are optional, and a site is
+  // prepared for an answer without them.
+  const insistsOnExtension = ({ extensions }) => Boolean(extensions) && (
+    (extensions.largeBlob && extensions.largeBlob.support === 'required') ||
+    extensions.enforceCredentialProtectionPolicy === true);
+
   function requestJSON(options) {
     return {
       challenge: encode(options.challenge),
@@ -181,6 +196,7 @@
     if (!publicKey || options.mediation === 'conditional') return fallback();
     let json;
     try {
+      if (type === 'create' && insistsOnExtension(publicKey)) return fallback();
       json = type === 'create' ? creationJSON(publicKey) : requestJSON(publicKey);
     } catch {
       return fallback();
@@ -217,8 +233,13 @@
   // authenticator. A computer paired with a phone has one, in effect.
   if (typeof browser.platformAvailable === 'function') {
     let status;
+    let asked;
     PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = function () {
-      status = status || ask('status', {}).catch(() => null);
+      // The owner may pair or unpair while the page is open.
+      if (!status || Math.abs(Date.now() - asked) >= STATUS_MS) {
+        asked = Date.now();
+        status = ask('status', {}).catch(() => null);
+      }
       return status.then(reply =>
         reply && reply.result === 'status' && reply.available === true
           ? true

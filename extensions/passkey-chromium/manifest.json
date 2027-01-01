@@ -8,14 +8,14 @@
   "background": { "service_worker": "background.js" },
   "content_scripts": [
     {
-      "matches": ["https://*/*", "http://localhost/*"],
+      "matches": ["http://localhost/*"],
       "js": ["page.js"],
       "run_at": "document_start",
       "world": "MAIN",
       "all_frames": false
     },
     {
-      "matches": ["https://*/*", "http://localhost/*"],
+      "matches": ["http://localhost/*"],
       "js": ["bridge.js"],
       "run_at": "document_start",
       "all_frames": false

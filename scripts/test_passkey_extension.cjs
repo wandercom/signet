@@ -125,6 +125,112 @@ for (const type of ['create', 'get']) {
   }
 }
 
+// page.js in a page that has been used. `reply` answers its latest request.
+function page() {
+  const posted = [];
+  const native = [];
+  const clock = { now: 1_000_000 };
+  let listener;
+  class CredentialsContainer {
+    create(...args) { native.push(args); return 'native'; }
+    get(...args) { native.push(args); return 'native'; }
+  }
+  class PublicKeyCredential {
+    static async isUserVerifyingPlatformAuthenticatorAvailable() { return false; }
+  }
+  const window = {
+    location: { origin: ORIGIN },
+    addEventListener: (type, fn) => { listener = fn; },
+    postMessage: message => posted.push(message),
+  };
+  window.top = window;
+  const timers = [];
+  vm.runInNewContext(source('page.js'), {
+    window, CredentialsContainer, PublicKeyCredential, btoa, atob, DOMException,
+    Date: { now: () => clock.now },
+    navigator: { userActivation: { hasBeenActive: true } },
+    setTimeout: fn => timers.push(fn), clearTimeout: () => {},
+  });
+  const buffer = new Uint8Array([1]);
+  const publicKey = { challenge: buffer, pubKeyCredParams: [], rp: {}, user: { id: buffer } };
+  return {
+    posted, native, timers, clock, publicKey,
+    container: new CredentialsContainer(),
+    available: () => PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
+    reply: body => listener({
+      source: window, data: { channel: CHANNEL, to: 'page', id: posted.at(-1).id, reply: body },
+    }),
+  };
+}
+
+// A site that insists on an extension the phone doesn't have gets the browser,
+// with its own options. One that only asks gets the phone.
+for (const [extensions, native] of [
+  [{ largeBlob: { support: 'required' } }, true],
+  [{ credentialProtectionPolicy: 'userVerificationRequired', enforceCredentialProtectionPolicy: true }, true],
+  [{ largeBlob: { support: 'preferred' } }, false],
+  [{ credProps: true }, false],
+]) {
+  const { container, publicKey, native: calls, posted } = page();
+  const options = { publicKey: { ...publicKey, extensions } };
+  container.create(options);
+  assert.equal(calls.length, native ? 1 : 0);
+  assert.equal(posted.length, native ? 0 : 1);
+  if (native) assert.equal(calls[0][0], options);
+}
+
+const pageChecks = (async () => {
+  // A call that has ended, however it ended, leaves no listener on the page's
+  // signal. Pages reuse one signal for many calls.
+  for (const end of ['credential', 'error', 'native', 'no bridge', 'abort']) {
+    const { container, publicKey, reply, timers } = page();
+    const listeners = new Set();
+    const signal = {
+      aborted: false,
+      reason: new Error('stopped'),
+      addEventListener: (type, fn) => listeners.add(fn),
+      removeEventListener: (type, fn) => listeners.delete(fn),
+    };
+    const call = container.get({ publicKey, signal });
+    assert.equal(listeners.size, 1);
+    if (end === 'abort') {
+      // The browser drops a listener added with `once` when it calls it.
+      for (const fn of listeners) { listeners.delete(fn); fn(); }
+    } else if (end === 'no bridge') {
+      timers.forEach(fn => fn());
+    } else {
+      reply({ result: end, name: 'NotAllowedError', message: 'm' });
+    }
+    await call.catch(() => {});
+    assert.equal(listeners.size, 0, end);
+  }
+
+  // Whether a phone is paired is asked again after a while, not once for as
+  // long as the page is open.
+  const { available, reply, posted, clock } = page();
+  const answer = async paired => {
+    const result = available();
+    reply({ result: 'status', available: paired });
+    return result;
+  };
+  assert.equal(await answer(true), true);
+  assert.equal(await available(), true);
+  assert.equal(posted.length, 1, 'asked once for two questions in a row');
+  clock.now += 10_000;
+  assert.equal(await answer(false), false);
+  assert.equal(posted.length, 2);
+})();
+
+// There is no phone app, so the extension must not be able to make a passkey
+// for a real site.
+{
+  const manifest = JSON.parse(source('manifest.json'));
+  for (const { matches } of manifest.content_scripts) {
+    assert.deepEqual(matches, ['http://localhost/*']);
+  }
+  assert.equal(manifest.host_permissions, undefined);
+}
+
 // Nothing about the devices, the relay or the settings reaches the page. The
 // person at the computer is told why the call failed.
 {
@@ -236,4 +342,4 @@ function worker() {
   assert.equal(hosts.length - 2, 16);
 }
 
-console.log('passkey extension: ok');
+pageChecks.then(() => console.log('passkey extension: ok'));
