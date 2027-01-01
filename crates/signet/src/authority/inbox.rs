@@ -325,12 +325,14 @@ fn gather(review: &Value, all: &mut String) {
     gather_text(review, all, pass_review);
 }
 
+fn add_line(all: &mut String, text: &str) {
+    all.push('\n');
+    all.push_str(text);
+}
+
 fn gather_text(value: &Value, all: &mut String, pass_review: bool) {
     match value {
-        Value::String(text) => {
-            all.push('\n');
-            all.push_str(text);
-        }
+        Value::String(text) => add_line(all, text),
         Value::Array(items) => items.iter().for_each(|item| gather_text(item, all, false)),
         Value::Object(fields) => {
             for (name, field) in fields {
@@ -338,9 +340,13 @@ fn gather_text(value: &Value, all: &mut String, pass_review: bool) {
                     ("effect" | "meaning", _) => {}
                     ("parameters", Value::Object(parameters)) if pass_review => {
                         for (name, allowed) in parameters {
-                            all.push('\n');
-                            all.push_str(name);
-                            gather_text(allowed, all, false);
+                            add_line(all, name);
+                            // Only the outer one_of or up_to belongs to the schema.
+                            let value = allowed
+                                .get("one_of")
+                                .or_else(|| allowed.get("up_to"))
+                                .unwrap_or(allowed);
+                            gather_pass_value(value, all);
                         }
                     }
                     _ => gather_text(field, all, false),
@@ -350,6 +356,23 @@ fn gather_text(value: &Value, all: &mut String, pass_review: bool) {
         _ => {}
     }
 }
+
+/// The owner sees the whole allowed value, including any fields the agent named
+/// `effect` or `meaning` inside an object.
+fn gather_pass_value(value: &Value, all: &mut String) {
+    match value {
+        Value::String(text) => add_line(all, text),
+        Value::Array(items) => items.iter().for_each(|item| gather_pass_value(item, all)),
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                add_line(all, name);
+                gather_pass_value(field, all);
+            }
+        }
+        _ => add_line(all, &value.to_string()),
+    }
+}
+
 /// The fields of a review that `summary_review` reads. They leave SQLite in one pass over
 /// the review, and the exact text stays there.
 pub(crate) const SUMMARY: &str = "json_extract(review,'$.kind','$.title','$.request_digest',
@@ -385,4 +408,44 @@ pub(crate) fn summary_review(
         }
     }
     review
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pass_text(allowed: Allowed) -> String {
+        let review = json!({"kind":"pass","parameters":{"sample":allowed}});
+        let mut text = String::new();
+        gather(&review, &mut text);
+        text
+    }
+
+    #[test]
+    fn only_the_outer_one_of_is_a_schema_label() {
+        let choice = json!({"effect": [{"one_of": "foil"}], "meaning": "proof"});
+        let text = pass_text(Allowed::OneOf(vec![choice]));
+        for word in ["effect", "foil", "meaning", "proof", "one_of"] {
+            assert_eq!(
+                text.lines().filter(|line| *line == word).count(),
+                1,
+                "{word}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_choices_are_separate_search_terms() {
+        let text = pass_text(Allowed::OneOf(vec![json!(false), json!(-2.5), json!(null)]));
+        for word in ["false", "-2.5", "null"] {
+            assert!(text.lines().any(|line| line == word), "{word}");
+        }
+    }
+
+    #[test]
+    fn only_the_number_is_searchable_in_an_up_to_limit() {
+        let text = pass_text(Allowed::UpTo(25));
+        assert!(text.lines().any(|line| line == "25"));
+        assert!(!text.contains("up_to"));
+    }
 }

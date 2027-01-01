@@ -19,6 +19,22 @@ impl Inbox {
             .unwrap();
         request["proposal_id"].as_str().unwrap().into()
     }
+    fn waiting_pass(&mut self, name: &str, allowed: Allowed) -> String {
+        let starts_at = now();
+        let pass = Pass {
+            holder: public(&self.agent),
+            holder_name: "Print agent".into(),
+            checker: "print-shop".into(),
+            purpose: "Print a card".into(),
+            action: "print".into(),
+            parameters: BTreeMap::from([(name.into(), allowed)]),
+            uses: 1,
+            starts_at,
+            ends_at: starts_at + 3600,
+        };
+        let request = self.propose(ApprovedAction::Pass { pass }, BTreeMap::new());
+        request["proposal_id"].as_str().unwrap().into()
+    }
     fn find(&mut self, find: &Find) -> Value {
         let (sid, csrf) = (self.sid.clone(), self.csrf.clone());
         self.service.find(&sid, &csrf, find).unwrap()
@@ -133,6 +149,51 @@ fn words_find_a_waiting_pass_by_parameter_name_and_allowed_value() {
     assert_eq!(i.words("effect indigo"), [effect]);
     assert_eq!(i.words("meaning"), [meaning]);
     assert!(i.words("parameters").is_empty());
+}
+
+#[test]
+fn words_find_the_agents_fields_inside_an_allowed_pass_value() {
+    let mut i = Inbox::new();
+    let finish = json!({"layers": [{"effect": "embossed", "meaning": "proof"}]});
+    let card = i.waiting_pass("paperFinish", Allowed::OneOf(vec![finish]));
+    i.waiting_pass("paperFinish", Allowed::OneOf(vec![json!("satin")]));
+
+    for words in [
+        "paperFinish EMBOSSED",
+        "proof paperFinish",
+        "layers effect meaning",
+    ] {
+        assert_eq!(i.words(words), [card.clone()], "{words}");
+    }
+    assert!(i.words("one_of").is_empty());
+    assert!(i.words("without asking").is_empty());
+}
+
+#[test]
+fn words_find_non_string_choices_for_a_pass_parameter() {
+    let mut i = Inbox::new();
+    let choices = Allowed::OneOf(vec![json!(-12), json!(false), json!(null)]);
+    let card = i.waiting_pass("offset", choices);
+    for words in ["offset -12", "offset false", "offset null"] {
+        assert_eq!(i.words(words), [card.clone()], "{words}");
+    }
+    assert!(i.words("offset true").is_empty());
+}
+
+#[test]
+fn words_find_the_upper_limit_of_a_pass_parameter() {
+    let mut i = Inbox::new();
+    let card = i.waiting_pass("byteLimit", Allowed::UpTo(4_294_967_296));
+    let found = i.find(&Find {
+        text: "byteLimit 4294967296".into(),
+        ..Find::default()
+    });
+    assert_eq!(ids(&found), [card]);
+    assert!(found["after"].is_null());
+    // Matching the limit still returns the ordinary summary.
+    assert_eq!(found["requests"], i.dashboard()["requests"]);
+    assert!(found["requests"][0]["review"].get("parameters").is_none());
+    assert!(i.words("up_to").is_empty());
 }
 
 #[test]
