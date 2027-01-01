@@ -75,6 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     relay, and user handles of the wrong size, failed instead of going to the
     browser.
   - The relay had no limit on the memory all messages take together.
+  - Setup accepted a computer name that pairing refuses, which left a computer
+    that could never be paired.
   - A program killed while saving settings made calls fail for the next ten
     seconds.
   - A pairing ticket's secret appeared in debug output, and some copies of keys

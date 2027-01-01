@@ -203,7 +203,9 @@ impl Drop for PairingOffer {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+/// Whether pairing accepts `name` for a device. Settings check it too, so a
+/// name that pairing would refuse is never saved.
+pub fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= MAX_NAME && !name.chars().any(crate::is_unshowable)
 }
 

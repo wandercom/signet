@@ -127,10 +127,7 @@ impl Store {
     /// existing key: that would silently orphan every pairing.
     pub fn init(&self, device_name: &str, relay: &str) -> Result<PublicIdentity, DesktopError> {
         let relay = signet_passkey::relay::normalize_relay_url(relay)?;
-        if device_name.trim().is_empty()
-            || device_name.len() > 60
-            || device_name.chars().any(char::is_control)
-        {
+        if !signet_passkey::pairing::valid_name(device_name) {
             return Err(DesktopError::Other(
                 "the device name must be 1 to 60 printable characters".into(),
             ));

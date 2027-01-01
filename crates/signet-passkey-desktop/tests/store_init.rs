@@ -144,3 +144,19 @@ fn competing_initializers_leave_one_complete_setup() {
     assert_eq!(success(store.identity()).public(), public);
     assert_entries(dir, &["machine-key.json", "state.json"]);
 }
+
+// Pairing refuses these names, and setup doesn't run twice, so accepting one
+// here would leave a computer that can never be paired.
+#[test]
+fn setup_refuses_a_name_that_pairing_would_refuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path());
+    for name in ["Lap\u{202e}top", "Lap\ntop", "  ", &"a".repeat(61)] {
+        assert!(matches!(
+            store.init(name, "http://127.0.0.1:8101"),
+            Err(DesktopError::Other(_))
+        ));
+        assert_entries(temp.path(), &[]);
+    }
+    success(store.init("Caf\u{e9} laptop", "http://127.0.0.1:8101"));
+}
