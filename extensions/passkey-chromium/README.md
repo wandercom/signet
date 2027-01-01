@@ -16,7 +16,7 @@ would record is provisional.
 | File | Where it runs | What it does |
 |---|---|---|
 | `page.js` | The page's own world, top-level document | Stands in front of `navigator.credentials.create` and `.get`. Returns the phone's result as a standard credential object, or calls the browser's implementation with the page's original arguments. |
-| `bridge.js` | The extension's isolated world | Refuses to create a passkey for a page nobody has interacted with. Carries each call to the service worker, shows a notice while the phone is being asked and when a call fails, and returns to the page only what it may have. |
+| `bridge.js` | The extension's isolated world | Refuses to create or use a passkey on the phone for a page nobody has interacted with. Carries each call to the service worker, shows a notice while the phone is being asked and when a call fails, and returns to the page only what it may have. |
 | `background.js` | Service worker | Attaches the page's origin as the browser reports it, limits how many calls run at once, and starts the local program over native messaging. |
 
 The script in the page shares a world with the page, so nothing it says is

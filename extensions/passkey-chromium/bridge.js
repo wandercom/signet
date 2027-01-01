@@ -113,7 +113,7 @@
     toPage(data.id, { received: true });
     const unavailable = { result: 'native' };
     // A page nobody has interacted with does not get to reach the phone.
-    if (data.type === 'create' && !(navigator.userActivation && navigator.userActivation.hasBeenActive)) {
+    if (data.type !== 'status' && !(navigator.userActivation && navigator.userActivation.hasBeenActive)) {
       return toPage(data.id, { reply: unavailable });
     }
     let port;

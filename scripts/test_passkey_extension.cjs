@@ -67,16 +67,62 @@ function bridge({ active }) {
   };
 }
 
-// A page nobody has touched cannot ask the phone for a new passkey, even by
-// posting the message itself instead of calling through page.js.
+// A page nobody has touched cannot ask the phone for a new passkey or a
+// sign-in, even by posting the message itself instead of calling through
+// page.js.
 {
-  const page = bridge({ active: false });
-  page.say('create', 'a');
-  assert.equal(page.ports.length, 0);
-  assert.deepEqual(page.toPage.at(-1).reply, { result: 'native' });
-  const touched = bridge({ active: true });
-  touched.say('create', 'a');
-  assert.equal(touched.ports.length, 1);
+  for (const type of ['create', 'get']) {
+    const page = bridge({ active: false });
+    page.say(type, 'a');
+    assert.equal(page.ports.length, 0);
+    assert.deepEqual(page.toPage.at(-1).reply, { result: 'native' });
+    const touched = bridge({ active: true });
+    touched.say(type, 'a');
+    assert.equal(touched.ports.length, 1);
+  }
+  // Whether a phone is paired may be asked while the page loads.
+  const loading = bridge({ active: false });
+  loading.say('status', 'a');
+  assert.equal(loading.ports.length, 1);
+}
+
+// page.js hands an untouched page's call to the browser at once, with the
+// page's own receiver and arguments and without reading the options.
+for (const type of ['create', 'get']) {
+  for (const active of [false, true]) {
+    const posted = [];
+    const native = [];
+    class CredentialsContainer {
+      create(...args) { native.push(['create', this, args]); return 'native'; }
+      get(...args) { native.push(['get', this, args]); return 'native'; }
+    }
+    const window = {
+      location: { origin: ORIGIN },
+      addEventListener: () => {},
+      postMessage: message => posted.push(message.type),
+    };
+    window.top = window;
+    vm.runInNewContext(source('page.js'), {
+      window, CredentialsContainer, PublicKeyCredential: class {}, btoa, atob,
+      navigator: { userActivation: { hasBeenActive: active } }, setTimeout: () => 0, clearTimeout: () => {},
+    });
+    const buffer = new Uint8Array([1]);
+    const publicKey = {
+      challenge: buffer, pubKeyCredParams: [], rp: {}, user: { id: buffer },
+    };
+    let reads = 0;
+    const options = { get publicKey() { reads++; return publicKey; } };
+    const container = new CredentialsContainer();
+    container[type](options);
+    assert.deepEqual(posted, active ? [type] : []);
+    assert.equal(native.length, active ? 0 : 1);
+    if (!active) {
+      assert.equal(reads, 0);
+      assert.equal(native[0][0], type);
+      assert.equal(native[0][1], container);
+      assert.equal(native[0][2][0], options);
+    }
+  }
 }
 
 // Nothing about the devices, the relay or the settings reaches the page. The
