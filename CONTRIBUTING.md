@@ -4,14 +4,14 @@ Thank you for your interest in contributing to Signet.
 
 ## Prerequisites
 
-- Rust 1.85+ (stable)
+- Rust 1.89+ (stable)
 - Git
 - Gitleaks 8.30.1+ (`brew install gitleaks` on macOS)
 
 ## Building
 
 ```bash
-git clone https://github.com/jmcentire/signet.git
+git clone https://github.com/wandercom/signet.git
 cd signet
 cargo build --workspace
 ```

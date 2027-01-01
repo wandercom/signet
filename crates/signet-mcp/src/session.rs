@@ -321,9 +321,9 @@ mod tests {
     #[test]
     fn test_ed25519_signature_valid_roundtrip() {
         use ed25519_dalek::{Signer, SigningKey};
-        use rand::rngs::OsRng;
+        use getrandom::{rand_core::UnwrapErr, SysRng};
 
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let verifying_key = signing_key.verifying_key();
         let message = b"test message for signet-mcp";
         let signature = signing_key.sign(message);
@@ -337,9 +337,9 @@ mod tests {
     #[test]
     fn test_ed25519_signature_invalid_signature() {
         use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
+        use getrandom::{rand_core::UnwrapErr, SysRng};
 
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let verifying_key = signing_key.verifying_key();
         let message = b"test message";
         let bad_signature = [0u8; 64];

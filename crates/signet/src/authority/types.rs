@@ -5,6 +5,8 @@ pub const OWNER_DOMAIN: &str = "signet.owner-approval.v1";
 pub const CLIENT_DOMAIN: &str = "signet.authority-request.v1";
 pub const QUOTE_DOMAIN: &str = "signet.executor-quote.v1";
 pub const MAX_TTL: i64 = 300;
+/// Longest lifetime of a signed external owner decision, counted from its `issued_at`.
+pub const EXTERNAL_DECISION_TTL: i64 = 120;
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,8 +98,47 @@ pub enum Mutation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApprovedAction {
-    Purchase { quote: SignedMessage },
-    RuleMutation { mutation: Mutation },
+    External {
+        issuer: String,
+        request_digest: String,
+        document: String,
+    },
+    Purchase {
+        quote: SignedMessage,
+    },
+    RuleMutation {
+        mutation: Mutation,
+    },
+    Pass {
+        pass: Pass,
+    },
+}
+
+/// A yes that one agent carries to a checker that can't reach Signet. All of it is for the
+/// owner to read, and `parameters` names every one that the action has.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Pass {
+    /// The public key of the agent that carries it, and what the asking agent calls it.
+    pub holder: String,
+    pub holder_name: String,
+    /// The one place where it counts, which also counts its uses.
+    pub checker: String,
+    pub purpose: String,
+    pub action: String,
+    pub parameters: std::collections::BTreeMap<String, Allowed>,
+    pub uses: u32,
+    pub starts_at: i64,
+    pub ends_at: i64,
+}
+/// What the owner allows for one parameter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Allowed {
+    OneOf(Vec<serde_json::Value>),
+    /// A whole number from 1 up to this one.
+    UpTo(u64),
+    Any,
 }
 
 /// A trusted owner surface signs this only after authenticating the owner and
@@ -120,8 +161,16 @@ pub enum Command {
     ProposeApproval {
         action: ApprovedAction,
         documents: std::collections::BTreeMap<String, String>,
+        /// Seconds in the external inbox only. Never extends a signed message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valid_for: Option<i64>,
     },
+    /// Once the owner approved, this collects the signed decision, whose time then starts.
     ApprovalStatus {
+        proposal_id: String,
+    },
+    /// The same answer, but collects nothing.
+    ApprovalRecord {
         proposal_id: String,
     },
     Snapshot,

@@ -1,11 +1,25 @@
 //! Durable, authenticated authority boundary; deliberately separate from legacy MCP dispatch.
 //! Deploy in a process/account whose database, config and owner signer agents cannot modify.
+mod changes;
+mod external;
+pub use external::{verify_external_approval, ExternalApprovalFacts};
+mod inbox;
 mod mcp;
+mod pass;
+pub use pass::{
+    check_pass, present_pass, verify_withdrawn, PassChecker, PassRequest, SignedPass,
+    WithdrawnPasses, WITHDRAWN_DOMAIN,
+};
 pub mod object_store;
 pub mod owner;
 mod proposals;
+pub use inbox::Find;
+pub use proposals::external_document_problem;
+pub use queue::REFUSED as DECLINED_EVERY_TIME;
+mod queue;
 pub mod rings;
 mod types;
+mod waits;
 pub use mcp::AuthorityMcpSession;
 pub use types::*;
 
@@ -13,9 +27,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, path::Path, time::Duration};
+use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
 fn reject<T>(reason: &'static str) -> Result<T> {
     Err(AuthorityError::Rejected(reason))
@@ -75,11 +89,14 @@ fn verify<T: DeserializeOwned>(signed: &SignedMessage, signer: &str, domain: &st
     Ok(value)
 }
 fn lifetime(issued: i64, expires: i64, now: i64) -> Result<()> {
+    lasts(issued, expires, now, MAX_TTL)
+}
+fn lasts(issued: i64, expires: i64, now: i64, longest: i64) -> Result<()> {
     if issued < 0
         || issued > now
         || expires <= now
         || expires <= issued
-        || expires.saturating_sub(issued) > MAX_TTL
+        || expires.saturating_sub(issued) > longest
     {
         return reject("expired, future-dated or excessive lifetime");
     }
@@ -117,6 +134,10 @@ fn id() -> String {
 pub struct Authority {
     connection: Connection,
     config: AuthorityConfig,
+    /// How many requests may wait in each of an agent's queues.
+    share: u64,
+    /// Free disk space that agents may not use up.
+    keep_free: u64,
 }
 
 impl Authority {
@@ -150,7 +171,17 @@ impl Authority {
         tx.commit()?;
         approval_results_schema(&connection)?;
         proposals::schema(&connection)?;
-        Ok(Self { connection, config })
+        queue::schema(&connection)?;
+        waits::schema(&connection)?;
+        changes::schema(&connection)?;
+        pass::schema(&connection)?;
+        let share = inbox::share(config.agent_keys.len())?;
+        Ok(Self {
+            connection,
+            config,
+            share,
+            keep_free: KEEP_FREE,
+        })
     }
     /// Opens an existing pinned configuration; never silently bootstraps or changes keys.
     pub fn open(path: &Path, config: AuthorityConfig) -> Result<Self> {
@@ -170,7 +201,17 @@ impl Authority {
         }
         approval_results_schema(&connection)?;
         proposals::schema(&connection)?;
-        Ok(Self { connection, config })
+        queue::schema(&connection)?;
+        waits::schema(&connection)?;
+        changes::schema(&connection)?;
+        pass::schema(&connection)?;
+        let share = inbox::share(config.agent_keys.len())?;
+        Ok(Self {
+            connection,
+            config,
+            share,
+            keep_free: KEEP_FREE,
+        })
     }
     /// Every caller proves possession of a provisioned agent/executor key.
     /// Time comes from the service clock, never from model-provided approval flags.
@@ -189,6 +230,10 @@ impl Authority {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = chrono::Utc::now().timestamp();
         lifetime(request.issued_at, request.expires_at, now)?;
+        if !executor {
+            room_on_disk(&tx, self.keep_free)?;
+            queue::not_blocked(&tx, &request.client_key)?;
+        }
         if tx.execute(
             "INSERT OR IGNORE INTO requests VALUES (?1,?2)",
             params![request.client_key, request.nonce],
@@ -197,7 +242,21 @@ impl Authority {
             return reject("request replay");
         }
         let revision = revision(&tx)?;
-        let value = dispatch(&tx, &self.config, &request, executor, revision, now)?;
+        let value = dispatch(
+            &tx,
+            &self.config,
+            self.share,
+            &request,
+            executor,
+            revision,
+            now,
+        );
+        if matches!(value, Err(AuthorityError::Rejected(queue::REFUSED))) {
+            // Only its nonce is kept, and the count of how often the owner's rule applied.
+            tx.commit()?;
+            return value;
+        }
+        let value = value?;
         audit(&tx, "authenticated_request", signed, now)?;
         tx.commit()?;
         Ok(value)
@@ -209,6 +268,12 @@ fn approval_results_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+impl AuthorityConfig {
+    /// Validate the same pinned identities for offline and online clients.
+    pub fn validate(&self) -> Result<()> {
+        validate_config(self)
+    }
+}
 fn validate_config(c: &AuthorityConfig) -> Result<()> {
     if !text(&c.authority_id) || c.agent_keys.is_empty() || c.agent_keys.len() > 64 {
         return reject("configuration");
@@ -226,6 +291,27 @@ fn validate_config(c: &AuthorityConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+/// Enough for the owner's own decisions, which are small, for as long as it takes to notice.
+const KEEP_FREE: u64 = 256 << 20;
+/// Refuses an agent when the disk is nearly full. Every message is kept in the audit
+/// record, so without this a flood could stop the owner from saving a block or a stop.
+fn room_on_disk(conn: &Connection, keep_free: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let path = conn.path().unwrap_or_default();
+        let disk = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
+        if disk.f_bavail.saturating_mul(disk.f_frsize) < keep_free {
+            return reject("the service is low on disk space");
+        }
+        Ok(())
+    }
+    // As in `check_parent`: the service doesn't open its database on another system.
+    #[cfg(not(unix))]
+    {
+        let _ = (conn, keep_free);
+        reject("OS access-control backend unavailable")
+    }
 }
 fn check_parent(path: &Path) -> Result<()> {
     let parent = path.parent().ok_or(AuthorityError::Rejected(
@@ -291,7 +377,9 @@ fn quote(
     now: i64,
 ) -> Result<Quote> {
     let q: Quote = verify(signed, &config.executor_key, QUOTE_DOMAIN)?;
-    lifetime(q.issued_at, q.expires_at, now)?;
+    // It says how long the price holds, so the owner can take that long to decide. What the
+    // owner or a rule then allows still has to be used within `MAX_TTL`.
+    lasts(q.issued_at, q.expires_at, now, waits::LONGEST)?;
     if q.authority_id != config.authority_id || q.client_key != client || !digest(&q.quote_id) {
         return reject("quote scope");
     }
@@ -322,6 +410,8 @@ fn grant(
     {
         return reject("spent, revoked, expired, stale or wrong-client grant");
     }
+    // The executor asks for the work here, so the block is checked against the agent.
+    queue::not_blocked(tx, &g.client_key)?;
     Ok(g)
 }
 fn issue(tx: &Transaction<'_>, g: StoredGrant, now: i64) -> Result<Value> {
@@ -349,16 +439,19 @@ fn consume(tx: &Transaction<'_>, id: &str) -> Result<()> {
 fn dispatch(
     tx: &Transaction<'_>,
     c: &AuthorityConfig,
+    share: u64,
     r: &Request,
     executor: bool,
     rev: u64,
     now: i64,
 ) -> Result<Value> {
     match &r.command {
-        Command::ProposeApproval { action, documents } if !executor => {
-            proposals::create(tx, c, &r.client_key, rev, action, documents, now)
+        Command::ProposeApproval { .. } if !executor => {
+            proposals::create(tx, c, r, rev, now, share)
         }
-        Command::ApprovalStatus { proposal_id } if !executor => {
+        Command::ApprovalStatus { proposal_id } | Command::ApprovalRecord { proposal_id }
+            if !executor =>
+        {
             proposals::status(tx, proposal_id, &r.client_key, rev, now)
         }
         Command::SubmittedApprovalStatus { owner_nonce } if !executor => {
@@ -389,10 +482,11 @@ fn dispatch(
             )
         }
         Command::Snapshot => {
+            let starts = changes::starts(tx, now)?;
             let mut stmt =
                 tx.prepare("SELECT id,version,body FROM rules WHERE body IS NOT NULL ORDER BY id")?;
             let rules=stmt.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,u64>(1)?,row.get::<_,String>(2)?)))?
-                .map(|row|{let (id,version,body)=row?;Ok(json!({"id":id,"version":version,"rule":serde_json::from_str::<Value>(&body)?}))}).collect::<Result<Vec<_>>>()?;
+                .map(|row|{let (id,version,body)=row?;Ok(json!({"id":id,"version":version,"rule":serde_json::from_str::<Value>(&body)?,"allows_more_from":starts.get(&id)}))}).collect::<Result<Vec<_>>>()?;
             let mut stmt = tx.prepare(
                 "SELECT id,state,detail,body FROM executions WHERE client=?1 OR ?2 ORDER BY id",
             )?;
@@ -403,7 +497,7 @@ fn dispatch(
         }
         Command::PreparePurchase { quote: signed } if !executor => {
             let q = quote(c, signed, &r.client_key, now)?;
-            if let Some(reason) = needs_approval(tx, &q.purchase)? {
+            if let Some(reason) = needs_approval(tx, &q.purchase, now)? {
                 return Ok(
                     json!({"state":"requires_owner_approval","reason":reason,"policy_revision":rev,"executed":false}),
                 );
@@ -412,7 +506,7 @@ fn dispatch(
                 tx,
                 StoredGrant {
                     client_key: r.client_key.clone(),
-                    expires_at: q.expires_at,
+                    expires_at: q.expires_at.min(now + MAX_TTL),
                     policy_revision: rev,
                     action: ApprovedAction::Purchase {
                         quote: signed.clone(),
@@ -559,7 +653,7 @@ fn validate_rule(tx: &Transaction<'_>, rule: &Rule) -> Result<()> {
     }
     Ok(())
 }
-fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation) -> Result<()> {
+fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation, now: i64) -> Result<()> {
     let (id, expected, new) = match mutation {
         Mutation::Add { rule_id, rule } => (rule_id, None, Some(rule)),
         Mutation::Edit {
@@ -572,12 +666,13 @@ fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation) -> Result<()> {
             expected_version,
         } => (rule_id, Some(*expected_version), None),
         Mutation::RevokeGrant { grant_id } => {
-            if tx
-                .query_row("SELECT 1 FROM grants WHERE id=?1", [grant_id], |_| Ok(()))
-                .optional()?
-                .is_none()
-            {
-                return reject("unknown revocation target");
+            // One that is spent or has ended needs no revoking, and doing it would end the others.
+            let sql = "SELECT EXISTS(SELECT 1 FROM grants WHERE id=?1 AND consumed=0 AND revoked=0
+                 AND json_extract(body,'$.expires_at')>?2 AND json_extract(body,'$.policy_revision')=?3)";
+            if !tx.query_row(sql, params![grant_id, now, revision(tx)?], |r| {
+                r.get::<_, bool>(0)
+            })? {
+                return reject("unknown, spent or ended revocation target");
             }
             return Ok(());
         }
@@ -601,86 +696,111 @@ fn validate_mutation(tx: &Transaction<'_>, mutation: &Mutation) -> Result<()> {
     }
     Ok(())
 }
-fn apply_mutation(tx: &Transaction<'_>, m: &Mutation) -> Result<()> {
-    match m {
-        Mutation::Add { rule_id, rule } => {
-            tx.execute(
-                "INSERT INTO rules VALUES (?1,1,?2)",
-                params![rule_id, serde_json::to_string(rule)?],
-            )?;
+/// Returns when all that the changes of this rule add has started, if not at once.
+fn apply_mutation(tx: &Transaction<'_>, m: &Mutation, now: i64) -> Result<Option<i64>> {
+    let (id, new) = match m {
+        Mutation::Add { rule_id, rule } | Mutation::Edit { rule_id, rule, .. } => {
+            (rule_id, Some(serde_json::to_string(rule)?))
         }
-        Mutation::Edit { rule_id, rule, .. } => {
-            tx.execute(
-                "UPDATE rules SET version=version+1,body=?1 WHERE id=?2",
-                params![serde_json::to_string(rule)?, rule_id],
-            )?;
-        }
-        Mutation::Remove { rule_id, .. } => {
-            tx.execute(
-                "UPDATE rules SET version=version+1,body=NULL WHERE id=?1",
-                [rule_id],
-            )?;
-        }
+        Mutation::Remove { rule_id, .. } => (rule_id, None),
         Mutation::RevokeGrant { grant_id } => {
             tx.execute("UPDATE grants SET revoked=1 WHERE id=?1", [grant_id])?;
+            return Ok(None);
         }
-    }
-    Ok(())
+    };
+    // Version 0 is the time before the rule.
+    let (was, old): (u64, Option<String>) = tx
+        .query_row("SELECT version,body FROM rules WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?
+        .unwrap_or_default();
+    tx.execute(
+        "INSERT INTO rules VALUES (?1,1,?2)
+         ON CONFLICT(id) DO UPDATE SET version=version+1,body=excluded.body",
+        params![id, new],
+    )?;
+    changes::note(tx, id, was, old, new.as_deref(), now)
 }
 fn same_reorder(a: &Purchase, b: &Purchase) -> bool {
     let mut a = a.clone();
     a.total_minor = b.total_minor;
     a == *b
 }
-fn needs_approval(tx: &Transaction<'_>, p: &Purchase) -> Result<Option<&'static str>> {
-    let mut stmt = tx.prepare("SELECT body FROM rules WHERE body IS NOT NULL ORDER BY id")?;
-    let rules = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut ceiling: Option<u64> = None;
+/// Why the owner has to decide this purchase, or nothing if the rules allow it: those that
+/// the owner sees now, and with them each earlier version that still counts.
+fn needs_approval(tx: &Transaction<'_>, p: &Purchase, now: i64) -> Result<Option<&'static str>> {
+    let rules = changes::rules(tx, now)?;
+    let seen: Vec<_> = rules.iter().map(|versions| &versions[..1]).collect();
+    let reason = ask_under(tx, &seen, p)?;
+    if reason.is_some() || rules.iter().all(|versions| versions.len() == 1) {
+        return Ok(reason);
+    }
+    let all: Vec<_> = rules.iter().map(Vec::as_slice).collect();
+    Ok(ask_under(tx, &all, p)?.map(|_| "a rule change that allows this has not started yet"))
+}
+/// Any version of any rule can keep the purchase back. To allow it, one rule has to do that
+/// in all its versions, so that a rule on its way out can't stand in for one on its way in.
+fn ask_under(
+    tx: &Transaction<'_>,
+    rules: &[&[Option<Rule>]],
+    p: &Purchase,
+) -> Result<Option<&'static str>> {
+    let mut ceiling = u64::MAX;
+    let (mut limited, mut reordered) = (false, false);
     let mut reorders = Vec::new();
-    for body in rules {
-        match serde_json::from_str::<Rule>(&body)? {
-            Rule::RequireConfirmation { category }
-                if category.is_none() || category.as_ref() == Some(&p.category) =>
-            {
-                return Ok(Some("confirmation rule"))
-            }
-            Rule::SpendLimit {
-                merchant,
-                currency,
-                requirements_digest,
-                max_total_minor,
-            } if merchant == p.merchant
-                && currency == p.currency
-                && requirements_digest == p.requirements_digest =>
-            {
-                ceiling = Some(ceiling.map_or(max_total_minor, |old| old.min(max_total_minor)));
-            }
-            Rule::Reorder { receipt_id } => {
-                let prior = receipt(tx, &receipt_id)?;
-                // Matching item cannot bypass its recurring conditions via a general limit.
-                if prior.item_id == p.item_id {
-                    reorders.push(prior);
+    for versions in rules {
+        let (mut limits, mut repeats) = (0, 0);
+        for rule in versions.iter().flatten() {
+            match rule {
+                Rule::RequireConfirmation { category }
+                    if category.is_none() || category.as_ref() == Some(&p.category) =>
+                {
+                    return Ok(Some("confirmation rule"))
                 }
+                Rule::SpendLimit {
+                    merchant,
+                    currency,
+                    requirements_digest,
+                    max_total_minor,
+                } if *merchant == p.merchant
+                    && *currency == p.currency
+                    && *requirements_digest == p.requirements_digest =>
+                {
+                    ceiling = ceiling.min(*max_total_minor);
+                    limits += 1;
+                }
+                Rule::Reorder { receipt_id } => {
+                    let prior = receipt(tx, receipt_id)?;
+                    // Matching item cannot bypass its recurring conditions via a general limit.
+                    if prior.item_id == p.item_id {
+                        reorders.push(prior);
+                        repeats += 1;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        // An order that repeats another also has to pass the check against it below.
+        limited |= limits + repeats == versions.len();
+        reordered |= repeats == versions.len();
+    }
+    for prior in reorders {
+        if !same_reorder(&prior, p) || p.total_minor > prior.total_minor {
+            return Ok(Some(
+                "reorder exceeds approved baseline or changes conditions",
+            ));
         }
     }
-    if !reorders.is_empty() {
-        for prior in reorders {
-            if !same_reorder(&prior, p) || p.total_minor > prior.total_minor {
-                return Ok(Some(
-                    "reorder exceeds approved baseline or changes conditions",
-                ));
-            }
-        }
-        return Ok(None);
+    let allowed = reordered || (limited && p.total_minor <= ceiling);
+    Ok((!allowed).then_some("no matching standing allowance"))
+}
+
+fn spend_owner_nonce(tx: &Transaction<'_>, nonce: &str) -> Result<()> {
+    if tx.execute("INSERT OR IGNORE INTO owner_nonces VALUES (?1)", [nonce])? != 1 {
+        return reject("owner approval replay");
     }
-    Ok(match ceiling {
-        Some(limit) if p.total_minor <= limit => None,
-        _ => Some("no matching standing allowance"),
-    })
+    Ok(())
 }
 
 fn submit_owner_grant(
@@ -701,17 +821,18 @@ fn submit_owner_grant(
         return reject("owner approval scope or revision");
     }
     let expires = match &a.action {
+        ApprovedAction::External { .. } | ApprovedAction::Pass { .. } => {
+            return reject("external approval cannot issue grants")
+        }
         ApprovedAction::Purchase { quote: signed } => {
             quote(c, signed, client, now)?.expires_at.min(a.expires_at)
         }
         ApprovedAction::RuleMutation { mutation } => {
-            validate_mutation(tx, mutation)?;
+            validate_mutation(tx, mutation, now)?;
             a.expires_at
         }
     };
-    if tx.execute("INSERT OR IGNORE INTO owner_nonces VALUES (?1)", [&a.nonce])? != 1 {
-        return reject("owner approval replay");
-    }
+    spend_owner_nonce(tx, &a.nonce)?;
     let result = issue(
         tx,
         StoredGrant {
@@ -746,9 +867,26 @@ fn commit_rule_grant(
     let ApprovedAction::RuleMutation { mutation } = g.action else {
         return reject("purchase grant cannot mutate rules");
     };
-    validate_mutation(tx, &mutation)?;
-    apply_mutation(tx, &mutation)?;
+    validate_mutation(tx, &mutation, now)?;
+    let starts = apply_mutation(tx, &mutation, now)?;
     consume(tx, grant_id)?;
+    let rule = match &mutation {
+        Mutation::Add { rule_id, .. }
+        | Mutation::Edit { rule_id, .. }
+        | Mutation::Remove { rule_id, .. } => Some(rule_id.as_str()),
+        Mutation::RevokeGrant { .. } => None,
+    };
+    let new_rev = next_revision(tx, rule, rev, now)?;
+    audit(
+        tx,
+        "rule_commit",
+        &json!({"grant_id":grant_id,"mutation":mutation,"policy_revision":new_rev}),
+        now,
+    )?;
+    Ok(json!({"state":"committed","policy_revision":new_rev,"allows_more_from":starts}))
+}
+/// Counts a change of this rule, or of a grant, which ends every unspent grant.
+fn next_revision(tx: &Transaction<'_>, rule: Option<&str>, rev: u64, now: i64) -> Result<u64> {
     let new_rev = rev
         .checked_add(1)
         .filter(|x| *x <= i64::MAX as u64)
@@ -757,11 +895,6 @@ fn commit_rule_grant(
         "UPDATE meta SET value=?1 WHERE key='revision'",
         [new_rev.to_string()],
     )?;
-    audit(
-        tx,
-        "rule_commit",
-        &json!({"grant_id":grant_id,"mutation":mutation,"policy_revision":new_rev}),
-        now,
-    )?;
-    Ok(json!({"state":"committed","policy_revision":new_rev}))
+    waits::keep(tx, rule, rev, new_rev, now)?;
+    Ok(new_rev)
 }

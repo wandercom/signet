@@ -4,6 +4,14 @@ pub trait OwnerApi: Send {
     fn origin(&self) -> &str;
     fn session(&mut self, existing: Option<&str>) -> Result<(String, Value)>;
     fn dashboard(&mut self, sid: &str, csrf: &str) -> Result<Value>;
+    /// Another page of waiting requests, after the page in the dashboard.
+    fn requests(&mut self, sid: &str, csrf: &str, before: i64) -> Result<Value>;
+    /// The waiting requests that fit what the owner looks for, some at a time.
+    fn find(&mut self, sid: &str, csrf: &str, find: &Find) -> Result<Value>;
+    /// One waiting request with its complete review.
+    fn request(&mut self, sid: &str, csrf: &str, proposal_id: &str) -> Result<Value>;
+    /// Stop, mute, block or undo, without another passkey check.
+    fn control(&mut self, sid: &str, csrf: &str, control: &OwnerControl) -> Result<Value>;
     fn begin_enrollment(
         &mut self,
         sid: &str,
@@ -29,6 +37,7 @@ pub trait OwnerApi: Send {
     ) -> Result<Value>;
     fn logout(&mut self, sid: &str, csrf: &str) -> Result<Value>;
     fn agent_request(&mut self, message: &SignedMessage) -> Result<Value>;
+    fn withdrawn_passes(&mut self) -> Result<Value>;
     fn rotate_session(&mut self, sid: &str) -> Result<String>;
     fn mcp(&mut self, input: &Value) -> Result<Option<Value>>;
 }
@@ -41,6 +50,18 @@ impl OwnerApi for OwnerService {
     }
     fn dashboard(&mut self, sid: &str, csrf: &str) -> Result<Value> {
         OwnerService::dashboard(self, sid, csrf)
+    }
+    fn requests(&mut self, sid: &str, csrf: &str, before: i64) -> Result<Value> {
+        OwnerService::requests(self, sid, csrf, before)
+    }
+    fn find(&mut self, sid: &str, csrf: &str, find: &Find) -> Result<Value> {
+        OwnerService::find(self, sid, csrf, find)
+    }
+    fn request(&mut self, sid: &str, csrf: &str, proposal_id: &str) -> Result<Value> {
+        OwnerService::request(self, sid, csrf, proposal_id)
+    }
+    fn control(&mut self, sid: &str, csrf: &str, control: &OwnerControl) -> Result<Value> {
+        OwnerService::control(self, sid, csrf, control)
     }
     fn begin_enrollment(
         &mut self,
@@ -83,6 +104,9 @@ impl OwnerApi for OwnerService {
     fn agent_request(&mut self, message: &SignedMessage) -> Result<Value> {
         OwnerService::agent_request(self, message)
     }
+    fn withdrawn_passes(&mut self) -> Result<Value> {
+        OwnerService::withdrawn_passes(self)
+    }
     fn rotate_session(&mut self, sid: &str) -> Result<String> {
         let old = self
             .sessions
@@ -101,8 +125,9 @@ impl OwnerApi for OwnerService {
         Ok(new)
     }
     fn mcp(&mut self, input: &Value) -> Result<Option<Value>> {
+        // Collects what the owner approved, as the other agent route does.
         Ok(super::super::mcp::stateless(
-            &mut self.authority,
+            &mut |message| OwnerService::agent_request(self, message),
             &input.to_string(),
         ))
     }
@@ -116,6 +141,18 @@ impl OwnerApi for native::NativeOwnerService {
     }
     fn dashboard(&mut self, sid: &str, csrf: &str) -> Result<Value> {
         native::NativeOwnerService::dashboard(self, sid, csrf)
+    }
+    fn requests(&mut self, _sid: &str, _csrf: &str, _before: i64) -> Result<Value> {
+        reject("native rings have no request inbox")
+    }
+    fn find(&mut self, _sid: &str, _csrf: &str, _find: &Find) -> Result<Value> {
+        reject("native rings have no request inbox")
+    }
+    fn request(&mut self, _sid: &str, _csrf: &str, _proposal_id: &str) -> Result<Value> {
+        reject("native rings have no request inbox")
+    }
+    fn control(&mut self, _sid: &str, _csrf: &str, _control: &OwnerControl) -> Result<Value> {
+        reject("native rings have no request inbox")
     }
     fn begin_enrollment(
         &mut self,
@@ -157,6 +194,9 @@ impl OwnerApi for native::NativeOwnerService {
     }
     fn agent_request(&mut self, message: &SignedMessage) -> Result<Value> {
         native::NativeOwnerService::agent_request(self, message)
+    }
+    fn withdrawn_passes(&mut self) -> Result<Value> {
+        reject("native rings have no passes")
     }
     fn rotate_session(&mut self, sid: &str) -> Result<String> {
         self.rotate_session(sid)

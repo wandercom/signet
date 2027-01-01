@@ -18,7 +18,7 @@ migrated. See [prototype status](prototype-status.md). Further build is paused.
 
 ## See the experience without credentials
 
-From this checkout (Rust 1.88+):
+From this checkout (Rust 1.89+):
 
 ```sh
 cargo build --locked -p signet
@@ -33,7 +33,7 @@ The live owner app uses the same assets with real authenticated endpoints instea
 
 ## What the person approves
 
-The inbox separates a one-time purchase from a rule addition, edit or removal.
+The SQLite inbox distinguishes external actions, one-time purchases and rule changes.
 Purchase review shows the executor-signed merchant, item, quantity, currency, total,
 requirements, terms and fulfillment. Rule review shows exact before/after values
 and current version. Every action requests fresh passkey user verification; signing
@@ -54,10 +54,207 @@ Approval binds a server-held WebAuthn challenge to that proposal's complete acti
 and review, owner session, credential epoch, revision and expiry. After verification:
 
 - A rule mutation is signed and committed atomically, once.
-- A purchase gets one short-lived exact grant. No merchant purchase happens here.
-  The separate authenticated executor must reserve and perform it under the core's
-  idempotency and reconciliation contract.
-- A decline marks only that proposal rejected, after fresh verification.
+- A purchase gets one short-lived exact grant when the agent comes for it. No merchant
+  purchase happens here. The separate authenticated executor must reserve and perform it
+  under the core's idempotency and reconciliation contract.
+- An external approval gives the requesting agent a signed decision for another
+  system when it comes for it. Signet issues no grant, changes no rule and performs no
+  external action.
+- [A pass](authority-service.md#passes) is a signed yes that one agent carries to a machine
+  that can't reach Signet. You see who carries it, the one place where it counts, each
+  parameter with what you allow for it, how often it works and when it ends.
+- A decline ends only the requests that it names, after fresh verification. Nothing
+  can approve them any more, and for 30 seconds the owner can undo it.
+
+No verified approval means no. A request that nobody answers expires, and every
+control below that takes something away leaves it that way.
+
+### Reviewing an external request
+
+Check the operator's agent label and registered key fingerprint first. The issuer
+name (for example, `local-agent`) and readable text are claims made by that agent.
+Signet displays the document as plain text, preserving spaces and line breaks.
+Expand **Request digest** to compare the full value with the requesting system.
+The inbox shows the actual expiry. [You set how long each type waits](#how-long-a-request-waits).
+The signed decision still lasts at most two minutes from
+[when the agent comes for it](#after-you-approve).
+Check the expiry before choosing **Approve with passkey** or **Decline**. Both
+choices need a new verified assertion. A passkey check that was already open can't
+finish after the request expires, any rule changes or a credential is added or
+revoked. The request itself can still wait, so open it and check it again.
+
+The issuer decides what the request digest means. Signet binds the document
+hash and the digest separately. It cannot tell whether the description matches
+the requested effect. See [external decisions](authority-service.md#external-decisions)
+for verification and replay handling.
+
+### How long a request waits
+
+Some questions can wait for days, and some only for minutes. A request waits for a day,
+unless the owner chooses otherwise. They can choose ten minutes to 30 days:
+
+- For one type, such as the external requests of one issuer: open a request and choose
+  **How long these wait for you**. It counts for every agent.
+- For everything without a time of its own: **How long requests wait for you**, in
+  **Your rules**. That also lists each type with its own time.
+
+Each change needs a passkey check. It also counts for the requests that wait now, from
+when each one arrived, so a shorter time can end some at once.
+
+An agent can ask for less with `--valid-for SECONDS`, when the answer is of no use after
+that. It can never get more than the owner allows. A purchase also ends when its price
+does: the shop's side signs how long a quote holds, up to 30 days. A request that ends
+without an answer is never an approval.
+
+A change to a rule leaves the other questions waiting. Only requests about that same rule
+end with it, because they show the rule as it was, and so do requests to revoke a grant,
+because the change already ends every unspent grant. Adding a passkey leaves them too.
+Removing one ends every request that waits, in case someone else used it.
+
+### When a changed rule starts to allow more
+
+A rule lets an agent buy without asking you, so a mistake in one, or a yes given in a
+hurry, could cost more than one purchase. After you approve a change of a rule:
+
+- **What it takes away** counts at once: a lower limit, a rule to always ask first, or the
+  removal of a rule that allowed something.
+- **What it adds** starts two days later: a higher limit, a new rule that allows something,
+  or the removal of one that kept something back.
+
+Until then, a purchase that only the change allows comes to you as a request, so your
+agent never waits two days for something that you want today. **Your rules** shows each
+change that waits, when it starts and the rule as it was before. **Put it back** undoes the
+change with a passkey check and counts at once.
+
+Signet doesn't judge which changes allow more. Until a change starts, the rule as it was
+keeps counting beside the rule as it is. A purchase has to fit both, and it is the same rule
+that has to allow it in both. So a new rule can't take the place of one that you removed the
+day before. If you change a rule again before the first change starts, each earlier version
+counts for its own time, also one that only took something away. **Put it back** returns to
+the earliest of them. If the rule changed again since you opened the page, it asks you to
+look once more first.
+
+**When a changed rule may allow more**, in **Your rules**, sets the time, from none to 30
+days. A longer time counts at once. A shorter one starts only after the time that counts
+now, because otherwise it would be a way around it.
+
+The wait is for rules only. A purchase or an external request that you approve is one exact
+thing, and doesn't wait.
+
+### After you approve
+
+The previous section says when a rule change counts. A purchase or an external approval is there for the agent
+to collect, because it may be busy or away when you answer. Nothing is signed until the
+agent asks for the answer. Then it has at most two minutes to use it, and asking again
+gives the same answer and no more time. The agent has to come before the time at which
+the request would have ended.
+
+**Approved, not collected yet**, under the list, shows what still waits for its agent.
+**Take back** needs no passkey, because it only makes the request an open question again.
+Once the agent has collected the answer, it can't be taken back.
+
+A pass is the exception: it lasts until its own end, not for two minutes, and you can take
+it back after the agent collected it. **Passes that agents carry**, under the list, shows
+the ones that still count, and **Take back** needs no passkey. The place that checks a pass
+refuses it once it reads the new list of withdrawn passes, so how old it lets that list get
+is how long a pass can outlive your no. Blocking an agent takes back every pass that it asked
+for or carries. Removing a passkey doesn't, so take back any pass that you doubt.
+
+What else ends an answer that wasn't collected:
+
+- **A block** of the agent ends all of its answers, for good.
+- **Removing a passkey** ends every answer, in case someone else used it.
+- **A change to a rule, or a new passkey,** ends one to a purchase, as it ends every grant
+  that wasn't spent. One to an external
+  request or a pass stays, because no rule has a part in it.
+
+### When there are too many requests
+
+**Find or group**, above the list, gets to the ones that matter while the rest wait:
+
+- **Words** finds the requests that hold all of them, anywhere in the full text, the
+  issuer, the shop, the agent's name or its key. Upper and lower case are the same.
+- **Those that expire soonest** puts the most urgent first, with or without words.
+- **By type and sender** counts each agent's requests by what they are about: the issuer
+  of an external request, or its kind for the others. Each group can be shown alone or
+  declined whole with one passkey check. Agents take turns here, so one that makes up
+  many issuers can't push another agent's groups out.
+
+**See what it asks**, in the **Agents** view, shows one agent's requests. The list stays
+narrowed after a refresh or an answer until **Show everything**. Every search goes through
+all that waits, not only what the page has loaded. The type and the text are what the agent
+wrote. Only the key is verified.
+
+One passkey check can decline many requests: pick them in the list, or choose
+**Decline all**. That covers the requests that the page had counted, never one that
+arrived later. Requests hidden by a mute are left out and stay hidden. If a request
+came back to the list since the page loaded, because of an undo or because a mute
+ended, nothing is declined and the page loads the new list.
+
+For 30 seconds after any decline, **Undo** puts the requests back in the list. It
+needs no passkey, because it only makes them wait again until the time at which
+they would have expired anyway. Until those 30 seconds are over, the agent sees
+the request as still pending, so an undo never takes back an answer that it has. The
+declined requests keep counting toward the agent's limit for those 30 seconds.
+
+An agent that repeats a request gets the one it already has: the one that still waits,
+or the same no for an hour after a decline. Neither puts anything new in the list, and
+neither makes a wait or a no last longer. Signet compares what the request would do,
+never how the agent describes it: the issuer and digest of an external request, the
+exact purchase, or the exact rule change. The owner keeps reading the text that came
+first. If any of that differs, it is a new request. While an approval is there to collect,
+a repeat gets that one. After it is collected, or after a wait that ended, the same request
+can be made again.
+
+**Declined earlier**, in the **Agents** view, lists each remembered no with its end.
+A passkey lets the agent ask one of them again, or all of them. That approves nothing.
+An agent can still avoid the memory by changing the request a little each time. A
+rule for the whole type, the limit on waiting requests, a mute and a block are there for
+that.
+
+**Decline this every time**, under an open request, makes a rule of the no. From then on
+the agent is told `the owner declines this request every time` and the owner isn't asked:
+
+- **Only exactly this** covers the same request until anything it would do changes, such
+  as the price, the item or the digest. Then the owner is asked again. As above, new
+  words alone don't count.
+- **Every one of its type** covers the same agent and the same issuer, or the same
+  kind for a request that isn't external.
+
+The owner chooses its end: a day, a week, 30 days or until they remove it. The rule also
+declines what already waits and fits. **Undo** puts that back and removes the rule with it.
+It outlasts changes to other rules. It only stops the asking: what a standing rule allows
+is still allowed. Making and removing one each need a passkey. **Your rules** lists them,
+with how often each was used and when last. What they decline is counted there and
+otherwise not kept, so a flood of it fills nothing.
+
+The **Agents** view shows each registered agent with what it has waiting:
+
+| Control | What it does | Needs a passkey |
+| --- | --- | --- |
+| **Stop new requests** | Refuses every new request, from every agent. What already waits stays. Standing rules keep working. | No |
+| **Accept requests again** | Ends the stop. | Yes |
+| **Mute** | Hides one agent's requests from the list for an hour or a day, and closes one that is open. They still count for that agent, and expire as usual. | No |
+| **Show again** | Ends the mute early. | Yes |
+| **Block** | Refuses every message from one agent, also where a standing rule would allow the action. Declines what it has waiting, without an undo, and takes away what you approved and it didn't collect. A purchase grant that it already has can't be reserved. | No |
+| **Let it ask again**, **Forget them all** | Forgets a remembered no, so the same request can come back. | Yes |
+| **Decline this every time** | Says no to the same request, or to every one of its type from that agent, without asking the owner. | Yes |
+| **Ask me again** | Removes such a rule. What was declined stays declined. | Yes |
+| **Take back** | Takes away an approval that the agent didn't collect yet. The request waits again. | No |
+| **Unblock** | Lets the agent ask again. What was declined stays declined. | Yes |
+
+Controls that only take something away act at once in a signed-in session, so they
+work while a flood is under way. Controls that give something back need a verified
+passkey. All of them are kept in the audit record and survive a restart.
+
+An agent here is the holder of one registered key. Two programs that share a key are
+one agent, and blocking it blocks both. A block doesn't recall a signed external
+approval that the agent already collected. That one ends at its own expiry, at most
+two minutes after it was signed. Work that the executor already reserved can still
+be completed and reconciled.
+
+Native rings have no request inbox yet, so these controls exist only in the
+SQLite service.
 
 ## Authentication and isolated signing
 
@@ -91,12 +288,16 @@ hash is stored in `OwnerConfig`; it expires within 15 minutes of first setup. Th
 first registration needs that invitation and WebAuthn user verification. The
 initialized flag is durable, so removing every credential cannot reopen bootstrap.
 
+After first enrollment the SQLite page warns that losing access to your only
+passkey will lock you out permanently. Choose **Add a backup passkey** to open
+the Passkeys tab. Use a different device or a separate security key.
+
 Add a backup by first verifying an existing passkey, then completing a separate,
 bound registration ceremony. Up to eight active passkeys are supported. Revoking
 a key requires a different enrolled passkey; the last key cannot be removed.
 In the SQLite implementation, adding or revoking a key advances the credential
 epoch and policy revision, invalidating other sessions, ceremonies and unspent
-grants. Already reserved merchant work cannot be undone by revoking a key.
+grants. Revoking one also ends every request that waits. Already reserved merchant work cannot be undone by revoking a key.
 
 **Native prototype limitation:** passkey revocation advances the owner credential
 epoch, but does not invalidate existing ring delegations. Those assignments can
@@ -112,7 +313,71 @@ outstanding work remains an operational gate. Agent/executor key rotation and
 owner-signing-key rotation are not exposed by this app. Do not reset the database
 to recover access: doing so can resurrect old authority or lose execution records.
 
-## Operator configuration (not automatic provisioning)
+## Bootstrap a new SQLite owner
+
+For local development, choose a new directory under a private parent and run
+this from a terminal whose output is private. Use the same localhost port for
+the service, browser and agent.
+
+```sh
+signet owner-bootstrap --dir ./service --rp-id localhost \
+  --origin http://localhost:4322 --display-name 'Test owner' --agent-label 'Local agent'
+signet owner-serve --database ./service/authority.sqlite \
+  --trust-config ./service/trust.json --owner-config ./service/owner.json \
+  --owner-key-file ./service/owner.seed --port 4322
+```
+
+Bootstrap refuses an existing directory. It creates a 0700 directory with
+0600 files `owner.seed`, `executor.seed`, `agent.seed`, `trust.json`, `owner.json`
+and `authority.sqlite`. It initializes and pins both configurations. The single
+JSON response contains the one-time `invitation` and Unix `expires_at`, 15
+minutes after creation. Deliver the invitation privately and enter it on the
+trusted enrollment page. Only its hash is stored. Do not log the output.
+Bootstrap checks the origin, relying-party ID and labels before it creates
+anything, so a rejected configuration, such as an origin that is not an exact
+HTTPS origin, leaves no files and you can retry at the same path. If a later
+step fails, bootstrap removes the directory it created. A bootstrap interrupted by a crash
+or signal can still leave a partial directory. Inspect it before starting
+again in a fresh directory.
+
+For real use the directory belongs under a separate service account. Provision
+the agent and executor seeds privately to their respective accounts and keep
+the owner seed, owner configuration and database inaccessible to them. The
+agent needs only its own protected seed and an independently trusted copy of
+`trust.json`. Protect that copy from modification. The development layout
+places all three seeds together for initial provisioning and provides no
+same-user isolation.
+
+### Give each agent its own key
+
+Register every agent that you want to see, limit, mute or block on its own. Agents that
+share a key also share one place in the queue. Run this as the operator of the service:
+
+```sh
+signet owner-add-agent --database ./service/authority.sqlite \
+  --trust-config ./service/trust.json --owner-config ./service/owner.json \
+  --agent-label 'Second agent' --agent-key-file ./second-agent/agent.seed
+```
+
+It creates the key if the file isn't there. The key's directory must already exist with
+mode 0700. It adds the agent to the database, `trust.json` and `owner.json`, and prints
+the agent's `client_key`. Nothing that waits, no rule and no passkey changes. The queue is
+shared out [among the registered agents](authority-service.md), so each gets a little less.
+Restart `owner-serve` afterwards: a running service refuses the new agent until then.
+Then give the agent its key and every agent the new `trust.json`.
+
+Whoever checks approvals has a copy of `trust.json` too. Once that copy names two agents,
+`external-verify` refuses to guess which one asked, so give it the new copy and its
+`--client-key` in the same change.
+
+A refused command registers nothing. A key that it made stays, and the next run uses it. If
+it is interrupted, or says that the agent is registered but a file is not up to date, run
+the same command again to finish it, and only then restart the service: it refuses files
+that don't fit the database. After you restore an older copy of the
+database, the command refuses files that name an agent the copy doesn't have, the one you
+are adding included. Put back the files of the same copy first. An agent can't be removed. Block it in the app instead.
+
+## Manual operator configuration
 
 After choosing and protecting the service boundary, an operator supplies the
 existing authority database/trust configuration and an `OwnerConfig` JSON file:
@@ -159,6 +424,8 @@ SQLite database, not encrypted by the separate vault runtime.
 - Browser POSTs require exact Origin, Host, cookie and CSRF. Cross-site requests
   fail closed. CSP prevents framing and third-party scripts; responses are no-store.
 - `/api/agent` accepts the same authenticated signed envelope as the stdio core.
+- `GET /api/withdrawn-passes` gives anyone the signed list of the passes that the owner
+  took back. It holds random IDs and nothing about them. The Host must match.
 - `/mcp` supports stateless Streamable HTTP JSON responses: POST initialize, ping,
   tools/list and tools/call; accepted notifications return 202, GET returns 405.
   Accept must include JSON and event-stream, supported protocol headers are
@@ -179,7 +446,15 @@ session/action/revision binding, replay and counter regression, concurrent propo
 completion, grant invalidation, enrollment/backup/revocation, restart behavior,
 signer failure rollback, HTTP cookies/CSRF and MCP boundary behavior.
 
-Chrome desktop/mobile review covers the fictional UI, keyboard interaction, overflow,
+The external CLI test uses a temporary loopback service and a software passkey.
+Run `node scripts/test_external_review.cjs` separately for the HTML escaping
+check, and `node scripts/test_inbox_viewport.cjs` with Chrome installed (set
+`CHROME` if it isn't on the path as `google-chrome`) to check that a request
+selected far down a long inbox comes into view at desktop and phone sizes. That
+test uses made-up requests. No real device, passkey or deployment was used for
+the external flow.
+
+Earlier Chrome desktop/mobile review covers the fictional UI, keyboard interaction, overflow,
 accessible names and browser errors. Real-device passkey interoperability, an
 independent security review, deployment isolation, reviewed recovery/key rotation,
 merchant execution/reconciliation, vendor access and per-host testing remain before

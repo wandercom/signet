@@ -1,14 +1,16 @@
 # Preserved prototype status
 
-Checkpoint: October 11, 2026. Development is paused, except the remote passkey
-subsystem resumed on November 26, 2026. This inventory describes the preserved source
-in this repository.
+The October 11, 2026 publication checkpoint is preserved below. Two things were
+added since: the remote passkey subsystem, resumed on November 26, 2026 and not
+usable yet, and a December 26, 2026 follow-up that adds external approvals to
+the SQLite path only.
 “Implemented” means code exists, not that deployment or operational safety is proven.
 
 | Surface | Implemented and tested locally | Still missing |
 |---|---|---|
 | Website and owner preview | Responsive fictional scenarios; zero-ring initial state; separate rules/assets and task-assignment interactions. | No connected purchases or conversational policy authoring. |
 | SQLite authority/owner | Signed exact action/rule approvals, one-shot grants, reservations, baselines, WebAuthn, backup passkeys and revocation; HTTP/MCP tests. | Real-device tests, operational custody and provider execution. |
+| SQLite external actions | Agent-signed proposals, plain-text review, verified passkey decisions, durable signed results, offline verification and private bootstrap. | External execution and replay tracking belong to the issuer. No live-device or deployment validation. |
 | Native rings | Versioned bindings, per-worker/task scopes, expiry, bounded swaps, shared budgets, reservations, outcomes and recovered receipts. | Provider evidence verification and operational reconciliation. |
 | Native owner integration | Passkeys, counters, revocations and rings commit through one native JSON CAS aggregate; shared HTTP interface, management forms and R2 bootstrap/serve CLI. Five new synthetic service-level lifecycle tests pass. | Dedicated native HTTP/browser and cross-instance revocation coverage. Scoped review found that passkey revocation leaves existing ring delegations active; separate revocation is required, a live-use blocker. Purchase requirements are currently shown as hashes: complete readable binding before owner-facing use. |
 | R2 persistence | Canonical immutable snapshots, user-bound CAS, current-head lineage recovery; SDK transport with mocked conditional requests. | No live bucket/token test, protected anti-rollback checkpoint or deletion worker. |
@@ -21,9 +23,16 @@ in this repository.
 
 ## Verification boundary
 
+The external approval follow-up used disposable keys, synthetic WebAuthn user
+verification, a loopback HTTP service, SQLite restart tests and a separate
+Node renderer check. No real passkey, browser ceremony, remote HTTPS endpoint,
+integration with the requesting system, native/R2 changes or deployment was
+exercised for this work.
+See [external decisions](authority-service.md#external-decisions).
+
 The publication checkpoint passed **1,119 Rust tests, 7 Python tests**, workspace
 build/lint/format checks, the credential scan and dependency audit. All **6 Node
-R2/KMS mock tests** passed. Product CI now uses the declared Rust 1.88 minimum
+R2/KMS mock tests** passed. Product CI now uses the declared Rust 1.89 minimum
 alongside stable, and includes the bridge tests after its credential gate.
 
 The website build and **177 local link checks** passed. Chrome checks covered

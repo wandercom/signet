@@ -1,7 +1,7 @@
 //! Synthetic WebAuthn credentials only. SoftPasskey's simulated UV is test-only.
 use super::*;
 use ed25519_dalek::{Signer as EdSigner, SigningKey};
-use rand::rngs::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
 type Authenticator = WebauthnAuthenticator<SoftPasskey>;
 struct TestSigner(SigningKey);
@@ -26,6 +26,12 @@ fn sign(k: &SigningKey, domain: &str, value: &impl Serialize) -> SignedMessage {
 fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
+/// What the owner reads about the lamp: the requirements, the terms and the delivery.
+const LAMP_WORDS: [&str; 3] = [
+    "Warm light and the approved size.",
+    "One purchase; no subscription.",
+    "Approved address, standard delivery.",
+];
 struct Fixture {
     _dir: tempfile::TempDir,
     service: OwnerService,
@@ -43,9 +49,9 @@ impl Fixture {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let owner = SigningKey::generate(&mut OsRng);
-        let agent = SigningKey::generate(&mut OsRng);
-        let executor = SigningKey::generate(&mut OsRng);
+        let owner = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let agent = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let executor = SigningKey::generate(&mut UnwrapErr(SysRng));
         let trust = AuthorityConfig {
             authority_id: id(),
             owner_key: public(&owner),
@@ -142,12 +148,30 @@ impl Fixture {
             },
         )
     }
+    fn executor_message(&self, command: Command) -> SignedMessage {
+        sign(
+            &self.executor,
+            CLIENT_DOMAIN,
+            &Request {
+                authority_id: self.service.authority.config.authority_id.clone(),
+                client_key: public(&self.executor),
+                nonce: id(),
+                issued_at: now(),
+                expires_at: now() + 120,
+                command,
+            },
+        )
+    }
     fn call(&mut self, command: Command) -> Value {
         let signed = self.agent_message(command);
         self.service.agent_request(&signed).unwrap()
     }
     fn propose(&mut self, action: ApprovedAction, documents: BTreeMap<String, String>) -> Value {
-        self.call(Command::ProposeApproval { action, documents })
+        self.call(Command::ProposeApproval {
+            action,
+            documents,
+            valid_for: None,
+        })
     }
     fn rule(&mut self) -> Value {
         self.propose(
@@ -155,7 +179,8 @@ impl Fixture {
                 mutation: Mutation::Add {
                     rule_id: id(),
                     rule: Rule::RequireConfirmation {
-                        category: Some("electronics".into()),
+                        // No two of these ask for the same rule.
+                        category: Some(id()[..32].into()),
                     },
                 },
             },
@@ -163,11 +188,7 @@ impl Fixture {
         )
     }
     fn purchase(&mut self) -> (Value, Purchase) {
-        let words = [
-            "Warm light and the approved size.",
-            "One purchase; no subscription.",
-            "Approved address, standard delivery.",
-        ];
+        let words = LAMP_WORDS;
         let docs = words.iter().map(|s| (hash(s), s.to_string())).collect();
         let p = Purchase {
             merchant: "amazon.com".into(),
@@ -196,6 +217,15 @@ impl Fixture {
         (self.propose(ApprovedAction::Purchase { quote }, docs), p)
     }
 }
+mod answers;
+mod capacity;
+mod changes;
+mod controls;
+mod finding;
+mod passes;
+mod refusals;
+mod repeats;
+mod waits;
 fn authenticator() -> Authenticator {
     WebauthnAuthenticator::new(SoftPasskey::new(true))
 }
@@ -239,21 +269,10 @@ fn purchase_approval_creates_one_grant_without_execution_or_rule_changes() {
     assert_eq!(result["executed"], false);
     let status = f.call(Command::ApprovalStatus { proposal_id: id });
     let grant_id = status["grant_id"].as_str().unwrap();
-    let signed = sign(
-        &f.executor,
-        CLIENT_DOMAIN,
-        &Request {
-            authority_id: f.service.authority.config.authority_id.clone(),
-            client_key: public(&f.executor),
-            nonce: super::super::id(),
-            issued_at: now(),
-            expires_at: now() + 120,
-            command: Command::ConsumePurchase {
-                grant_id: grant_id.into(),
-                purchase: p,
-            },
-        },
-    );
+    let signed = f.executor_message(Command::ConsumePurchase {
+        grant_id: grant_id.into(),
+        purchase: p,
+    });
     assert_eq!(
         f.service.agent_request(&signed).unwrap()["state"],
         "reserved"
@@ -461,9 +480,21 @@ fn backup_enrollment_and_revocation_require_fresh_proof_and_invalidate_old_chall
         )
         .unwrap();
     assert!(f.finish(&old, &old_response).is_err());
+    let external = f.external();
+    let challenge = f.begin(OwnerIntent::Approve {
+        proposal_id: external.clone(),
+    });
+    let assertion = f.response(&mut first, &challenge);
     let result = f.authenticate(
         &mut backup,
         OwnerIntent::RevokePasskey { credential_id: cid },
+    );
+    assert!(f.finish(&challenge, &assertion).is_err());
+    assert_eq!(
+        f.call(Command::ApprovalStatus {
+            proposal_id: external
+        })["state"],
+        "expired"
     );
     assert_eq!(result["state"], "revoked");
     assert_eq!(
@@ -524,11 +555,13 @@ fn readable_terms_are_hash_bound_and_signer_failures_do_not_commit() {
         },
     };
     let signed = f.agent_message(Command::ProposeApproval {
+        valid_for: None,
         action: action.clone(),
         documents: BTreeMap::from([(hash("Real conditions"), "Misleading conditions".into())]),
     });
     assert!(f.service.agent_request(&signed).is_err());
     let signed = f.agent_message(Command::ProposeApproval {
+        valid_for: None,
         action: action.clone(),
         documents: BTreeMap::new(),
     });
@@ -538,7 +571,7 @@ fn readable_terms_are_hash_bound_and_signer_failures_do_not_commit() {
         BTreeMap::from([(hash("Real conditions"), "Real conditions".into())]),
     );
     // A signer mismatch/failure must roll back passkey counter, grant and rule state.
-    f.service.signer = Box::new(TestSigner(SigningKey::generate(&mut OsRng)));
+    f.service.signer = Box::new(TestSigner(SigningKey::generate(&mut UnwrapErr(SysRng))));
     let begin = f.begin(OwnerIntent::Approve {
         proposal_id: p["proposal_id"].as_str().unwrap().into(),
     });
@@ -669,21 +702,10 @@ fn removing_a_passkey_invalidates_unspent_purchase_authority() {
             credential_id: first,
         },
     );
-    let message = sign(
-        &f.executor,
-        CLIENT_DOMAIN,
-        &Request {
-            authority_id: f.service.authority.config.authority_id.clone(),
-            client_key: public(&f.executor),
-            nonce: id(),
-            issued_at: now(),
-            expires_at: now() + 120,
-            command: Command::ConsumePurchase {
-                grant_id: grant,
-                purchase,
-            },
-        },
-    );
+    let message = f.executor_message(Command::ConsumePurchase {
+        grant_id: grant,
+        purchase,
+    });
     assert!(f.service.agent_request(&message).is_err());
 }
 #[cfg(unix)]
@@ -693,7 +715,7 @@ fn file_signer_requires_private_regular_files_and_matches_provisioned_identity()
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("synthetic.seed");
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     fs::write(&path, key.to_bytes()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(file_signer::load(&path).is_err());
@@ -850,6 +872,7 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
             issued_at: now(),
             expires_at: now() + 120,
             command: Command::ProposeApproval {
+                valid_for: None,
                 action: ApprovedAction::RuleMutation {
                     mutation: Mutation::Add {
                         rule_id: "electronics".into(),
@@ -871,6 +894,50 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
     )
     .await;
     assert_eq!(status, 200);
+    let open = json!({"proposal_id":proposal["proposal_id"]});
+    for (path, body, field) in [
+        ("/api/requests", json!({"before":1}), "requests"),
+        ("/api/find", json!({"text":"approve"}), "requests"),
+        ("/api/request", open.clone(), "review"),
+        ("/api/control", json!({"control":"stop_requests"}), "state"),
+    ] {
+        let (status, _, reply) = http_request(&app, "POST", path, &h, body.clone()).await;
+        assert_eq!(status, 200);
+        assert!(!reply[field].is_null());
+        // Without the CSRF token, the cookie, or our origin, nothing is shown.
+        for kept in [&h[..2], &[h[0], h[2]], &h[1..]] {
+            let (status, _, reply) = http_request(&app, "POST", path, kept, body.clone()).await;
+            assert!(status.is_client_error(), "{path} answered {status}");
+            assert!(reply[field].is_null());
+        }
+    }
+    // Nothing that gives an agent something back goes without a passkey.
+    let client_key = proposal["client_key"].clone();
+    for given_back in [
+        json!({"control":"resume_requests"}),
+        json!({"control":"unmute_agent","client_key":client_key}),
+        json!({"control":"unblock_agent","client_key":client_key}),
+        json!({"control":"approve","proposal_id":proposal["proposal_id"]}),
+    ] {
+        let (status, _, _) = http_request(&app, "POST", "/api/control", &h, given_back).await;
+        assert!(status.is_client_error());
+    }
+    let (_, _, dashboard) = http_request(&app, "POST", "/api/dashboard", &h, json!({})).await;
+    assert_eq!(dashboard["stopped"], true);
+    // A visitor who isn't signed in can't learn whether a request waits.
+    let (_, headers, visitor) = http_request(&app, "GET", "/api/session", &[], json!(null)).await;
+    let visitor_cookie = headers["set-cookie"].to_str().unwrap();
+    let visitor = [
+        h[0],
+        ("cookie", visitor_cookie.split(';').next().unwrap()),
+        ("x-signet-csrf", visitor["csrf"].as_str().unwrap()),
+    ];
+    let missing = json!({"proposal_id":id()});
+    for body in [&open, &missing] {
+        let (status, _, _) =
+            http_request(&app, "POST", "/api/request", &visitor, body.clone()).await;
+        assert_eq!(status, 400);
+    }
     let (_, _, start) = http_request(
         &app,
         "POST",
@@ -895,8 +962,27 @@ async fn http_passkey_flow_rotates_cookies_checks_csrf_and_approves_signed_propo
     .await;
     assert_eq!(status, 200);
     assert_eq!(finished["state"], "committed");
+    // The owner is told that a decided or unknown request no longer waits.
+    for body in [open, missing] {
+        let (status, _, _) = http_request(&app, "POST", "/api/request", &h, body).await;
+        assert_eq!(status, 410);
+    }
     let (_, _, dashboard) = http_request(&app, "POST", "/api/dashboard", &h, json!({})).await;
     assert_eq!(dashboard["rules"].as_array().unwrap().len(), 1);
+}
+/// The macOS installer sends this empty POST to see whether the login gate covers
+/// enrollment. When the gate is missing, the service must refuse it unread.
+#[tokio::test]
+async fn an_empty_enrollment_post_is_refused_before_enrollment() {
+    use tower::ServiceExt;
+    let request = axum::http::Request::post("/api/enroll/begin")
+        .header("host", "owner.signet.test")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("content-length", "0")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let app = http::router(Fixture::new().service);
+    assert_eq!(app.oneshot(request).await.unwrap().status(), 415);
 }
 #[tokio::test]
 async fn http_transport_rejects_untrusted_origins_and_mcp_never_infers_approval() {
@@ -1030,4 +1116,461 @@ fn backup_registration_cannot_adopt_epoch_after_authorizing_key_revocation() {
         .query_row("SELECT COUNT(*) FROM owner_credentials", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 1, "revoked proof must not create a new credential");
+}
+
+impl Fixture {
+    /// A request for something that no other request asks for.
+    fn external(&mut self) -> String {
+        self.external_for(&id())
+    }
+    fn external_for(&mut self, request: &str) -> String {
+        let body = "Review this action\n<literal> & terms";
+        let proposal = self.propose(
+            ApprovedAction::External {
+                issuer: "local-agent".into(),
+                request_digest: hash(request),
+                document: hash(body),
+            },
+            BTreeMap::from([(hash(body), body.into())]),
+        );
+        proposal["proposal_id"].as_str().unwrap().into()
+    }
+}
+
+#[test]
+fn external_assertions_require_uv_for_both_decisions_and_expire() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    let proposal_id = f.external();
+    let status = Command::ApprovalStatus {
+        proposal_id: proposal_id.clone(),
+    };
+    let approve = OwnerIntent::Approve {
+        proposal_id: proposal_id.clone(),
+    };
+    let decline = OwnerIntent::Reject { proposal_id };
+    for intent in [approve.clone(), decline.clone()] {
+        let start = f.begin(intent);
+        let mut options: RequestChallengeResponse =
+            serde_json::from_value(start["options"].clone()).unwrap();
+        options.public_key.user_verification =
+            serde_json::from_value(json!("discouraged")).unwrap();
+        let response = auth.do_authentication(f.origin(), options).unwrap();
+        assert!(f.finish(&start, &response).is_err());
+        assert_eq!(f.call(status.clone())["state"], "pending");
+    }
+    let pending = f.begin(approve);
+    f.authenticate(&mut auth, decline);
+    let response = f.response(&mut auth, &pending);
+    assert!(f.finish(&pending, &response).is_err());
+    assert_eq!(
+        f.call(status.clone())["state"],
+        "pending",
+        "it can be undone"
+    );
+    let connection = &f.service.authority.connection;
+    connection
+        .execute("UPDATE declines SET undo_until=0", [])
+        .unwrap();
+    let outcome = f.call(status);
+    assert_eq!(outcome["state"], "rejected");
+    assert!(outcome.get("approval").is_none());
+    let proposal_id = f.external();
+    let begin = f.begin(OwnerIntent::Approve {
+        proposal_id: proposal_id.clone(),
+    });
+    f.service
+        .authority
+        .connection
+        .execute(
+            "UPDATE owner_proposals SET expires=?1 WHERE id=?2",
+            params![now() - 1, proposal_id],
+        )
+        .unwrap();
+    let response = f.response(&mut auth, &begin);
+    assert!(f.finish(&begin, &response).is_err());
+    assert_eq!(
+        f.call(Command::ApprovalStatus { proposal_id })["state"],
+        "expired"
+    );
+}
+
+#[test]
+fn external_decision_is_atomic_and_recoverable_after_restart() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    let proposal_id = f.external_for("exact action");
+    let intent = OwnerIntent::Approve {
+        proposal_id: proposal_id.clone(),
+    };
+    let status = Command::ApprovalStatus { proposal_id };
+    let snapshot = f.call(Command::Snapshot);
+    let fail = |f: &Fixture, step: &str| {
+        let sql = format!(
+            "CREATE TRIGGER fail_proof BEFORE {step} BEGIN SELECT RAISE(ABORT,'injected failure'); END;"
+        );
+        f.service.authority.connection.execute_batch(&sql).unwrap();
+    };
+    let mend = |f: &Fixture| {
+        let connection = &f.service.authority.connection;
+        connection.execute_batch("DROP TRIGGER fail_proof").unwrap();
+    };
+    let first = f.begin(intent.clone());
+    fail(&f, "UPDATE OF state ON owner_proposals");
+    let response = f.response(&mut auth, &first);
+    assert!(f.finish(&first, &response).is_err());
+    mend(&f);
+    assert_eq!(f.call(status.clone())["state"], "pending");
+    let race = f.begin(intent.clone());
+    let start = f.begin(intent);
+    let response = f.response(&mut auth, &start);
+    let outcome = f.finish(&start, &response).unwrap();
+    assert_eq!(outcome["kind"], "external");
+    assert!(f.finish(&start, &response).is_err());
+    let other = f.response(&mut auth, &race);
+    assert!(f.finish(&race, &other).is_err());
+    assert_eq!(snapshot, f.call(Command::Snapshot));
+    // A collection that fails halfway spends nothing, and the agent can come again.
+    fail(&f, "UPDATE OF state ON owner_proposals");
+    let poll = f.agent_message(status.clone());
+    assert!(f.service.agent_request(&poll).is_err());
+    mend(&f);
+    let kept =
+        "SELECT (SELECT count(*) FROM owner_nonces)+(SELECT count(*) FROM external_approvals)";
+    let db = &f.service.authority.connection;
+    let kept: i64 = db.query_row(kept, [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 0);
+    let collected = f.call(status.clone());
+    let db = &f.service.authority.connection;
+    let counts:(i64,i64,i64)=db.query_row("SELECT (SELECT count(*) FROM owner_nonces),(SELECT count(*) FROM grants),(SELECT count(*) FROM approval_results)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(counts, (1, 0, 0));
+    let trust = f.service.authority.config.clone();
+    let path = f._dir.path().join("authority.sqlite");
+    drop(f.service);
+    let mut reopened = Authority::open(&path, trust.clone()).unwrap();
+    let mut poll = |command| {
+        reopened.handle(&sign(
+            &f.agent,
+            CLIENT_DOMAIN,
+            &Request {
+                authority_id: trust.authority_id.clone(),
+                client_key: public(&f.agent),
+                nonce: id(),
+                issued_at: now(),
+                expires_at: now() + 120,
+                command,
+            },
+        ))
+    };
+    let value = poll(status.clone()).unwrap();
+    assert_eq!(value, collected);
+    assert_eq!(value, poll(status).unwrap());
+    assert_eq!(value["state"], "approved");
+    assert!(value["grant_id"].is_null());
+    let approval = serde_json::from_value(value["approval"].clone()).unwrap();
+    let facts = verify_external_approval(
+        &approval,
+        &trust.owner_key,
+        &trust.authority_id,
+        &public(&f.agent),
+        "local-agent",
+        &hash("exact action"),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        facts.policy_revision,
+        snapshot["policy_revision"].as_u64().unwrap()
+    );
+    assert_eq!(
+        facts.document,
+        hash("Review this action\n<literal> & terms")
+    );
+    assert!(poll(Command::SubmitApproval { approval }).is_err());
+}
+
+/// Pins which limit each action uses. Both limits are 120 seconds today, so
+/// this cannot detect a wrong choice until they differ; it guards the mapping
+/// for when one of them changes.
+#[test]
+fn only_external_decisions_take_the_external_lifetime() {
+    let message = SignedMessage {
+        payload: String::new(),
+        signature: String::new(),
+    };
+    let external = ApprovedAction::External {
+        issuer: "issuer".into(),
+        request_digest: hash("request"),
+        document: hash("document"),
+    };
+    let purchase = ApprovedAction::Purchase { quote: message };
+    let rule = ApprovedAction::RuleMutation {
+        mutation: Mutation::Remove {
+            rule_id: "rule".into(),
+            expected_version: 1,
+        },
+    };
+    assert_eq!(decision_lifetime(&external), EXTERNAL_DECISION_TTL);
+    assert_eq!(decision_lifetime(&purchase), CHALLENGE_TTL);
+    assert_eq!(decision_lifetime(&rule), CHALLENGE_TTL);
+}
+
+#[test]
+fn no_agent_can_push_another_request_out_of_the_owner_inbox() {
+    let mut f = Fixture::new();
+    // A second registered agent, which will fill every queue it has.
+    let noisy = SigningKey::generate(&mut UnwrapErr(SysRng));
+    f.service.authority.config.agent_keys.push(public(&noisy));
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    f.authenticate(&mut auth, OwnerIntent::Login);
+    let quiet = [
+        f.rule()["proposal_id"].clone(),
+        f.purchase().0["proposal_id"].clone(),
+        json!(f.external()),
+    ];
+    let quiet_agent = std::mem::replace(&mut f.agent, noisy);
+    for _ in 0..32 {
+        f.external();
+        f.rule();
+    }
+    f.agent = quiet_agent;
+    // The first agent's own external requests must not hide its other kinds either.
+    for _ in 0..31 {
+        f.external();
+    }
+    let dashboard = f.service.dashboard(&f.sid, &f.csrf).unwrap();
+    let ids = |page: &Value| -> Vec<Value> {
+        let requests = page["requests"].as_array().unwrap();
+        requests.iter().map(|r| r["proposal_id"].clone()).collect()
+    };
+    let shown = ids(&dashboard);
+    // Two agents have four queues, and the newest of each one comes first.
+    let first: Vec<_> = dashboard["requests"].as_array().unwrap()[..4]
+        .iter()
+        .map(|r| (r["client_key"].clone(), r["review"]["kind"] == "external"))
+        .collect();
+    assert_eq!(
+        first.iter().collect::<std::collections::HashSet<_>>().len(),
+        4
+    );
+    let total = quiet.len() + 64 + 31;
+    assert_eq!(dashboard["waiting"], total);
+    assert!(dashboard["next"].is_null());
+    for id in &quiet {
+        assert!(shown.contains(id), "a waiting request is hidden");
+    }
+    assert_eq!(shown.len(), total);
+}
+
+#[test]
+fn a_full_inbox_opens_with_one_page_of_short_summaries() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    f.authenticate(&mut auth, OwnerIntent::Login);
+    let newest = f.external();
+    // Copy it with the longest accepted text for every agent at every limit.
+    f.service
+        .authority
+        .connection
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4095)
+             INSERT INTO owner_proposals(id,client,revision,expires,topic,action,review)
+             SELECT printf('%064x',i),printf('%064x',i%64),revision,expires,topic,action,
+                    json_set(review,'$.document',replace(hex(zeroblob(4096)),'0','x'))
+             FROM owner_proposals,n WHERE id=?1",
+            [&newest],
+        )
+        .unwrap();
+    let dashboard = f.service.dashboard(&f.sid, &f.csrf).unwrap();
+    assert_eq!(dashboard["waiting"], 4096);
+    let requests = dashboard["requests"].as_array().unwrap();
+    assert_eq!(requests.len() as u64, inbox::INBOX_PAGE);
+    let agents: std::collections::HashSet<_> = requests.iter().map(|r| &r["client_key"]).collect();
+    assert_eq!(agents.len(), 65, "every agent is on the first page");
+    assert!(dashboard.to_string().len() < 100_000);
+    assert!(!dashboard.to_string().contains("<literal>"));
+
+    // An expired request and one from an older policy are never listed.
+    for (dead, change) in [("expires", "expires=0"), ("policy", "revision=revision-1")] {
+        let connection = &f.service.authority.connection;
+        connection
+            .execute(
+                "INSERT INTO owner_proposals(id,client,revision,expires,topic,action,review)
+                 SELECT ?1,client,revision,expires,topic,action,review FROM owner_proposals WHERE id=?2",
+                [dead, &newest],
+            )
+            .unwrap();
+        connection
+            .execute(
+                &format!("UPDATE owner_proposals SET {change} WHERE id=?1"),
+                [dead],
+            )
+            .unwrap();
+    }
+    let page = f.service.requests(&f.sid, &f.csrf, i64::MAX).unwrap();
+    assert_eq!(page["waiting"], 4096);
+    assert!(!page.to_string().contains("\"expires\""));
+    assert!(!page.to_string().contains("\"policy\""));
+
+    // Read on while the queue changes: after every page, a request already
+    // listed ends. Every request that still waits must turn up.
+    let id_of = |r: &Value| r["proposal_id"].as_str().unwrap().to_owned();
+    let mut shown: std::collections::HashSet<_> = requests.iter().map(id_of).collect();
+    let mut ended = std::collections::HashSet::new();
+    let mut next = dashboard["next"].clone();
+    let mut pages = 0;
+    while let Some(before) = next.as_i64() {
+        let gone = shown
+            .iter()
+            .find(|id| !ended.contains(*id))
+            .unwrap()
+            .clone();
+        f.service
+            .authority
+            .connection
+            .execute(
+                "UPDATE owner_proposals SET state='rejected' WHERE id=?1",
+                [&gone],
+            )
+            .unwrap();
+        ended.insert(gone);
+        let page = f.service.requests(&f.sid, &f.csrf, before).unwrap();
+        assert_eq!(page["waiting"], 4096 - ended.len());
+        assert!(page.to_string().len() < 100_000);
+        shown.extend(page["requests"].as_array().unwrap().iter().map(id_of));
+        next = page["next"].clone();
+        pages += 1;
+        assert!(pages <= 32, "paging must end");
+    }
+    assert_eq!(shown.len(), 4096, "a waiting request was skipped");
+}
+
+#[test]
+fn each_kind_of_request_is_listed_with_only_the_fields_the_inbox_shows() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    f.authenticate(&mut auth, OwnerIntent::Login);
+    let external = f.external();
+    let purchase = f.purchase().0;
+    let rule = f.rule();
+    let limit = f.propose(
+        ApprovedAction::RuleMutation {
+            mutation: Mutation::Add {
+                rule_id: id(),
+                rule: Rule::SpendLimit {
+                    merchant: "amazon.com".into(),
+                    currency: "USD".into(),
+                    max_total_minor: 5000,
+                    requirements_digest: hash("Household essentials."),
+                },
+            },
+        },
+        BTreeMap::from([(
+            hash("Household essentials."),
+            "Household essentials.".into(),
+        )]),
+    );
+    let external = f.service.request(&f.sid, &f.csrf, &external).unwrap();
+    let title = |full: &Value| full["review"]["title"].clone();
+    let expected: Vec<Value> = [
+        (
+            &limit,
+            json!({"kind":"rule_add","title":title(&limit),"rule_id":limit["review"]["rule_id"],
+                "after":{"kind":"spend_limit","merchant":"amazon.com","currency":"USD",
+                    "total_minor":"5000"}}),
+        ),
+        (
+            &rule,
+            json!({"kind":"rule_add","title":title(&rule),"rule_id":rule["review"]["rule_id"],
+                "after":{"kind":"require_confirmation",
+                    "category":rule["review"]["after"]["category"]}}),
+        ),
+        (
+            &purchase,
+            json!({"kind":"purchase","title":title(&purchase),
+                "purchase":{"merchant":"amazon.com","currency":"USD","total_minor":"7500"}}),
+        ),
+        (
+            &external,
+            json!({"kind":"external","title":title(&external),"issuer":"local-agent",
+                "request_digest":external["review"]["request_digest"]}),
+        ),
+    ]
+    .into_iter()
+    .map(|(full, review)| {
+        json!({"proposal_id":full["proposal_id"],"client_key":public(&f.agent),
+            "agent_label":"Personal agent","expires_at":full["expires_at"],"review":review})
+    })
+    .collect();
+    let page = f.service.requests(&f.sid, &f.csrf, i64::MAX).unwrap();
+    assert_eq!(page["requests"], json!(expected));
+    assert!(expected.iter().all(|r| r["review"]["title"].is_string()));
+}
+
+#[test]
+fn only_the_signed_in_owner_opens_one_waiting_request_in_full() {
+    let mut f = Fixture::new();
+    let mut auth = authenticator();
+    f.enroll(&mut auth);
+    f.authenticate(&mut auth, OwnerIntent::Login);
+    let external = f.external();
+    let rule = f.rule()["proposal_id"].as_str().unwrap().to_owned();
+    let (sid, csrf) = (f.sid.clone(), f.csrf.clone());
+    let (visitor, session) = f.service.session(None).unwrap();
+    let visitor_csrf = session["csrf"].as_str().unwrap().to_owned();
+    for (sid, csrf) in [(&visitor, &visitor_csrf), (&sid, &visitor_csrf)] {
+        assert!(f.service.request(sid, csrf, &external).is_err());
+        assert!(f.service.requests(sid, csrf, 1).is_err());
+    }
+    let opened = f.service.request(&sid, &csrf, &external).unwrap();
+    assert_eq!(
+        opened["review"]["document"],
+        "Review this action\n<literal> & terms"
+    );
+    assert_eq!(opened["agent_label"], "Personal agent");
+    assert!(opened.get("action").is_none());
+    // The ceremony shows the same review the owner opened.
+    let start = f.begin(OwnerIntent::Approve {
+        proposal_id: external.clone(),
+    });
+    assert_eq!(start["review"], opened["review"]);
+    assert!(f.service.request(&sid, &csrf, &id()).is_err());
+    f.authenticate(
+        &mut auth,
+        OwnerIntent::Reject {
+            proposal_id: external.clone(),
+        },
+    );
+    assert!(f.service.request(&sid, &csrf, &external).is_err());
+    f.authenticate(
+        &mut auth,
+        OwnerIntent::Approve {
+            proposal_id: rule.clone(),
+        },
+    );
+    assert!(f.service.request(&sid, &csrf, &rule).is_err());
+}
+
+#[test]
+fn approval_status_names_the_kind_of_proposal() {
+    let mut f = Fixture::new();
+    let rule = f.rule()["proposal_id"].clone();
+    let purchase = f.purchase().0["proposal_id"].clone();
+    let external = json!(f.external());
+    for (id, kind) in [
+        (rule, "rule_mutation"),
+        (purchase, "purchase"),
+        (external, "external"),
+    ] {
+        let status = f.call(Command::ApprovalStatus {
+            proposal_id: id.as_str().unwrap().into(),
+        });
+        assert_eq!(status["kind"], kind);
+        assert_eq!(status["state"], "pending");
+    }
 }

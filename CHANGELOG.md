@@ -7,18 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- External owner approvals: an agent can ask the owner to approve an action
+  that another system will carry out. The owner reviews the exact request in
+  the inbox and approves with a passkey; the approval is a signed, 120-second
+  decision that the executing system verifies offline and must use only once.
+  External proposals can wait 60 seconds to 24 hours and have their own pending
+  limit of 32 per agent, separate from purchases and rule changes. The owner
+  inbox counts and reaches every waiting request instead of only the newest 32.
+  It lists short summaries a page at a time, takes turns between agents, and
+  loads the full text of the request the owner selects.
+- New commands: `owner-bootstrap`, `agent-propose-external`,
+  `agent-approval-status` (with `--audit` for retrieving a stored approval that
+  is not usable for execution) and `external-verify`. Their errors are JSON.
+- Passes: the owner can give one agent a yes in advance, for one named place, with limits on
+  every parameter, a number of uses and an end. A machine that can't reach Signet checks it
+  with the owner's public key. The owner can take it back. New commands:
+  `agent-propose-pass`, `agent-pass-status`, `pass-present`, `pass-check`,
+  `withdrawn-passes` and `agent-key`.
+- macOS owner-service installer and uninstaller. The installer shows the
+  enrollment invitation only after the public address is confirmed to be
+  behind the login gate, and stops without showing it on an open page or when
+  the invitation expires first.
+- CI runs the installer tests with ShellCheck on macOS, the owner inbox
+  escaping test, and a Chrome test of the inbox at desktop and phone sizes.
 - Add `signet-passkey`, the protocol core for approving a passkey request from a
   phone when the computer that asked is elsewhere: signed and HPKE-sealed
   request/response, one-time pairing with a confirmation code, the WebAuthn
   site-binding check, and reference phone and computer sides. Verified end to
-  end against webauthn-rs. Software keys only; no phone app, relay or browser
-  integration yet. Design in `docs/remote-passkey.md`.
+  end against webauthn-rs. Software keys only, and no phone app, so it cannot
+  be used yet. Design in `docs/remote-passkey.md`.
 - Record the proposed rules for dealing with other parties' agents in
   `docs/open-work.md`.
 - Add `scripts/dependency_provenance_check.py`: advisory and malicious-package
   lookup for every locked package, plus source-match, checksum and release-age
-  checks for added ones, or for all with `--all`. Pin hpke, sha2 and psl to
-  releases at least 14 days old. Record the hand review of the 30 packages whose
+  checks for added ones, or for all with `--all`. Hold hpke and psl at
+  releases that were at least 14 days old when they were added. Record the hand review of the 30 packages whose
   published files do not match their repository byte for byte.
 - Add `signet-passkey-relay`, a store-and-forward mailbox for sealed passkey
   requests and responses. Requests are signed by device keys, senders are listed
@@ -33,7 +56,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simulator.
 - Pairing tickets carry the relay's address, and the pairing reply authenticates
   it.
-
 - Restore cryptographic test execution under the maintainer's production-secret
   prohibition. Gitleaks scans repository content; generated test keys remain
   permitted, and denial probes exercise the local execution gate.

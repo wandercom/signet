@@ -4,7 +4,7 @@ use crate::authority::{
     rings::*,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
-use rand::rngs::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::sync::{Arc, Mutex};
 use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
 #[derive(Clone, Default)]
@@ -77,9 +77,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let memory = Memory::default();
-        let owner = SigningKey::generate(&mut OsRng);
-        let agent = SigningKey::generate(&mut OsRng);
-        let executor = SigningKey::generate(&mut OsRng);
+        let owner = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let agent = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let executor = SigningKey::generate(&mut UnwrapErr(SysRng));
         let token = id();
         let trust = AuthorityConfig {
             authority_id: id(),
