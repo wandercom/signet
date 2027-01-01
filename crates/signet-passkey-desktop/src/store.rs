@@ -245,10 +245,8 @@ impl Store {
         let temporary = self
             .dir
             .join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
+        // A file already there was left by a killed process that had this id.
+        let mut file = std::fs::File::create(&temporary)
             .map_err(|e| DesktopError::storage("write settings", e))?;
         let written = file.write_all(&bytes);
         drop(file);
@@ -372,6 +370,19 @@ mod tests {
         drop(held);
         thread.join().unwrap();
         assert!(store.load().unwrap().new_passkeys);
+    }
+
+    #[test]
+    fn settings_staged_by_a_killed_process_do_not_block_a_later_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("signet"));
+        store.init("Work laptop", "http://127.0.0.1:8787").unwrap();
+        // Longer than the settings, so that what is left of it would show.
+        let staged = format!("{STATE_FILE}.{}.tmp", std::process::id());
+        std::fs::write(store.dir().join(&staged), [b'x'; 4096]).unwrap();
+        store.update(|state| state.new_passkeys = false).unwrap();
+        assert!(!store.load().unwrap().new_passkeys);
+        assert!(!store.dir().join(&staged).exists());
     }
 
     #[test]
