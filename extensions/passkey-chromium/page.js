@@ -137,6 +137,15 @@
     (extensions.largeBlob && extensions.largeBlob.support === 'required') ||
     extensions.enforceCredentialProtectionPolicy === true);
 
+  // Whether the call asks for a passkey and nothing else, in the ordinary way.
+  // The phone can't offer passwords or other sign-ins next to a passkey, or
+  // answer at once, as the sign-in through the browser's autofill list and the
+  // immediate kind need.
+  const isPlainPasskeyCall = options => Boolean(options.publicKey) &&
+    [undefined, 'optional', 'required'].includes(options.mediation) &&
+    [undefined, 'active'].includes(options.uiMode) &&
+    !['password', 'federated', 'identity', 'otp', 'digital'].some(kind => options[kind]);
+
   function requestJSON(options) {
     return {
       challenge: encode(options.challenge),
@@ -147,8 +156,12 @@
     };
   }
 
-  // An object a page cannot tell from the browser's own result by the means
-  // pages use: instanceof, the standard properties, and the standard methods.
+  // An object that looks like the browser's own result by the means pages use:
+  // instanceof, the standard properties, and the standard methods. It is not a
+  // browser object, and a script can't make one. The properties are the
+  // object's own, so reading them works, but taking a getter from the browser's
+  // prototype and applying it to this object throws, and so does
+  // structuredClone.
   function credentialFrom(json, created) {
     const fields = json.response;
     const response = created
@@ -191,9 +204,8 @@
       return fallback();
     }
     const options = args[0];
-    const publicKey = options && options.publicKey;
-    // Not a passkey call, or sign-in through the browser's autofill list.
-    if (!publicKey || options.mediation === 'conditional') return fallback();
+    if (!options || !isPlainPasskeyCall(options)) return fallback();
+    const { publicKey } = options;
     let json;
     try {
       if (type === 'create' && insistsOnExtension(publicKey)) return fallback();

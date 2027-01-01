@@ -127,7 +127,13 @@
       if (message && message.result === 'pending') return notice(data.id, message.phone);
       end(data.id, message || unavailable);
     });
-    port.onDisconnect.addListener(() => end(data.id, unavailable));
+    port.onDisconnect.addListener(() => {
+      const call = calls.get(data.id);
+      // Once the phone has been asked the browser must not ask too.
+      end(data.id, call && call.notice
+        ? { result: 'error', name: 'NotAllowedError', message: 'The extension stopped before your phone answered.' }
+        : unavailable);
+    });
     port.postMessage({ type: data.type, options: data.options, mediation: data.mediation });
   });
 })();

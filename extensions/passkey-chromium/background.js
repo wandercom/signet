@@ -43,6 +43,7 @@ chrome.runtime.onConnect.addListener(port => {
   const tab = port.sender && port.sender.tab ? port.sender.tab.id : undefined;
   let host = null;
   let finished = false;
+  let pending = false; // the phone has been asked
 
   const finish = message => {
     if (finished) return;
@@ -79,6 +80,7 @@ chrome.runtime.onConnect.addListener(port => {
     running.set(port, tab);
     host.onMessage.addListener(reply => {
       if (reply && reply.result === 'pending') {
+        pending = true;
         try {
           port.postMessage(reply);
         } catch {
@@ -90,6 +92,14 @@ chrome.runtime.onConnect.addListener(port => {
     });
     host.onDisconnect.addListener(() => {
       void chrome.runtime.lastError; // read it so Chrome does not log it
+      // The phone may still show the request, so the browser must not ask too.
+      if (pending) {
+        return finish({
+          result: 'error',
+          name: 'NotAllowedError',
+          message: 'The Signet program stopped before your phone answered.',
+        });
+      }
       native('the Signet program is not available');
     });
     host.postMessage({

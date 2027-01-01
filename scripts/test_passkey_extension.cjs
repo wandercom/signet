@@ -126,7 +126,7 @@ for (const type of ['create', 'get']) {
 }
 
 // page.js in a page that has been used. `reply` answers its latest request.
-function page() {
+function page(globals = {}) {
   const posted = [];
   const native = [];
   const clock = { now: 1_000_000 };
@@ -136,6 +136,8 @@ function page() {
     get(...args) { native.push(args); return 'native'; }
   }
   class PublicKeyCredential {
+    #browsers = 1; // only on an object the browser made
+    get rawId() { return this.#browsers; }
     static async isUserVerifyingPlatformAuthenticatorAvailable() { return false; }
   }
   const window = {
@@ -149,12 +151,12 @@ function page() {
     window, CredentialsContainer, PublicKeyCredential, btoa, atob, DOMException,
     Date: { now: () => clock.now },
     navigator: { userActivation: { hasBeenActive: true } },
-    setTimeout: fn => timers.push(fn), clearTimeout: () => {},
+    setTimeout: fn => timers.push(fn), clearTimeout: () => {}, ...globals,
   });
   const buffer = new Uint8Array([1]);
   const publicKey = { challenge: buffer, pubKeyCredParams: [], rp: {}, user: { id: buffer } };
   return {
-    posted, native, timers, clock, publicKey,
+    posted, native, timers, clock, publicKey, PublicKeyCredential,
     container: new CredentialsContainer(),
     available: () => PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
     reply: body => listener({
@@ -179,7 +181,46 @@ for (const [extensions, native] of [
   if (native) assert.equal(calls[0][0], options);
 }
 
+// The phone signs with passkeys and answers when it can. A call that also takes
+// other credentials, or wants an answer at once, stays with the browser.
+for (const [extra, native] of [
+  [{ password: true }, true],
+  [{ federated: { providers: ['https://id.example'] } }, true],
+  [{ identity: { providers: [] } }, true],
+  [{ otp: { transport: ['sms'] } }, true],
+  [{ digital: { requests: [] } }, true],
+  [{ uiMode: 'immediate' }, true],
+  [{ uiMode: 'passive' }, true],
+  [{ mediation: 'immediate' }, true],
+  [{ mediation: 'conditional' }, true],
+  [{ password: false, uiMode: 'active', mediation: 'optional' }, false],
+  [{ mediation: 'required' }, false],
+]) {
+  const { container, publicKey, native: calls, posted } = page();
+  const options = { publicKey, ...extra };
+  container.get(options);
+  assert.equal(calls.length, native ? 1 : 0, JSON.stringify(extra));
+  assert.equal(posted.length, native ? 0 : 1, JSON.stringify(extra));
+  if (native) assert.equal(calls[0][0], options);
+}
+
 const pageChecks = (async () => {
+  // The credential a page receives is not the browser's own object. Reading it
+  // works; a getter taken from the browser's prototype does not.
+  {
+    const { container, publicKey, reply, PublicKeyCredential } = page({
+      AuthenticatorAssertionResponse: class {},
+    });
+    const call = container.get({ publicKey });
+    const response = { clientDataJSON: 'AQ', authenticatorData: 'AQ', signature: 'AQ' };
+    reply({ result: 'credential', credential: { id: 'AQ', rawId: 'AQ', response } });
+    const credential = await call;
+    assert.ok(credential instanceof PublicKeyCredential);
+    assert.deepEqual([...new Uint8Array(credential.rawId)], [1]);
+    const { get } = Object.getOwnPropertyDescriptor(PublicKeyCredential.prototype, 'rawId');
+    assert.throws(() => get.call(credential), { name: 'TypeError' });
+  }
+
   // A call that has ended, however it ended, leaves no listener on the page's
   // signal. Pages reuse one signal for many calls.
   for (const end of ['credential', 'error', 'native', 'no bridge', 'abort']) {
@@ -284,6 +325,22 @@ const pageChecks = (async () => {
   assert.doesNotMatch(JSON.stringify(page.toPage), secret);
 }
 
+// The extension stopping while the phone is being asked fails the call. Before
+// that, the browser takes it.
+for (const asked of [false, true]) {
+  const page = bridge({ active: true });
+  page.say('get', 'a');
+  const port = page.ports.at(-1);
+  if (asked) port.onMessage.fire({ result: 'pending', phone: 'P' });
+  port.onDisconnect.fire();
+  const { reply } = page.toPage.at(-1);
+  assert.equal(reply.result, asked ? 'error' : 'native');
+  if (asked) {
+    assert.equal(reply.name, 'NotAllowedError');
+    assert.match(page.screen(), /stopped before your phone answered/);
+  }
+}
+
 // background.js. `open` is a connection from a document the browser describes.
 function worker() {
   const hosts = [];
@@ -322,6 +379,27 @@ function worker() {
     assert.equal(open(2, sender).sent[0].result, 'native');
   }
   assert.equal(hosts.length, 1);
+}
+
+// The local program stopping is no reason to ask again in the browser once the
+// phone has the request.
+{
+  const { hosts, open } = worker();
+  const before = open(1);
+  hosts[0].onDisconnect.fire();
+  assert.equal(before.sent.at(-1).result, 'native');
+  const after = open(1);
+  hosts[1].onMessage.fire({ result: 'pending', phone: 'P' });
+  hosts[1].onDisconnect.fire();
+  assert.equal(after.sent.at(-1).result, 'error');
+  assert.equal(after.sent.at(-1).name, 'NotAllowedError');
+  // The program itself may still hand the call back, when the phone answers
+  // that it has no passkey for the site.
+  const answered = open(1);
+  hosts[2].onMessage.fire({ result: 'pending', phone: 'P' });
+  hosts[2].onMessage.fire({ result: 'native', reason: 'r' });
+  hosts[2].onDisconnect.fire();
+  assert.deepEqual(answered.sent.map(message => message.result), ['pending', 'native']);
 }
 
 // One page, and all pages together, can start only so many local programs. A
