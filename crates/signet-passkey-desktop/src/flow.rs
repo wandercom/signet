@@ -12,11 +12,11 @@
 //!   handed back to the browser, which then behaves as if the extension were
 //!   not installed and reports its own errors.
 //!
-//! Once a request is with the phone the outcome is the phone's: an approval
-//! becomes a credential, a denial or a timeout becomes the same
-//! `NotAllowedError` a dismissed browser prompt produces. The one exception is
-//! a sign-in the phone has no passkey for, which is handed back to the browser
-//! so a passkey kept elsewhere still works.
+//! Once a request may have reached the relay it is never handed back to the
+//! browser, which would ask the owner a second time. An approval becomes a
+//! credential. Anything else, a lost reply from the relay included, becomes the
+//! error a dismissed browser prompt produces, or a more exact one the site can
+//! act on. That covers a sign-in the phone has no passkey for.
 use crate::native::{HostReply, HostRequest, RequestKind, HOST_PROTOCOL};
 use crate::options::{parse_create, parse_get};
 use crate::{DesktopError, RelayClient, Store};
@@ -46,22 +46,22 @@ fn browser_name(claimed: Option<&str>) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// What the page receives when the phone has answered.
-fn outcome_reply(completed: Completed, kind: RequestKind, cred_props: bool) -> HostReply {
+/// What the page receives when the phone has answered. Never
+/// [`HostReply::Native`]: the request has been with the phone.
+fn outcome_reply(completed: Completed, cred_props: bool) -> HostReply {
     match completed {
         Completed::Denied => {
             HostReply::error(NOT_ALLOWED, "The request was declined on the phone.")
         }
-        Completed::Refused(Refusal::NoCredential) if kind == RequestKind::Get => {
-            HostReply::native("the phone has no passkey for this site")
-        }
+        Completed::Refused(Refusal::NoCredential) => HostReply::error(
+            NOT_ALLOWED,
+            "Your phone has no passkey for this site. If you keep one elsewhere, take the site \
+             off the list with \"signet-passkey sites remove\", and try again.",
+        ),
         Completed::Refused(Refusal::CredentialExcluded) => HostReply::error(
             "InvalidStateError",
             "The phone already holds a passkey for this account.",
         ),
-        Completed::Refused(Refusal::UnsupportedAlgorithm) => {
-            HostReply::native("the phone does not support the algorithms this site accepts")
-        }
         Completed::Refused(Refusal::SiteBinding) => HostReply::error(
             "SecurityError",
             "The phone refused: the page and the passkey's site do not match.",
@@ -94,6 +94,9 @@ fn relay_failure(error: &DesktopError) -> HostReply {
 }
 
 /// Answer one message from the extension.
+///
+/// [`HostReply::Native`] is a promise that nothing about the call has left this
+/// program.
 ///
 /// `progress` is called with any reply that precedes the final one. `clock`
 /// supplies protocol time, Unix seconds.
@@ -181,7 +184,8 @@ pub async fn handle(
         return HostReply::native("no Signet passkey is recorded for this site");
     }
 
-    // From here the request goes to the phone.
+    // From here the request is for the phone. It can still go back to the
+    // browser until the first message to the relay, and not after it.
     let now = clock();
     let identity = match store.identity() {
         Ok(identity) => identity,
@@ -346,5 +350,5 @@ pub async fn handle(
         }
     }
     let cred_props = create.is_some() && options["extensions"]["credProps"] == true;
-    outcome_reply(completed, request.kind, cred_props)
+    outcome_reply(completed, cred_props)
 }

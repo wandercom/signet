@@ -312,7 +312,7 @@ async fn an_unpaired_computer_leaves_everything_to_the_browser() {
 }
 
 #[tokio::test]
-async fn a_sign_in_the_phone_has_no_passkey_for_falls_back_to_the_browser() {
+async fn a_sign_in_the_phone_has_no_passkey_for_fails_and_says_what_to_do() {
     let mut world = paired().await;
     let mut owner = Scripted::always(true);
     // Listed by hand, as for a passkey made from another computer, but this
@@ -322,9 +322,22 @@ async fn a_sign_in_the_phone_has_no_passkey_for_falls_back_to_the_browser() {
         .update(|state| state.sites.insert(SITE.to_owned()))
         .unwrap();
     let get = json!({ "challenge": "Y2hhbGxlbmdl", "rpId": SITE });
+    let reply = world
+        .call(&mut owner, request("get", ORIGIN, get.clone()))
+        .await;
+    // The request has been with the phone, so the browser must not ask as well.
+    let (name, message) = error_of(&reply);
+    assert_eq!(name, "NotAllowedError");
+    assert!(message.contains("sites remove"), "{message}");
+    assert!(owner.shown.is_empty(), "nothing to ask the owner about");
+
+    // Doing as it says gives the browser the next call.
+    world
+        .store
+        .update(|state| state.sites.remove(SITE))
+        .unwrap();
     let reply = world.call(&mut owner, request("get", ORIGIN, get)).await;
     assert!(is_native(&reply), "{reply:?}");
-    assert!(owner.shown.is_empty(), "nothing to ask the owner about");
 }
 
 #[tokio::test]

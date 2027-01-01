@@ -15,6 +15,13 @@ const KINDS = ['create', 'get', 'status'];
 const MAX_CALLS = 16;
 const MAX_CALLS_PER_TAB = 4;
 const running = new Map(); // port -> tab id
+// What Chromium reports when it never started the program. Any other end can
+// come after the program passed the request on.
+const NEVER_STARTED = [
+  'Specified native messaging host not found.',
+  'Access to the specified native messaging host is forbidden.',
+  'Failed to start native messaging host.',
+];
 
 function browserName() {
   const brands = (navigator.userAgentData && navigator.userAgentData.brands) || [];
@@ -56,7 +63,9 @@ chrome.runtime.onConnect.addListener(port => {
     }
     if (host) host.disconnect();
   };
+  // The browser takes the call. Only when the phone can't have been asked.
   const native = reason => finish({ result: 'native', reason });
+  const fail = message => finish({ result: 'error', name: 'NotAllowedError', message });
 
   // The page cancelled, navigated or closed: closing the host's input tells
   // it to stop waiting.
@@ -88,28 +97,33 @@ chrome.runtime.onConnect.addListener(port => {
         }
         return;
       }
-      finish(reply || { result: 'native', reason: 'empty reply' });
+      const answers = ['native', 'error', message.type === 'status' ? 'status' : 'credential'];
+      // A program that said the phone was asked can't take that back.
+      if (!reply || !answers.includes(reply.result) || (pending && reply.result === 'native')) {
+        return fail('The Signet program gave an answer that could not be read.');
+      }
+      finish(reply);
     });
     host.onDisconnect.addListener(() => {
-      void chrome.runtime.lastError; // read it so Chrome does not log it
-      // The phone may still show the request, so the browser must not ask too.
-      if (pending) {
-        return finish({
-          result: 'error',
-          name: 'NotAllowedError',
-          message: 'The Signet program stopped before your phone answered.',
-        });
+      const error = chrome.runtime.lastError;
+      if (!pending && error && NEVER_STARTED.includes(error.message)) {
+        return native('the Signet program is not available');
       }
-      native('the Signet program is not available');
+      // The phone may have the request, so the browser must not ask too.
+      fail('The Signet program stopped before your phone answered.');
     });
-    host.postMessage({
-      v: 1,
-      id: crypto.randomUUID(),
-      type: message.type,
-      origin,
-      options: message.options,
-      mediation: message.mediation,
-      browser: browserName(),
-    });
+    try {
+      host.postMessage({
+        v: 1,
+        id: crypto.randomUUID(),
+        type: message.type,
+        origin,
+        options: message.options,
+        mediation: message.mediation,
+        browser: browserName(),
+      });
+    } catch {
+      native('the request could not be given to the Signet program');
+    }
   });
 });

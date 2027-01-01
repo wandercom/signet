@@ -7,6 +7,10 @@
 // return. If not, it calls the browser's own implementation with the page's
 // original arguments, exactly as if this script were not here.
 //
+// A person must not be asked twice for one call. So a call is the browser's
+// only when the extension says so, or was never told to pass it on. Once it was
+// told, anything else that happens ends the call.
+//
 // This script decides nothing about trust. It shares a world with the page,
 // so anything it says could be said by the page. The origin a request is made
 // for is taken from the browser by the service worker, and the phone shows it
@@ -20,6 +24,9 @@
   // How long the bridge has to say it is there before a call is left to the
   // browser.
   const BRIDGE_MS = 1500;
+  // How long a call that was passed on may take. The local program gives up
+  // before this, so it only ends a call whose answer was lost.
+  const ANSWER_MS = 180000;
   // How long an answer about whether a phone is paired is reused.
   const STATUS_MS = 10000;
   const browser = {
@@ -27,7 +34,7 @@
     get: CredentialsContainer.prototype.get,
     platformAvailable: PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable,
   };
-  const waiting = new Map(); // id -> { settle, timer }
+  const waiting = new Map(); // id -> { settle, passOn, timer }
   let serial = 0;
 
   window.addEventListener('message', event => {
@@ -36,36 +43,44 @@
     if (!data || data.channel !== CHANNEL || data.to !== 'page') return;
     const call = waiting.get(data.id);
     if (!call) return;
-    if (data.received) {
-      clearTimeout(call.timer);
-      return;
-    }
+    if (data.received) return call.passOn();
     waiting.delete(data.id);
     clearTimeout(call.timer);
     call.settle(data.reply);
   });
 
-  // Ask the extension. Resolves with its reply; a missing extension counts as
-  // "leave it to the browser".
+  // Ask the extension. The bridge says it is there, and only then is it told to
+  // pass the call on: a call this script has given up on goes no further.
+  // Resolves with the extension's reply. A missing extension counts as "leave it
+  // to the browser", and an answer that never comes as a failed call.
   function ask(type, body, signal) {
     return new Promise((resolve, reject) => {
       const id = `${Date.now()}-${++serial}-${Math.random().toString(36).slice(2)}`;
       const post = message =>
         window.postMessage({ channel: CHANNEL, to: 'bridge', id, ...message }, window.location.origin);
-      const timer = setTimeout(() => {
-        if (waiting.delete(id)) settle({ result: 'native' });
-      }, BRIDGE_MS);
+      const giveUp = reply => {
+        if (!waiting.delete(id)) return;
+        post({ type: 'cancel' });
+        settle(reply);
+      };
+      const call = { timer: setTimeout(() => giveUp({ result: 'native' }), BRIDGE_MS) };
+      call.passOn = () => {
+        call.passOn = () => {};
+        clearTimeout(call.timer);
+        call.timer = setTimeout(() => giveUp({ result: 'error' }), ANSWER_MS);
+        post({ type: 'send' });
+      };
       let abort;
       // However the call ends, it stops listening to the page's signal.
-      const settle = reply => {
+      const settle = call.settle = reply => {
         if (abort) signal.removeEventListener('abort', abort);
         resolve(reply);
       };
-      waiting.set(id, { settle, timer });
+      waiting.set(id, call);
       if (signal) {
         abort = () => {
           if (!waiting.delete(id)) return;
-          clearTimeout(timer);
+          clearTimeout(call.timer);
           post({ type: 'cancel' });
           reject(signal.reason !== undefined
             ? signal.reason
@@ -214,17 +229,16 @@
       return fallback();
     }
     const reply = await ask(type, { options: json, mediation: options.mediation }, options.signal);
+    if (reply && reply.result === 'native') return fallback();
     if (reply && reply.result === 'credential') {
       try {
         return credentialFrom(reply.credential, type === 'create');
       } catch {
-        throw new DOMException('The answer from the phone could not be used.', 'UnknownError');
+        throw new DOMException('The answer from the phone could not be used.', 'NotAllowedError');
       }
     }
-    if (reply && reply.result === 'error') {
-      throw new DOMException(reply.message || 'The request was not completed.', reply.name || 'NotAllowedError');
-    }
-    return fallback();
+    const { name, message } = (reply && reply.result === 'error' && reply) || {};
+    throw new DOMException(message || 'The request was not completed.', name || 'NotAllowedError');
   }
 
   // Defined as methods so `this` is checked the way the originals check it.

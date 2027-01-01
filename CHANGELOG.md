@@ -86,6 +86,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     that its sign-ins go to the phone. A sign-in put back a site that had been
     removed while the phone was being asked.
   - Calls handed back to the browser used up a page's requests to the phone.
+  - A person could be asked twice for one call, on the phone and by the browser,
+    when the extension or the local program stopped before it had said that the
+    phone was asked, gave an unreadable answer, or answered a busy page late.
+    Now only a clear "not for the phone", or proof that the request went
+    nowhere, gives a call to the browser. A sign-in the phone has no passkey for
+    now fails and says how to leave the site's sign-ins to the browser.
   - A computer that was already waiting for an answer deleted messages from a
     phone paired in the meantime. A stopped relay kept its messages in memory.
   - The extension ran on every `https` page, where it could create a passkey for

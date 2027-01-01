@@ -23,21 +23,157 @@ function fakePort(extra = {}) {
   return port;
 }
 
+// A page element, as far as the notices need one. `shown` is what is on screen.
+function element(shown) {
+  const node = { style: {}, children: [], listeners: {}, textContent: '' };
+  node.setAttribute = () => {};
+  node.attachShadow = () => node;
+  node.append = (...items) => node.children.push(...items);
+  node.addEventListener = (type, fn) => { node.listeners[type] = fn; };
+  node.remove = () => { if (shown.includes(node)) shown.splice(shown.indexOf(node), 1); };
+  return node;
+}
+
+// The three scripts joined up, with everything around them synthetic: the page,
+// the browser's own prompt, the service worker's life and the local program.
+// Nothing arrives until `step` lets it, so a call can be interrupted anywhere.
+// `program` is what the local program does with its end of the connection.
+function chain(program) {
+  const way = []; // what is on its way, oldest first
+  const timers = [];
+  const ports = []; // every end of every connection, with who holds it
+  const listeners = []; // page.js first, then bridge.js
+  const shown = [];
+  const seen = { prompts: 0, phone: 0 }; // what the person is asked, and where
+  let now = 1_000_000;
+  let onConnect = null; // the running service worker's, if one runs
+  let removed = false; // the extension is gone, and what it left in the page is on its own
+  let reason; // what the browser reports about a connection that closed
+
+  // Two ends of a connection. A message sent before it closes still arrives.
+  function connection(near, far, extra = {}) {
+    const ends = [near, far].map(holder => ({ holder, closed: false, onMessage: event(), onDisconnect: event() }));
+    ends.forEach((end, n) => {
+      const other = ends[1 - n];
+      end.postMessage = message => {
+        if (end.closed) throw new Error('Attempting to use a disconnected port object');
+        const body = plain(message);
+        way.push(() => { if (!other.closed) other.onMessage.fire(body); });
+      };
+      end.disconnect = why => {
+        if (end.closed) return;
+        end.closed = true;
+        way.push(() => {
+          if (other.closed) return;
+          other.closed = true;
+          reason = typeof why === 'string' ? { message: why } : undefined;
+          other.onDisconnect.fire();
+          reason = undefined;
+        });
+      };
+      ports.push(end);
+    });
+    Object.assign(ends[1], extra);
+    return ends;
+  }
+  const drop = (holder, why) => ports.filter(end => end.holder === holder).forEach(end => end.disconnect(why));
+
+  function startWorker() {
+    onConnect = event();
+    vm.runInNewContext(source('background.js'), {
+      URL, crypto: { randomUUID: () => 'id' }, navigator: {},
+      chrome: { runtime: {
+        onConnect,
+        get lastError() { return reason; },
+        connectNative() {
+          const [near, far] = connection('worker', 'program');
+          program(far, seen);
+          return near;
+        },
+      } },
+    });
+  }
+
+  const window = {
+    location: { origin: ORIGIN },
+    addEventListener: (type, fn) => listeners.push(fn),
+    postMessage: data => {
+      const body = plain(data);
+      way.push(() => listeners.forEach(fn => fn({ source: window, origin: ORIGIN, data: body })));
+    },
+  };
+  window.top = window;
+  class CredentialsContainer {
+    async create() { seen.prompts++; return 'browser'; }
+    async get() { seen.prompts++; return 'browser'; }
+  }
+  const everywhere = {
+    window, DOMException, btoa, atob,
+    Date: { now: () => now },
+    navigator: { userActivation: { hasBeenActive: true } },
+    setTimeout: (fn, ms) => { const timer = { at: now + ms, fn }; timers.push(timer); return timer; },
+    clearTimeout: timer => { if (timers.includes(timer)) timers.splice(timers.indexOf(timer), 1); },
+  };
+  vm.runInNewContext(source('page.js'), {
+    ...everywhere, CredentialsContainer, PublicKeyCredential: class {},
+    AuthenticatorAssertionResponse: class {}, AuthenticatorAttestationResponse: class {},
+  });
+  vm.runInNewContext(source('bridge.js'), {
+    ...everywhere,
+    document: { createElement: () => element(shown), body: { append: node => shown.push(node) } },
+    chrome: { runtime: { connect({ name }) {
+      if (removed) throw new Error('Extension context invalidated.');
+      const [near, far] = connection('bridge', 'worker', {
+        name, sender: { tab: { id: 1 }, frameId: 0, origin: ORIGIN, url: `${ORIGIN}/login` },
+      });
+      way.push(() => {
+        if (far.closed) return;
+        if (!onConnect) startWorker(); // the browser starts it when it is needed
+        onConnect.fire(far);
+      });
+      return near;
+    } } },
+  });
+
+  const step = () => { const next = way.shift(); if (next) next(); return Boolean(next); };
+  const arrive = () => { while (step()); };
+  // Time passes with the page too busy for messages to arrive.
+  const wait = ms => {
+    now += ms;
+    for (const timer of timers.filter(({ at }) => at <= now)) {
+      if (!timers.includes(timer)) continue;
+      timers.splice(timers.indexOf(timer), 1);
+      timer.fn();
+    }
+  };
+  startWorker();
+  const buffer = new Uint8Array([1]);
+  return {
+    seen, shown, step, arrive, wait,
+    call(type, signal) {
+      const publicKey = { challenge: buffer, pubKeyCredParams: [], rp: {}, user: { id: buffer } };
+      const call = { ended: null };
+      new CredentialsContainer()[type]({ publicKey, signal }).then(
+        result => { call.ended = result === 'browser' ? 'browser' : 'credential'; },
+        error => { call.ended = error.name; });
+      return call;
+    },
+    stopWorker() { onConnect = null; drop('worker'); },
+    removeExtension() { removed = true; onConnect = null; drop('worker'); },
+    stopProgram: why => drop('program', why),
+    stopBridge() {
+      listeners.splice(1, 1);
+      for (const end of ports) if (end.holder === 'bridge') end.closed = true;
+    },
+  };
+}
+
 // bridge.js in a page. `say` is a message from a script on the page.
 function bridge({ active }) {
   const ports = [];
   const toPage = [];
   const shown = [];
   let listener;
-  const element = () => {
-    const node = { style: {}, children: [], listeners: {}, textContent: '' };
-    node.setAttribute = () => {};
-    node.attachShadow = () => node;
-    node.append = (...items) => node.children.push(...items);
-    node.addEventListener = (type, fn) => { node.listeners[type] = fn; };
-    node.remove = () => { if (shown.includes(node)) shown.splice(shown.indexOf(node), 1); };
-    return node;
-  };
   const window = {
     location: { origin: ORIGIN },
     addEventListener: (type, fn) => { listener = fn; },
@@ -50,7 +186,7 @@ function bridge({ active }) {
   vm.runInNewContext(source('bridge.js'), {
     window,
     navigator: { userActivation: { hasBeenActive: active } },
-    document: { createElement: element, body: { append: node => shown.push(node) } },
+    document: { createElement: () => element(shown), body: { append: node => shown.push(node) } },
     setTimeout: () => 0,
     chrome: { runtime: { connect: () => { const port = fakePort(); ports.push(port); return port; } } },
   });
@@ -294,8 +430,8 @@ const pageChecks = (async () => {
   assert.deepEqual(
     answer('get', { result: 'native', reason: 'this computer is not paired with a phone' }),
     { result: 'native' });
-  assert.deepEqual(answer('get', { result: 'something new', reason: 'x' }), { result: 'native' });
   assert.equal(page.screen(), '', 'a call left to the browser says nothing');
+  assert.equal(answer('get', { result: 'something new', reason: 'x' }).name, 'NotAllowedError');
 
   const failed = answer('get', {
     result: 'error', name: 'NotAllowedError', message: 'Could not reach http://127.0.0.1:8787',
@@ -325,20 +461,32 @@ const pageChecks = (async () => {
   assert.doesNotMatch(JSON.stringify(page.toPage), secret);
 }
 
-// The extension stopping while the phone is being asked fails the call. Before
-// that, the browser takes it.
-for (const asked of [false, true]) {
+// The extension stopping once a call was passed on fails the call. Before that,
+// the browser takes it.
+for (const sent of [false, true]) {
   const page = bridge({ active: true });
   page.say('get', 'a');
   const port = page.ports.at(-1);
-  if (asked) port.onMessage.fire({ result: 'pending', phone: 'P' });
+  assert.equal(port.sent.length, 0, 'page.js has not said it is still waiting');
+  if (sent) page.say('send', 'a');
+  page.say('send', 'another');
+  assert.equal(port.sent.length, sent ? 1 : 0);
   port.onDisconnect.fire();
   const { reply } = page.toPage.at(-1);
-  assert.equal(reply.result, asked ? 'error' : 'native');
-  if (asked) {
+  assert.equal(reply.result, sent ? 'error' : 'native');
+  if (sent) {
     assert.equal(reply.name, 'NotAllowedError');
     assert.match(page.screen(), /stopped before your phone answered/);
   }
+}
+
+// A message the browser refuses to carry was not passed on.
+{
+  const page = bridge({ active: true });
+  page.say('get', 'a');
+  page.ports[0].postMessage = () => { throw new Error('closed'); };
+  page.say('send', 'a');
+  assert.deepEqual(page.toPage.at(-1).reply, { result: 'native' });
 }
 
 // background.js. `open` is a connection from a document the browser describes.
@@ -381,25 +529,22 @@ function worker() {
   assert.equal(hosts.length, 1);
 }
 
-// The local program stopping is no reason to ask again in the browser once the
-// phone has the request.
+// The local program stopping is no reason to ask again in the browser, whether
+// or not it said that the phone has the request. Nor is taking back that it did.
 {
   const { hosts, open } = worker();
-  const before = open(1);
-  hosts[0].onDisconnect.fire();
-  assert.equal(before.sent.at(-1).result, 'native');
-  const after = open(1);
-  hosts[1].onMessage.fire({ result: 'pending', phone: 'P' });
-  hosts[1].onDisconnect.fire();
-  assert.equal(after.sent.at(-1).result, 'error');
-  assert.equal(after.sent.at(-1).name, 'NotAllowedError');
-  // The program itself may still hand the call back, when the phone answers
-  // that it has no passkey for the site.
+  for (const replies of [[], [{ result: 'pending', phone: 'P' }]]) {
+    const port = open(1);
+    replies.forEach(reply => hosts.at(-1).onMessage.fire(reply));
+    hosts.at(-1).onDisconnect.fire();
+    assert.equal(port.sent.at(-1).result, 'error');
+    assert.equal(port.sent.at(-1).name, 'NotAllowedError');
+  }
   const answered = open(1);
-  hosts[2].onMessage.fire({ result: 'pending', phone: 'P' });
-  hosts[2].onMessage.fire({ result: 'native', reason: 'r' });
-  hosts[2].onDisconnect.fire();
-  assert.deepEqual(answered.sent.map(message => message.result), ['pending', 'native']);
+  hosts.at(-1).onMessage.fire({ result: 'pending', phone: 'P' });
+  hosts.at(-1).onMessage.fire({ result: 'native', reason: 'r' });
+  hosts.at(-1).onDisconnect.fire();
+  assert.deepEqual(answered.sent.map(message => message.result), ['pending', 'error']);
 }
 
 // One page, and all pages together, can start only so many local programs. A
@@ -420,4 +565,132 @@ function worker() {
   assert.equal(hosts.length - 2, 16);
 }
 
-pageChecks.then(() => console.log('passkey extension: ok'));
+// What the local program may do once it has a request. Every one of these that
+// takes the request may have passed it on.
+const PENDING = { result: 'pending', phone: 'P' };
+const ASSERTION = {
+  result: 'credential',
+  credential: {
+    id: 'AQ', rawId: 'AQ',
+    response: { clientDataJSON: 'AQ', authenticatorData: 'AQ', signature: 'AQ', attestationObject: 'AQ' },
+  },
+};
+const asks = (...replies) => (end, seen) => end.onMessage.addListener(() => {
+  seen.phone++;
+  for (const reply of replies) end.postMessage(reply);
+});
+const handsBack = end => end.onMessage.addListener(() => end.postMessage({ result: 'native', reason: 'r' }));
+const ends = why => end => end.disconnect(why);
+const MINUTES = 60_000;
+
+const handoverChecks = (async () => {
+  const settle = async (run, call) => {
+    // Long enough for every limit, whatever is still on its way.
+    for (let n = 0; n < 3; n++) {
+      run.arrive();
+      await new Promise(setImmediate);
+      run.wait(10 * MINUTES);
+    }
+    run.arrive();
+    await new Promise(setImmediate);
+    return call.ended;
+  };
+
+  // Nothing was handed over, and that is certain: the browser takes the call.
+  for (const [what, program, interrupt] of [
+    ['nothing in the page to ask', asks(ASSERTION), run => run.stopBridge()],
+    ['the extension was removed', asks(ASSERTION), run => run.removeExtension()],
+    ['the program is not installed', ends('Specified native messaging host not found.')],
+    ['the program is not for this extension', ends('Access to the specified native messaging host is forbidden.')],
+    ['the program cannot be started', ends('Failed to start native messaging host.')],
+    ['the program says it is not for the phone', handsBack],
+    // The page is too busy to hear that the extension is there, and gives up
+    // on it. What it asked for must not go out afterwards.
+    ['the page stopped waiting', asks(PENDING, ASSERTION), run => { run.step(); run.wait(10 * MINUTES); }],
+  ]) {
+    const run = chain(program);
+    const call = run.call('get');
+    if (interrupt) interrupt(run);
+    assert.equal(await settle(run, call), 'browser', what);
+    assert.deepEqual(run.seen, { prompts: 1, phone: 0 }, what);
+    assert.equal(run.shown.length, 0, what);
+  }
+
+  // The program may have the request, or had it. Whatever happens then, the
+  // browser does not ask as well.
+  const reached = run => { while (!run.seen.phone) assert.ok(run.step()); };
+  const waiting = run => { while (!run.shown.length) assert.ok(run.step()); };
+  const exits = run => run.stopProgram('Native host has exited.');
+  const breaks = run => run.stopProgram('Error when communicating with the native messaging host.');
+  for (const [what, program, stage, interrupt] of [
+    ['the program ends without an answer', asks(), reached, exits],
+    ['the program is cut off in its answer', asks(), reached, breaks],
+    ['the program never answers', asks(), reached, () => {}],
+    ['the browser gives no reason', asks(), reached, run => run.stopProgram()],
+    ['the service worker stops before any answer', asks(), reached, run => run.stopWorker()],
+    ['the service worker stops before the answer arrives', asks(ASSERTION), reached, run => run.stopWorker()],
+    ['the extension is removed', asks(), reached, run => run.removeExtension()],
+    ['the page loses the bridge', asks(ASSERTION), reached, run => run.stopBridge()],
+    ['the program ends while the phone is asked', asks(PENDING), waiting, exits],
+    ['the service worker stops while the phone is asked', asks(PENDING), waiting, run => run.stopWorker()],
+    ['the extension is removed while the phone is asked', asks(PENDING), waiting, run => run.removeExtension()],
+    ['the page loses the bridge while the phone is asked', asks(PENDING), waiting, run => run.stopBridge()],
+    ['the program says nothing more', asks(PENDING), waiting, () => {}],
+    ['an empty answer', asks(null), reached, () => {}],
+    ['an answer without a result', asks({}), reached, () => {}],
+    ['an unknown answer', asks({ result: 'later' }), reached, () => {}],
+    ['an answer to another question', asks({ result: 'status', paired: true }), reached, () => {}],
+    ['half a credential', asks(PENDING, { result: 'credential', credential: { id: 'AQ' } }), reached, () => {}],
+    ['a credential that is missing', asks({ result: 'credential' }), reached, () => {}],
+    ['the program takes back what it said', asks(PENDING, { result: 'native', reason: 'r' }), reached, () => {}],
+  ]) {
+    const run = chain(program);
+    const call = run.call('get');
+    stage(run);
+    interrupt(run);
+    assert.equal(await settle(run, call), 'NotAllowedError', what);
+    assert.deepEqual(run.seen, { prompts: 0, phone: 1 }, what);
+  }
+
+  // The same at every point of a call, not only at the ones named above.
+  const interruptions = {
+    'worker stopped': run => run.stopWorker(),
+    'program ended': exits,
+    'extension removed': run => run.removeExtension(),
+    'bridge lost': run => run.stopBridge(),
+    'page busy': run => run.wait(10 * MINUTES),
+    'page aborts': (run, controller) => controller.abort(),
+  };
+  const answers = { approved: [PENDING, ASSERTION], quick: [ASSERTION], silent: [], pending: [PENDING] };
+  const outcomes = new Set();
+  for (const [name, interrupt] of Object.entries(interruptions)) {
+    for (const [answer, replies] of Object.entries(answers)) {
+      for (const type of ['create', 'get']) {
+        for (let steps = 0, more = true; more; steps++) {
+          const run = chain(asks(...replies));
+          const controller = new AbortController();
+          const call = run.call(type, controller.signal);
+          for (let n = 0; n < steps && more; n++) more = run.step();
+          interrupt(run, controller);
+          const ended = await settle(run, call);
+          const what = `${type}, ${answer}, ${name} after ${steps} steps: ${ended}`;
+          assert.ok(['browser', 'credential', 'NotAllowedError', 'AbortError'].includes(ended), what);
+          assert.equal(run.seen.prompts, ended === 'browser' ? 1 : 0, what);
+          assert.ok(!(run.seen.prompts && run.seen.phone), `asked twice: ${what}`);
+          outcomes.add(ended);
+        }
+      }
+    }
+  }
+  assert.equal(outcomes.size, 4, 'every outcome was reached');
+
+  // Whether a phone is paired is a question no person sees. Failing to learn
+  // it puts nothing on the screen.
+  const page = bridge({ active: false });
+  page.say('status', 'a');
+  page.ports[0].onDisconnect.fire();
+  assert.equal(page.toPage.at(-1).reply.result, 'native');
+  assert.equal(page.screen(), '');
+})();
+
+Promise.all([pageChecks, handoverChecks]).then(() => console.log('passkey extension: ok'));

@@ -315,10 +315,28 @@ For each call the local program decides between the phone and the browser:
   not been interacted with.
 
 A denial, a timeout or an unreachable phone reaches the page as the same
-`NotAllowedError` a dismissed browser prompt produces. A sign-in the phone has
-no passkey for is handed back to the browser, so a passkey kept elsewhere still
-works. If the local program stops while the phone is being asked, the call fails
-and the browser does not ask as well.
+`NotAllowedError` a dismissed browser prompt produces.
+
+**Nobody is asked twice for one call.** Once a request may have been passed on,
+the browser never shows its own prompt for it. Two things give a call back to
+the browser:
+
+- The local program says the call is not for the phone. It says so only before it
+  sends the relay anything.
+- Something failed that proves the request went nowhere: the extension is gone,
+  a connection could not be opened, a message was refused, or the browser
+  reports that it never started the local program.
+
+The script in the page passes a call on in two steps. It asks whether the
+extension is there, and sends the call only after the answer. If it stops
+waiting first, the call goes to the browser and no further into the extension.
+
+Everything else ends the call with `NotAllowedError`: a program, a service worker
+or an extension that stops without an answer, an answer that can't be read, a
+relay whose reply is lost, or no answer in three minutes. So does a sign-in the
+phone has no passkey for, because the phone had the request. The notice then
+says how to take the site off the list, which leaves its sign-ins to the browser
+and to passkeys kept elsewhere.
 
 Known limits of this slice:
 
@@ -347,6 +365,12 @@ Known limits of this slice:
 - The phone side remembers which requests it has seen in memory only. A phone
   app must store them, or a restart reopens a request for the rest of its two
   minutes.
+- A site's sign-ins go either to the phone or to the browser. While a site is on
+  the list, a passkey for it that is kept elsewhere can't be used through the
+  extension.
+- A local program that is installed but stops as soon as it starts fails every
+  call. The extension can't tell that from one that stopped after it had asked
+  the phone.
 - The public-suffix list is compiled in and ages with the release.
 - The browser host is installed for macOS and Linux. Windows uses the registry
   and is not automated. Only Chrome for Testing 153 has been exercised.
@@ -412,7 +436,7 @@ device.
 
 ## How it was checked
 
-The same author wrote the code and its tests, so four outside checks were added.
+The same author wrote the code and its tests, so these checks were added.
 
 - **An independent verifier.** webauthn-rs plays the site wherever a passkey is
   created or used: in the protocol tests, in the computer-side tests that run
@@ -429,6 +453,12 @@ The same author wrote the code and its tests, so four outside checks were added.
   `make check`; run it with `make passkey-e2e`. It last passed on November 26,
   2026. The extension changed on January 1, 2027 and has not been through a real
   browser since, only through `scripts/test_passkey_extension.cjs`.
+- **A hand-off cut off at every point.** `scripts/test_passkey_extension.cjs`
+  joins the extension's three scripts to a synthetic page, browser and local
+  program, interrupts a call after each message in six ways, and checks that the
+  phone and the browser are never both asked. `tests/interrupted_handoff.rs`
+  does the same for the local program, with a real relay and a wire that is cut
+  before, during and after the request. Neither uses a real browser or phone.
 - **Disabled checks must break a test.** `scripts/passkey_mutation_check.py`
   switches off each of 67 security checks in turn, across the three crates, in
   a temporary copy of the workspace, and runs the tests. 66 cause a test to

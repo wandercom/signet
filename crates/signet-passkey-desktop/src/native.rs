@@ -62,8 +62,10 @@ pub enum HostReply {
     /// The phone approved. `credential` is the standard
     /// `RegistrationResponseJSON` or `AuthenticationResponseJSON`.
     Credential { credential: serde_json::Value },
-    /// Not for the phone: the extension hands the call to the browser's own
-    /// passkey support, as if the extension were not installed.
+    /// Not for the phone, and nothing was sent to it: the extension hands the
+    /// call to the browser's own passkey support, as if the extension were not
+    /// installed. The extension does this on no weaker sign, so a program that
+    /// stops without an answer fails the call.
     Native { reason: String },
     /// The call fails. `name` is the DOMException name the page receives.
     /// `message` is for the person at the computer. The extension shows it to
