@@ -41,8 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `scripts/dependency_provenance_check.py`: advisory and malicious-package
   lookup for every locked package, plus source-match, checksum and release-age
   checks for added ones, or for all with `--all`. Hold hpke and psl at
-  releases that were at least 14 days old when they were added. Record the hand review of the 30 packages whose
-  published files do not match their repository byte for byte.
+  releases that were at least 14 days old when they were added. Record the hand
+  review of the 30 packages whose published files do not match their repository
+  byte for byte.
 - Add `signet-passkey-relay`, a store-and-forward mailbox for sealed passkey
   requests and responses. Requests are signed by device keys, senders are listed
   by the recipient, and nothing is kept on disk. Not deployed.
@@ -56,6 +57,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simulator.
 - Pairing tickets carry the relay's address, and the pairing reply authenticates
   it.
+- Fix faults found reviewing the remote passkey code, none of it released:
+  - Someone who saw a pairing ticket could make a device that showed the same
+    confirmation code as the owner's phone. The phone's reply is now sealed to
+    the computer and the code depends on a random value inside it. The relay
+    refuses a second reply to a ticket after the first is collected.
+  - An approval given after a request expired was still signed.
+  - The owner was not told when a computer asked for a weaker kind of key.
+  - Pairing a computer twice left the first pairing working after the second
+    was removed.
+  - Names supplied by a page could contain line breaks and marks that reorder
+    text on the approval screen.
+  - A page could ask the extension for the names of the computer and phone, read
+    relay addresses and storage errors, skip the rule that a person must have
+    interacted with it, and start any number of local programs.
+  - Calls that ask for no prompt reached the phone. Options too large for the
+    relay, and user handles of the wrong size, failed instead of going to the
+    browser.
+  - The relay had no limit on the memory all messages take together.
+  - A program killed while saving settings made calls fail for the next ten
+    seconds.
+  - A pairing ticket's secret appeared in debug output, and some copies of keys
+    were not cleared from memory.
 - Restore cryptographic test execution under the maintainer's production-secret
   prohibition. Gitleaks scans repository content; generated test keys remain
   permitted, and denial probes exercise the local execution gate.

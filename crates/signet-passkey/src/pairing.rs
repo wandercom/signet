@@ -6,6 +6,12 @@
 //! one-time secret, so whoever answers must have seen the ticket; the reply is
 //! authenticated with that secret and signed by the answering device's key.
 //!
+//! The reply is sealed to the issuing device and carries a fresh random value
+//! that the confirmation code is computed from. Both matter. A six-digit code
+//! takes about a million hashes to match, so someone who saw the ticket and
+//! could read the genuine reply would make a device that shows the same code.
+//! They cannot aim at a code they cannot compute.
+//!
 //! The ticket must travel over a channel the owner trusts: a screen they are
 //! looking at, or a session they already control. Anyone who sees a live ticket
 //! can pair in the owner's place until it is used or expires.
@@ -54,6 +60,9 @@ pub struct Pairing {
     /// The relay both devices agreed to use when they paired, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
+    /// The answering device's random value, base64url, which the confirmation
+    /// code is computed from.
+    pub confirm_nonce: String,
 }
 
 impl Pairing {
@@ -62,7 +71,9 @@ impl Pairing {
     /// A ticket proves that whoever answered saw it; it does not prove they
     /// were the owner's device. If someone else read the ticket and answered
     /// first, the two devices the owner is holding show different codes, and
-    /// the pairing should be revoked.
+    /// the pairing should be revoked. That device cannot choose its keys to
+    /// make the codes agree, because the code depends on a random value that
+    /// only the two genuine devices can read.
     pub fn confirmation_code(&self, own: &PublicIdentity) -> String {
         let (requester, authenticator) = match self.peer_role {
             Role::Requester => (&self.peer, own),
@@ -71,6 +82,7 @@ impl Pairing {
         let digest = Sha256::digest(transcript(&[
             b"signet.passkey.pairing.confirm.v1",
             self.id.as_bytes(),
+            self.confirm_nonce.as_bytes(),
             requester.signing.as_bytes(),
             requester.sealing.as_bytes(),
             authenticator.signing.as_bytes(),
@@ -82,7 +94,7 @@ impl Pairing {
 }
 
 /// The ticket one device shows and the other reads.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairingTicket {
     pub v: u8,
@@ -97,6 +109,20 @@ pub struct PairingTicket {
     /// trusted with content; see [`crate::relay`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
+}
+
+/// Leaves the secret out, so a ticket that reaches a log cannot be answered.
+impl std::fmt::Debug for PairingTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingTicket")
+            .field("pairing_id", &self.pairing_id)
+            .field("issuer", &self.issuer)
+            .field("issuer_name", &self.issuer_name)
+            .field("issuer_role", &self.issuer_role)
+            .field("expires_at", &self.expires_at)
+            .field("relay", &self.relay)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PairingTicket {
@@ -134,6 +160,18 @@ impl PairingTicket {
     }
 }
 
+/// The reply to a ticket as it travels: [`PairingAccept`] sealed to the device
+/// that issued the ticket.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedAccept {
+    v: u8,
+    /// HPKE encapsulated key, base64url.
+    enc: String,
+    /// HPKE ciphertext, base64url.
+    ct: String,
+}
+
 /// The reply to a ticket.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,6 +181,8 @@ struct PairingAccept {
     acceptor: PublicIdentity,
     acceptor_name: String,
     acceptor_role: Role,
+    /// Fresh random value for the confirmation code, base64url.
+    nonce: String,
     /// HMAC-SHA256 under the ticket secret, hex.
     mac: String,
     /// Acceptor's signature over the same transcript, base64url.
@@ -164,9 +204,18 @@ impl Drop for PairingOffer {
 }
 
 fn valid_name(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= MAX_NAME && !name.chars().any(char::is_control)
+    !name.trim().is_empty() && name.len() <= MAX_NAME && !name.chars().any(crate::is_unshowable)
 }
 
+fn reply_info(pairing_id: &str, issuer: &PublicIdentity) -> Vec<u8> {
+    transcript(&[
+        b"signet.passkey.pairing.hpke.v1",
+        pairing_id.as_bytes(),
+        issuer.fingerprint().as_bytes(),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
 fn accept_transcript(
     pairing_id: &str,
     issuer: &PublicIdentity,
@@ -174,6 +223,7 @@ fn accept_transcript(
     acceptor: &PublicIdentity,
     acceptor_role: Role,
     acceptor_name: &str,
+    nonce: &str,
     relay: Option<&str>,
 ) -> Vec<u8> {
     transcript(&[
@@ -186,6 +236,7 @@ fn accept_transcript(
         acceptor.sealing.as_bytes(),
         acceptor_role.as_str().as_bytes(),
         acceptor_name.as_bytes(),
+        nonce.as_bytes(),
         // Both devices must have read the same relay address from the ticket.
         relay.unwrap_or("").as_bytes(),
     ])
@@ -224,7 +275,7 @@ pub fn issue_ticket(
 }
 
 /// Read a ticket. Returns this device's record of the pairing and the reply to
-/// send back to the issuer. The reply contains no secret and may cross an
+/// send back to the issuer. The reply is sealed to the issuer and may cross an
 /// untrusted relay.
 pub fn accept_ticket(
     ticket: &str,
@@ -254,6 +305,7 @@ pub fn accept_ticket(
     if acceptor == ticket.issuer {
         return Err(PasskeyError::Pairing("a device cannot pair with itself"));
     }
+    let nonce = b64(&random_bytes::<32>());
     let message = accept_transcript(
         &ticket.pairing_id,
         &ticket.issuer,
@@ -261,6 +313,7 @@ pub fn accept_ticket(
         &acceptor,
         role,
         name,
+        &nonce,
         ticket.relay.as_deref(),
     );
     let accept = PairingAccept {
@@ -269,11 +322,23 @@ pub fn accept_ticket(
         acceptor,
         acceptor_name: name.to_owned(),
         acceptor_role: role,
+        nonce: nonce.clone(),
         mac: hex::encode(mac(&secret, &message)),
         sig: b64(&identity.sign(&message)?),
     };
     secret.zeroize();
-    let reply = serde_json::to_vec(&accept).map_err(|_| PasskeyError::Pairing("reply"))?;
+    let accept = serde_json::to_vec(&accept).map_err(|_| PasskeyError::Pairing("reply"))?;
+    let (enc, ct) = ticket.issuer.seal(
+        &reply_info(&ticket.pairing_id, &ticket.issuer),
+        b"",
+        &accept,
+    )?;
+    let reply = serde_json::to_vec(&SealedAccept {
+        v: PROTOCOL_VERSION,
+        enc: b64(&enc),
+        ct: b64(&ct),
+    })
+    .map_err(|_| PasskeyError::Pairing("reply"))?;
     Ok((
         Pairing {
             id: ticket.pairing_id,
@@ -283,6 +348,7 @@ pub fn accept_ticket(
             created_at: now,
             revoked: false,
             relay: ticket.relay,
+            confirm_nonce: nonce,
         },
         reply,
     ))
@@ -301,14 +367,31 @@ impl PairingOffer {
         Ok(self)
     }
 
-    /// Finish pairing with the other device's reply. Consumes the offer whether
-    /// or not the reply is accepted.
-    pub fn complete(self, reply: &[u8], now: i64) -> Result<Pairing, PasskeyError> {
+    /// Finish pairing with the other device's reply. `identity` is the one the
+    /// ticket was issued with. Consumes the offer whether or not the reply is
+    /// accepted.
+    pub fn complete(
+        self,
+        identity: &dyn IdentityKeys,
+        reply: &[u8],
+        now: i64,
+    ) -> Result<Pairing, PasskeyError> {
         if now >= self.ticket.expires_at {
             return Err(PasskeyError::Pairing("ticket expired"));
         }
-        let accept: PairingAccept =
+        let sealed: SealedAccept =
             serde_json::from_slice(reply).map_err(|_| PasskeyError::Pairing("reply"))?;
+        if sealed.v != PROTOCOL_VERSION {
+            return Err(PasskeyError::Unsupported("protocol version"));
+        }
+        let opened = identity.open(
+            &unb64(&sealed.enc)?,
+            &reply_info(&self.ticket.pairing_id, &self.ticket.issuer),
+            b"",
+            &unb64(&sealed.ct)?,
+        )?;
+        let accept: PairingAccept =
+            serde_json::from_slice(&opened).map_err(|_| PasskeyError::Pairing("reply"))?;
         if accept.v != PROTOCOL_VERSION {
             return Err(PasskeyError::Unsupported("protocol version"));
         }
@@ -321,6 +404,9 @@ impl PairingOffer {
         if !valid_name(&accept.acceptor_name) {
             return Err(PasskeyError::Pairing("device name"));
         }
+        if unb64(&accept.nonce)?.len() != 32 {
+            return Err(PasskeyError::Pairing("reply"));
+        }
         if accept.acceptor == self.ticket.issuer {
             return Err(PasskeyError::Pairing("a device cannot pair with itself"));
         }
@@ -331,6 +417,7 @@ impl PairingOffer {
             &accept.acceptor,
             accept.acceptor_role,
             &accept.acceptor_name,
+            &accept.nonce,
             self.ticket.relay.as_deref(),
         );
         let expected = mac(&self.secret, &message);
@@ -350,6 +437,7 @@ impl PairingOffer {
             created_at: now,
             revoked: false,
             relay: self.ticket.relay.clone(),
+            confirm_nonce: accept.nonce.clone(),
         })
     }
 }

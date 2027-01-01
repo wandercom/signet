@@ -54,12 +54,9 @@ pub struct HostRequest {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum HostReply {
-    Status {
-        paired: bool,
-        device: String,
-        phones: Vec<String>,
-        new_passkeys: bool,
-    },
+    /// Names neither the computer nor the phone: any page can cause this
+    /// question to be asked.
+    Status { paired: bool, new_passkeys: bool },
     /// The request is with the phone. Shown to the person at the computer.
     Pending { phone: String, expires_at: i64 },
     /// The phone approved. `credential` is the standard
@@ -69,6 +66,8 @@ pub enum HostReply {
     /// passkey support, as if the extension were not installed.
     Native { reason: String },
     /// The call fails. `name` is the DOMException name the page receives.
+    /// `message` is for the person at the computer. The extension shows it to
+    /// them and gives the page a fixed text.
     Error { name: String, message: String },
 }
 

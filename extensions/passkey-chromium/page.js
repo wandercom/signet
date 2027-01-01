@@ -51,7 +51,7 @@
       const post = message =>
         window.postMessage({ channel: CHANNEL, to: 'bridge', id, ...message }, window.location.origin);
       const timer = setTimeout(() => {
-        if (waiting.delete(id)) resolve({ result: 'native', reason: 'no answer from the extension' });
+        if (waiting.delete(id)) resolve({ result: 'native' });
       }, BRIDGE_MS);
       waiting.set(id, { settle: resolve, timer });
       if (signal) {
@@ -174,7 +174,7 @@
     const publicKey = options && options.publicKey;
     // Not a passkey call, or sign-in through the browser's autofill list.
     if (!publicKey || options.mediation === 'conditional') return fallback();
-    // A page nobody has interacted with does not get to reach the phone.
+    // Leave it to the browser at once. bridge.js is what enforces this.
     if (type === 'create' && !(navigator.userActivation && navigator.userActivation.hasBeenActive)) {
       return fallback();
     }
@@ -219,7 +219,7 @@
     PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = function () {
       status = status || ask('status', {}).catch(() => null);
       return status.then(reply =>
-        reply && reply.result === 'status' && reply.paired && reply.new_passkeys
+        reply && reply.result === 'status' && reply.available === true
           ? true
           : browser.platformAvailable.call(PublicKeyCredential)
       );

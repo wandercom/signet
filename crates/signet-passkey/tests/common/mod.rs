@@ -62,7 +62,7 @@ pub fn paired() -> World {
         NOW,
     )
     .unwrap();
-    let computer_record = offer.complete(&reply, NOW).unwrap();
+    let computer_record = offer.complete(&computer_identity, &reply, NOW).unwrap();
     let pairing_id = computer_record.id.clone();
 
     let mut phone = Authenticator::new(
@@ -118,7 +118,7 @@ impl World {
             .unwrap();
         let response = self
             .phone
-            .handle(&begun.envelope, NOW, &mut Tap::approve())
+            .handle(&begun.envelope, &|| NOW, &mut Tap::approve())
             .unwrap();
         match self.computer.finish(&response, NOW).unwrap() {
             signet_passkey::Completed::Attestation { credential_id, .. } => credential_id,

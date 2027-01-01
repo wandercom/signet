@@ -244,6 +244,14 @@ async fn calls_that_are_not_for_the_phone_stay_with_the_browser() {
             .call(&mut owner, request("create", ORIGIN, json!({})))
             .await
     ));
+    // A user handle the browser refuses. The phone would not answer it.
+    for handle in ["".to_owned(), "A".repeat(88)] {
+        let mut bad = create.clone();
+        bad["user"]["id"] = json!(handle);
+        assert!(is_native(
+            &world.call(&mut owner, request("create", ORIGIN, bad)).await
+        ));
+    }
     // A request with no origin from the browser.
     let mut no_origin = request("create", ORIGIN, create.clone());
     no_origin.origin = None;
@@ -298,8 +306,6 @@ async fn an_unpaired_computer_leaves_everything_to_the_browser() {
         reply,
         HostReply::Status {
             paired: false,
-            device: "Test computer".into(),
-            phones: vec![],
             new_passkeys: true,
         }
     );
@@ -319,6 +325,30 @@ async fn a_sign_in_the_phone_has_no_passkey_for_falls_back_to_the_browser() {
     let reply = world.call(&mut owner, request("get", ORIGIN, get)).await;
     assert!(is_native(&reply), "{reply:?}");
     assert!(owner.shown.is_empty(), "nothing to ask the owner about");
+}
+
+#[tokio::test]
+async fn a_sign_in_that_must_not_prompt_or_cannot_be_carried_stays_with_the_browser() {
+    let mut world = paired().await;
+    let mut owner = Scripted::always(true);
+    world
+        .store
+        .update(|state| state.sites.insert(SITE.to_owned()))
+        .unwrap();
+    // The page asked for an answer without a prompt.
+    let get = json!({ "challenge": "Y2hhbGxlbmdl", "rpId": SITE });
+    let mut silent = request("get", ORIGIN, get.clone());
+    silent.mediation = Some("silent".into());
+    let reply = world.call(&mut owner, silent).await;
+    assert!(is_native(&reply), "{reply:?}");
+    // Each id is allowed, and together they are more than the relay carries.
+    let mut large = get;
+    large["allowCredentials"] = (0..64)
+        .map(|n| json!({ "type": "public-key", "id": format!("{n:04}").repeat(75) }))
+        .collect();
+    let reply = world.call(&mut owner, request("get", ORIGIN, large)).await;
+    assert!(is_native(&reply), "{reply:?}");
+    assert_eq!(world.phone.requests_received(), 0);
 }
 
 #[tokio::test]
@@ -394,7 +424,9 @@ async fn an_unreachable_relay_is_an_error_not_a_hang() {
         system_now(),
     )
     .unwrap();
-    let pairing = offer.complete(&reply, system_now()).unwrap();
+    let pairing = offer
+        .complete(&store.identity().unwrap(), &reply, system_now())
+        .unwrap();
     store.update(|state| state.pairings.push(pairing)).unwrap();
 
     let (challenge, _) = site()
@@ -499,4 +531,17 @@ async fn pairing_the_same_phone_again_replaces_its_record_and_unpairing_removes_
     assert_eq!(removed, vec!["Test phone".to_owned()]);
     assert!(world.store.load().unwrap().active_pairing().is_none());
     assert!(pair::unpair(&world.store, "Test phone").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_status_any_page_can_ask_for_names_nobody() {
+    let world = paired().await;
+    let status: HostRequest =
+        serde_json::from_value(json!({ "v": 1, "id": "s", "type": "status" })).unwrap();
+    let mut nothing = |_: &HostReply| {};
+    let reply = flow::handle(&world.store, status, &system_now, &mut nothing).await;
+    assert_eq!(
+        reply.to_message("s"),
+        json!({ "v": 1, "id": "s", "result": "status", "paired": true, "new_passkeys": true })
+    );
 }

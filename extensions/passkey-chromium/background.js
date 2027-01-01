@@ -10,6 +10,11 @@
 const HOST = 'io.github.jmcentire.signet_passkey';
 const CHANNEL = 'signet-passkey';
 const KINDS = ['create', 'get', 'status'];
+// Each open call is a running copy of the local program. A page can open calls
+// as fast as it likes, so they are limited; the rest go to the browser.
+const MAX_CALLS = 16;
+const MAX_CALLS_PER_TAB = 4;
+const running = new Map(); // port -> tab id
 
 function browserName() {
   const brands = (navigator.userAgentData && navigator.userAgentData.brands) || [];
@@ -35,12 +40,14 @@ function topLevelOrigin(sender) {
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== CHANNEL) return;
   const origin = topLevelOrigin(port.sender);
+  const tab = port.sender && port.sender.tab ? port.sender.tab.id : undefined;
   let host = null;
   let finished = false;
 
   const finish = message => {
     if (finished) return;
     finished = true;
+    running.delete(port);
     try {
       port.postMessage(message);
     } catch {
@@ -54,6 +61,7 @@ chrome.runtime.onConnect.addListener(port => {
   // it to stop waiting.
   port.onDisconnect.addListener(() => {
     finished = true;
+    running.delete(port);
     if (host) host.disconnect();
   });
 
@@ -61,11 +69,14 @@ chrome.runtime.onConnect.addListener(port => {
     if (host || finished) return; // one request per connection
     if (!origin) return native('not a top-level page');
     if (!message || !KINDS.includes(message.type)) return native('unknown request');
+    const inTab = Array.from(running.values()).filter(id => id === tab).length;
+    if (running.size >= MAX_CALLS || inTab >= MAX_CALLS_PER_TAB) return native('too many calls at once');
     try {
       host = chrome.runtime.connectNative(HOST);
     } catch {
       return native('the Signet program is not installed');
     }
+    running.set(port, tab);
     host.onMessage.addListener(reply => {
       if (reply && reply.result === 'pending') {
         try {

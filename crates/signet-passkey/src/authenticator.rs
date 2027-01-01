@@ -12,8 +12,8 @@ use crate::webauthn::{
     FLAG_UP, FLAG_UV,
 };
 use crate::{
-    b64, random_bytes, rp, unb64, PasskeyError, AAGUID, CLOCK_SKEW_SECS, MAX_REQUEST_TTL_SECS,
-    PROTOCOL_VERSION,
+    b64, random_bytes, rp, shown, unb64, PasskeyError, AAGUID, CLOCK_SKEW_SECS,
+    MAX_REQUEST_TTL_SECS, PROTOCOL_VERSION,
 };
 use std::collections::HashMap;
 
@@ -57,7 +57,8 @@ pub enum OperationKind {
     CreatePasskey,
 }
 
-/// An account the owner can choose or is about to create.
+/// An account the owner can choose or is about to create. The names come from
+/// the site. Characters that could disguise them are already replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountView {
     pub user_name: String,
@@ -82,6 +83,9 @@ pub struct RequestView {
     /// For a sign-in, the accounts to choose from. For a new passkey, the one
     /// account it will belong to.
     pub accounts: Vec<AccountView>,
+    /// For a new passkey, how its key will be held. A computer can ask for a
+    /// weaker class than the phone's default, so the owner is shown which.
+    pub key_class: Option<KeyClass>,
     pub user_verification_required: bool,
     pub expires_at: i64,
 }
@@ -135,7 +139,9 @@ impl Authenticator {
         self.identity.as_ref()
     }
 
-    /// Record a completed pairing with a computer.
+    /// Record a completed pairing with a computer. An earlier pairing with the
+    /// same computer is replaced, so that revoking the one the owner sees
+    /// leaves no other one working.
     pub fn add_pairing(&mut self, pairing: Pairing) -> Result<(), PasskeyError> {
         if pairing.peer_role != Role::Requester {
             return Err(PasskeyError::Pairing("a phone pairs only with computers"));
@@ -143,6 +149,8 @@ impl Authenticator {
         if self.pairings.iter().any(|p| p.id == pairing.id) {
             return Err(PasskeyError::Pairing("pairing already recorded"));
         }
+        self.pairings
+            .retain(|p| p.revoked || p.peer != pairing.peer);
         self.pairings.push(pairing);
         Ok(())
     }
@@ -175,13 +183,18 @@ impl Authenticator {
     /// Returns the sealed response to send back. Returns an error, and sends
     /// nothing, when the request cannot be attributed to an active pairing, has
     /// expired or was seen before: a party that fails those checks learns
-    /// nothing from the phone.
+    /// nothing from the phone. It also returns an error, having signed and
+    /// stored nothing, when the request ran out while the owner was deciding.
+    ///
+    /// `clock` gives the current time, Unix seconds. It is read again after the
+    /// owner answers.
     pub fn handle(
         &mut self,
         envelope: &[u8],
-        now: i64,
+        clock: &dyn Fn() -> i64,
         approver: &mut dyn Approver,
     ) -> Result<Vec<u8>, PasskeyError> {
+        let now = clock();
         let envelope = Envelope::from_bytes(envelope)?;
         let pairing = self
             .pairings
@@ -224,13 +237,13 @@ impl Authenticator {
             return Err(PasskeyError::Replay);
         }
 
-        let decision = self.decide(&request, &pairing, now, approver)?;
+        let decision = self.decide(&request, &pairing, clock, approver)?;
         let response = SignResponse {
             v: PROTOCOL_VERSION,
             request_id: request.request_id.clone(),
             request_digest: payload_digest(&payload),
             decision,
-            decided_at: now,
+            decided_at: clock(),
         };
         let response =
             serde_json::to_vec(&response).map_err(|_| PasskeyError::Malformed("response"))?;
@@ -247,9 +260,15 @@ impl Authenticator {
         &mut self,
         request: &SignRequest,
         pairing: &Pairing,
-        now: i64,
+        clock: &dyn Fn() -> i64,
         approver: &mut dyn Approver,
     ) -> Result<Decision, PasskeyError> {
+        // The prompt can stay open for as long as the owner likes. An answer
+        // that comes after the request ran out signs nothing.
+        let mut ask = |view: &RequestView| match approver.decide(view) {
+            _ if request.expires_at <= clock() => Err(PasskeyError::Expired),
+            answer => Ok(answer),
+        };
         let refused = |reason| Ok(Decision::Refused { reason });
         let bound = match &request.origin {
             Some(origin) => rp::check_binding(origin, &request.rp_id),
@@ -259,14 +278,19 @@ impl Authenticator {
             return refused(Refusal::SiteBinding);
         }
         let uv_required = request.user_verification == UserVerification::Required;
-        let view = |operation, accounts| RequestView {
+        let view = |operation, accounts, key_class| RequestView {
             operation,
             rp_id: request.rp_id.clone(),
             origin: request.origin.clone(),
             requester_name: pairing.peer_name.clone(),
             requester_fingerprint: pairing.peer.fingerprint(),
-            context: request.context.clone(),
+            context: request.context.as_ref().map(|context| RequestContext {
+                app: context.app.as_deref().map(shown),
+                initiated_by: context.initiated_by,
+                note: context.note.as_deref().map(shown),
+            }),
             accounts,
+            key_class,
             user_verification_required: uv_required,
             expires_at: request.expires_at,
         };
@@ -303,12 +327,12 @@ impl Authenticator {
                 let accounts = candidates
                     .iter()
                     .map(|c| AccountView {
-                        user_name: c.user_name.clone(),
-                        user_display_name: c.user_display_name.clone(),
+                        user_name: shown(&c.user_name),
+                        user_display_name: shown(&c.user_display_name),
                     })
                     .collect();
                 let (account, user_verified) =
-                    match approver.decide(&view(OperationKind::SignIn, accounts)) {
+                    match ask(&view(OperationKind::SignIn, accounts, None))? {
                         Approval::Deny => return Ok(Decision::Denied),
                         Approval::Approve {
                             account,
@@ -359,18 +383,18 @@ impl Authenticator {
                     return refused(Refusal::CredentialExcluded);
                 }
                 let accounts = vec![AccountView {
-                    user_name: user_name.clone(),
-                    user_display_name: user_display_name.clone(),
+                    user_name: shown(user_name),
+                    user_display_name: shown(user_display_name),
                 }];
+                let class = key_class.unwrap_or(self.default_class);
                 let user_verified =
-                    match approver.decide(&view(OperationKind::CreatePasskey, accounts)) {
+                    match ask(&view(OperationKind::CreatePasskey, accounts, Some(class)))? {
                         Approval::Deny => return Ok(Decision::Denied),
                         Approval::Approve { user_verified, .. } => user_verified,
                     };
                 if uv_required && !user_verified {
                     return refused(Refusal::UserVerificationRequired);
                 }
-                let class = key_class.unwrap_or(self.default_class);
                 let key = self.keys.generate(class)?;
                 let credential_id = random_bytes::<32>();
                 let credential = StoredCredential {
@@ -383,7 +407,7 @@ impl Authenticator {
                     public_key: b64(&key.public_sec1),
                     class,
                     backed_up: false,
-                    created_at: now,
+                    created_at: clock(),
                 };
                 let mut flags = FLAG_UP | credential.flags();
                 if user_verified {

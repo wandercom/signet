@@ -152,7 +152,7 @@ impl Phone {
             };
             // A request that is not from a paired computer, is stale or was
             // seen before gets no reply at all.
-            let Ok(response) = self.authenticator.handle(&request, clock(), approver) else {
+            let Ok(response) = self.authenticator.handle(&request, clock, approver) else {
                 continue;
             };
             let Some(computer) = Envelope::from_bytes(&request).ok().and_then(|envelope| {

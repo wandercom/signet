@@ -20,7 +20,7 @@
 use crate::native::{HostReply, HostRequest, RequestKind, HOST_PROTOCOL};
 use crate::options::{parse_create, parse_get};
 use crate::{DesktopError, RelayClient, Store};
-use signet_passkey::relay::{decode, reply_slot, PollRequest};
+use signet_passkey::relay::{decode, reply_slot, PollRequest, MAX_ENVELOPE_BYTES};
 use signet_passkey::{
     Begun, Completed, Initiator, PasskeyError, Refusal, RequestContext, Requester, CLOCK_SKEW_SECS,
     REQUEST_TTL_SECS,
@@ -111,8 +111,6 @@ pub async fn handle(
         Err(DesktopError::NotInitialized) if request.kind == RequestKind::Status => {
             return HostReply::Status {
                 paired: false,
-                device: String::new(),
-                phones: Vec::new(),
                 new_passkeys: false,
             }
         }
@@ -121,13 +119,6 @@ pub async fn handle(
     if request.kind == RequestKind::Status {
         return HostReply::Status {
             paired: state.active_pairing().is_some(),
-            device: state.device_name.clone(),
-            phones: state
-                .pairings
-                .iter()
-                .filter(|pairing| !pairing.revoked)
-                .map(|pairing| pairing.peer_name.clone())
-                .collect(),
             new_passkeys: state.new_passkeys,
         };
     }
@@ -135,6 +126,10 @@ pub async fn handle(
     // Routing. Every early return here leaves the call with the browser.
     if request.mediation.as_deref() == Some("conditional") {
         return HostReply::native("autofill sign-in stays with the browser");
+    }
+    // A page that asks for no prompt must not cause one on the phone.
+    if request.mediation.as_deref() == Some("silent") {
+        return HostReply::native("the page asked for no prompt");
     }
     let (Some(origin), Some(options)) = (request.origin.as_deref(), request.options.as_ref())
     else {
@@ -235,6 +230,10 @@ pub async fn handle(
         }
         Err(error) => return HostReply::error(NOT_ALLOWED, &error.to_string()),
     };
+
+    if envelope.len() > MAX_ENVELOPE_BYTES {
+        return HostReply::native("the options are too large to send");
+    }
 
     let slot = reply_slot(&envelope);
     let phone = pairing.peer.fingerprint();

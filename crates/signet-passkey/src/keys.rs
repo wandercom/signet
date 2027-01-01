@@ -89,7 +89,8 @@ fn random_signing_key() -> SigningKey {
     loop {
         // A uniformly random 32-byte string is a valid scalar with overwhelming
         // probability; retry on the rest.
-        if let Ok(key) = SigningKey::from_slice(&random_bytes::<32>()) {
+        let bytes = zeroize::Zeroizing::new(random_bytes::<32>());
+        if let Ok(key) = SigningKey::from_slice(bytes.as_slice()) {
             return key;
         }
     }

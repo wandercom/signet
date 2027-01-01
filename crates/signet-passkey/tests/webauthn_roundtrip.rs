@@ -112,7 +112,10 @@ fn a_site_accepts_a_passkey_created_and_used_through_the_phone() {
             NOW,
         )
         .unwrap();
-    let response = world.phone.handle(&begun.envelope, NOW, &mut tap).unwrap();
+    let response = world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
     let completed = world.computer.finish(&response, NOW + 5).unwrap();
 
     // The owner was shown the site, the machine and who started it.
@@ -150,7 +153,7 @@ fn a_site_accepts_a_passkey_created_and_used_through_the_phone() {
         .unwrap();
     let response = world
         .phone
-        .handle(&begun.envelope, NOW + 61, &mut tap)
+        .handle(&begun.envelope, &|| NOW + 61, &mut tap)
         .unwrap();
     let completed = world.computer.finish(&response, NOW + 62).unwrap();
     assert_eq!(tap.seen[1].operation, OperationKind::SignIn);
@@ -193,7 +196,10 @@ fn the_operating_system_path_carries_only_a_hash() {
             NOW,
         )
         .unwrap();
-    let response = world.phone.handle(&begun.envelope, NOW, &mut tap).unwrap();
+    let response = world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
     assert_eq!(tap.seen[0].origin, None);
     let Completed::Attestation {
         credential_id,
@@ -235,7 +241,10 @@ fn the_operating_system_path_carries_only_a_hash() {
             NOW,
         )
         .unwrap();
-    let response = world.phone.handle(&begun.envelope, NOW, &mut tap).unwrap();
+    let response = world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
     let Completed::Assertion {
         credential_id,
         authenticator_data,
@@ -277,7 +286,7 @@ fn the_site_is_told_the_truth_about_how_the_key_is_held() {
             .unwrap();
         let response = world
             .phone
-            .handle(&begun.envelope, NOW, &mut Tap::approve())
+            .handle(&begun.envelope, &|| NOW, &mut Tap::approve())
             .unwrap();
         let completed = world.computer.finish(&response, NOW).unwrap();
         let Completed::Attestation {
@@ -322,7 +331,7 @@ fn the_site_rejects_a_signature_the_owner_did_not_verify() {
     });
     let response = world
         .phone
-        .handle(&begun.envelope, NOW, &mut unverified)
+        .handle(&begun.envelope, &|| NOW, &mut unverified)
         .unwrap();
     let completed = world.computer.finish(&response, NOW).unwrap();
     let credential: RegisterPublicKeyCredential =
@@ -352,7 +361,10 @@ fn the_site_rejects_an_assertion_changed_after_signing() {
             NOW,
         )
         .unwrap();
-    let response = world.phone.handle(&begun.envelope, NOW, &mut tap).unwrap();
+    let response = world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
     let completed = world.computer.finish(&response, NOW).unwrap();
     let credential: RegisterPublicKeyCredential =
         serde_json::from_value(completed.to_json().unwrap()).unwrap();
@@ -374,7 +386,7 @@ fn the_site_rejects_an_assertion_changed_after_signing() {
                 NOW,
             )
             .unwrap();
-        let response = world.phone.handle(&begun.envelope, NOW, tap).unwrap();
+        let response = world.phone.handle(&begun.envelope, &|| NOW, tap).unwrap();
         let json = world
             .computer
             .finish(&response, NOW)

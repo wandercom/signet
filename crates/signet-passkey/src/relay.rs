@@ -24,6 +24,9 @@ use sha2::{Digest, Sha256};
 pub const AUTH_WINDOW_SECS: i64 = 60;
 /// Longest a relay keeps a message when the sender does not say.
 pub const DEFAULT_MESSAGE_TTL_SECS: i64 = 150;
+/// Largest envelope a relay carries. A sender checks this first, because a
+/// message that is too large will never arrive.
+pub const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 /// The authorization scheme name in the `Authorization` header.
 pub const AUTH_SCHEME: &str = "Signet-Relay";
 

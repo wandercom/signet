@@ -352,6 +352,36 @@ async fn messages_expire_and_sizes_and_counts_are_bounded() {
 }
 
 #[tokio::test]
+async fn the_relay_holds_a_bounded_amount_for_everyone_together() {
+    let h = harness_with(|config| config.max_total_bytes = 10);
+    let computer = SoftwareIdentity::generate();
+    let phones = [SoftwareIdentity::generate(), SoftwareIdentity::generate()];
+    for phone in &phones {
+        h.poll(phone, &[&computer]).await;
+    }
+    // Separate mailboxes, each well inside its own limits.
+    assert_eq!(
+        h.deposit(&computer, &phones[0], None, &[0u8; 6])
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+    let full = h.deposit(&computer, &phones[1], None, &[0u8; 6]).await;
+    assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(full.error(), "relay_full");
+
+    // Messages that expire make room again.
+    h.advance(signet_passkey::relay::DEFAULT_MESSAGE_TTL_SECS + 1);
+    h.relay.sweep();
+    assert_eq!(
+        h.deposit(&computer, &phones[1], None, &[0u8; 6])
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+}
+
+#[tokio::test]
 async fn a_sender_taken_off_the_list_loses_its_queued_messages() {
     let h = harness();
     let (phone, computer) = (SoftwareIdentity::generate(), SoftwareIdentity::generate());
@@ -420,8 +450,12 @@ async fn a_pairing_reply_is_left_once_and_collected_once() {
     assert_eq!(collected.status, StatusCode::OK);
     assert_eq!(collected.body, b"reply");
     assert_eq!(get().await.status, StatusCode::NO_CONTENT);
+    // Nor once the first reply has been collected: someone who saw the ticket
+    // cannot take the genuine reply and leave their own.
+    assert_eq!(put(b"swapped").await.status, StatusCode::CONFLICT);
 
     // An uncollected reply expires.
+    h.advance(601);
     assert_eq!(put(b"late").await.status, StatusCode::CREATED);
     h.advance(601);
     assert_eq!(get().await.status, StatusCode::NO_CONTENT);

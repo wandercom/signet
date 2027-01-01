@@ -134,5 +134,6 @@ pub struct SignResponse {
     /// Digest of the exact signed request this answers.
     pub request_digest: String,
     pub decision: Decision,
+    /// When the owner answered, or the phone refused.
     pub decided_at: i64,
 }

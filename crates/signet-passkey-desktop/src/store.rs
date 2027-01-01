@@ -6,13 +6,13 @@
 //! in it is secret.
 //!
 //! Several processes may run at once, one per passkey call in the browser, so
-//! every change to `state.json` is made under a lock file and written by
+//! every change to `state.json` is made under a file lock and written by
 //! rename.
 use crate::DesktopError;
 use signet_passkey::{IdentityKeys, Pairing, PublicIdentity, SoftwareIdentity};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const KEY_FILE: &str = "machine-key.json";
 const STATE_FILE: &str = "state.json";
@@ -63,11 +63,9 @@ pub struct Store {
     dir: PathBuf,
 }
 
-struct Lock(PathBuf);
-
-impl Drop for Lock {
+impl Drop for KeyFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        zeroize::Zeroize::zeroize(&mut self.secret);
     }
 }
 
@@ -176,13 +174,12 @@ impl Store {
             }
             Err(error) => return Err(DesktopError::storage("read machine key", error)),
         };
-        let mut key: KeyFile = serde_json::from_slice(&bytes)
+        let key: KeyFile = serde_json::from_slice(&bytes)
             .map_err(|_| DesktopError::Storage("machine key file is damaged".into()))?;
         let secret = zeroize::Zeroizing::new(
             signet_passkey::relay::decode(&key.secret)
                 .map_err(|_| DesktopError::Storage("machine key file is damaged".into()))?,
         );
-        zeroize::Zeroize::zeroize(&mut key.secret);
         if key.v != STATE_VERSION {
             return Err(DesktopError::Storage(
                 "machine key file is from another version".into(),
@@ -224,28 +221,21 @@ impl Store {
         })
     }
 
-    fn lock(&self) -> Result<Lock, DesktopError> {
-        let path = self.dir.join(LOCK_FILE);
+    /// Hold the lock until the returned file is dropped. The operating system
+    /// releases it if this process dies, which happens in ordinary use: the
+    /// browser kills the program when a page closes.
+    fn lock(&self) -> Result<std::fs::File, DesktopError> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join(LOCK_FILE))
+            .map_err(|e| DesktopError::storage("lock settings", e))?;
         let started = Instant::now();
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Lock(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // A holder that died leaves the file behind. Changes take
-                    // milliseconds, so a lock this old has no owner.
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                        .is_some_and(|age| age > Duration::from_secs(10));
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
                     if started.elapsed() > Duration::from_secs(5) {
                         return Err(DesktopError::Storage(
                             "settings are locked by another process".into(),
@@ -253,7 +243,9 @@ impl Store {
                     }
                     std::thread::sleep(Duration::from_millis(15));
                 }
-                Err(error) => return Err(DesktopError::storage("lock settings", error)),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(DesktopError::storage("lock settings", error))
+                }
             }
         }
     }
@@ -261,6 +253,8 @@ impl Store {
     /// Change the settings. The closure sees the latest saved state, and what
     /// it returns is passed back after the change is saved.
     pub fn update<T>(&self, change: impl FnOnce(&mut State) -> T) -> Result<T, DesktopError> {
+        // Before the lock, so that a computer that is not set up says so.
+        self.load()?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
         let result = change(&mut state);
@@ -316,6 +310,28 @@ mod tests {
         assert!(store.init("", "http://127.0.0.1:8787").is_err());
         assert!(store.init("Laptop", "http://relay.example").is_err());
         assert!(!store.dir().exists());
+    }
+
+    #[test]
+    fn a_lock_left_by_a_killed_process_does_not_block_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("signet"));
+        store.init("Work laptop", "http://127.0.0.1:8787").unwrap();
+        std::fs::write(store.dir().join(LOCK_FILE), b"").unwrap();
+        store.update(|state| state.new_passkeys = false).unwrap();
+
+        // A process that is alive and holds it does.
+        let held = store.lock().unwrap();
+        let (sent, done) = std::sync::mpsc::channel();
+        let other = store.clone();
+        let thread = std::thread::spawn(move || {
+            other.update(|state| state.new_passkeys = true).unwrap();
+            sent.send(()).unwrap();
+        });
+        assert!(done.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(held);
+        thread.join().unwrap();
+        assert!(store.load().unwrap().new_passkeys);
     }
 
     #[test]

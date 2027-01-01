@@ -7,18 +7,21 @@ the `signet-passkey` program paired with a phone.
 
 Status: a tested reference, loaded unpacked. It is not packaged, signed or
 published. The phone app it is meant to talk to does not exist yet; tests use a
-simulator.
+simulator. **Do not use it to create a passkey for a real account:** the
+simulator loses its keys when it exits, and the authenticator identifier sites
+would record is provisional.
 
 ## Parts
 
 | File | Where it runs | What it does |
 |---|---|---|
 | `page.js` | The page's own world, top-level document | Stands in front of `navigator.credentials.create` and `.get`. Returns the phone's result as a standard credential object, or calls the browser's implementation with the page's original arguments. |
-| `bridge.js` | The extension's isolated world | Carries each call to the service worker and shows a notice while the phone is being asked. |
-| `background.js` | Service worker | Attaches the page's origin as the browser reports it and starts the local program over native messaging. |
+| `bridge.js` | The extension's isolated world | Refuses to create a passkey for a page nobody has interacted with. Carries each call to the service worker, shows a notice while the phone is being asked and when a call fails, and returns to the page only what it may have. |
+| `background.js` | Service worker | Attaches the page's origin as the browser reports it, limits how many calls run at once, and starts the local program over native messaging. |
 
 The script in the page shares a world with the page, so nothing it says is
-trusted. The origin a request is made for comes from the browser, in the service
+trusted. Why a call failed, and the phone's name, are shown to the person and
+never given to the page. The origin a request is made for comes from the browser, in the service
 worker.
 
 ## Permissions
@@ -34,3 +37,5 @@ requests of its own.
 2. Run `signet-passkey browser install --extension-id <id>`.
 
 `make passkey-e2e` does this in a throwaway profile and checks the whole chain.
+`node scripts/test_passkey_extension.cjs` checks the scripts' rules without a
+browser, and runs in CI.

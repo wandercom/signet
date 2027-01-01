@@ -4,9 +4,9 @@ use common::{create_options, get_options, paired, Tap, NOW, ORIGIN};
 use signet_passkey::message::Operation;
 use signet_passkey::seal::{seal_signed, MessageKind};
 use signet_passkey::{
-    accept_ticket, issue_ticket, Approval, Completed, Decision, IdentityKeys, PasskeyError,
-    PublicIdentity, Refusal, Role, SignRequest, SignResponse, SoftwareIdentity, UserVerification,
-    MAX_REQUEST_TTL_SECS, PAIRING_TTL_SECS, PROTOCOL_VERSION, REQUEST_TTL_SECS,
+    accept_ticket, issue_ticket, Approval, Completed, Decision, IdentityKeys, PairingTicket,
+    PasskeyError, PublicIdentity, Refusal, Role, SignRequest, SignResponse, SoftwareIdentity,
+    UserVerification, MAX_REQUEST_TTL_SECS, PAIRING_TTL_SECS, PROTOCOL_VERSION, REQUEST_TTL_SECS,
 };
 
 fn request(pairing_id: &str, id: &str, rp_id: &str, origin: Option<&str>) -> SignRequest {
@@ -54,7 +54,10 @@ fn a_stranger_s_computer_gets_no_answer() {
     let mut tap = Tap::approve();
     // The envelope names a real pairing, but the stranger's key is not the
     // paired machine's key.
-    let error = world.phone.handle(&envelope, NOW, &mut tap).unwrap_err();
+    let error = world
+        .phone
+        .handle(&envelope, &|| NOW, &mut tap)
+        .unwrap_err();
     assert!(matches!(
         error,
         PasskeyError::SealFailure | PasskeyError::BadSignature
@@ -74,7 +77,7 @@ fn an_unknown_pairing_gets_no_answer() {
     );
     let mut tap = Tap::approve();
     assert_eq!(
-        world.phone.handle(&envelope, NOW, &mut tap),
+        world.phone.handle(&envelope, &|| NOW, &mut tap),
         Err(PasskeyError::UnknownPairing)
     );
     assert!(tap.seen.is_empty());
@@ -107,7 +110,7 @@ fn the_relay_cannot_alter_a_request() {
     assert_eq!(
         world
             .phone
-            .handle(&serde_json::to_vec(&envelope).unwrap(), NOW, &mut tap),
+            .handle(&serde_json::to_vec(&envelope).unwrap(), &|| NOW, &mut tap),
         Err(PasskeyError::SealFailure)
     );
     assert!(tap.seen.is_empty());
@@ -122,9 +125,12 @@ fn the_relay_cannot_replay_a_request() {
         .begin_get(&world.pairing_id, ORIGIN, &get_options(), None, NOW)
         .unwrap();
     let mut tap = Tap::approve();
-    world.phone.handle(&begun.envelope, NOW, &mut tap).unwrap();
+    world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
     assert_eq!(
-        world.phone.handle(&begun.envelope, NOW + 1, &mut tap),
+        world.phone.handle(&begun.envelope, &|| NOW + 1, &mut tap),
         Err(PasskeyError::Replay)
     );
     assert_eq!(tap.seen.len(), 1, "the owner is asked once");
@@ -145,7 +151,7 @@ fn a_late_or_long_lived_request_is_dropped() {
     assert_eq!(
         world
             .phone
-            .handle(&begun.envelope, NOW + REQUEST_TTL_SECS, &mut tap),
+            .handle(&begun.envelope, &|| NOW + REQUEST_TTL_SECS, &mut tap),
         Err(PasskeyError::Expired)
     );
 
@@ -155,7 +161,7 @@ fn a_late_or_long_lived_request_is_dropped() {
     assert_eq!(
         world.phone.handle(
             &sealed(world.computer.identity(), &phone, &long),
-            NOW,
+            &|| NOW,
             &mut tap
         ),
         Err(PasskeyError::Expired)
@@ -168,7 +174,7 @@ fn a_late_or_long_lived_request_is_dropped() {
     assert_eq!(
         world.phone.handle(
             &sealed(world.computer.identity(), &phone, &future),
-            NOW,
+            &|| NOW,
             &mut tap
         ),
         Err(PasskeyError::Expired)
@@ -208,7 +214,7 @@ fn a_phishing_page_cannot_ask_for_another_site_s_passkey() {
         ),
     );
     let mut tap = Tap::approve();
-    let response = world.phone.handle(&envelope, NOW, &mut tap).unwrap();
+    let response = world.phone.handle(&envelope, &|| NOW, &mut tap).unwrap();
     assert!(tap.seen.is_empty());
     assert_eq!(
         open_response(&world, &response).decision,
@@ -233,7 +239,7 @@ fn a_passkey_never_signs_for_a_site_it_was_not_created_for() {
         .phone
         .handle(
             &sealed(world.computer.identity(), &phone, &other_site),
-            NOW,
+            &|| NOW,
             &mut tap,
         )
         .unwrap();
@@ -308,7 +314,7 @@ fn claiming_the_paired_machine_s_identity_is_not_enough() {
     );
     let mut tap = Tap::approve();
     assert_eq!(
-        world.phone.handle(&envelope, NOW, &mut tap),
+        world.phone.handle(&envelope, &|| NOW, &mut tap),
         Err(PasskeyError::BadSignature)
     );
     assert!(tap.seen.is_empty());
@@ -331,7 +337,7 @@ fn claiming_the_phone_s_identity_is_not_enough() {
     // forgery is wrong in exactly one respect: who signed it.
     let genuine = world
         .phone
-        .handle(&begun.envelope, NOW, &mut Tap::deny())
+        .handle(&begun.envelope, &|| NOW, &mut Tap::deny())
         .unwrap();
     let mut forged = open_response(&world, &genuine);
     forged.decision = Decision::Approved {
@@ -378,7 +384,7 @@ fn an_answer_to_a_different_question_is_rejected() {
         .phone
         .handle(
             &sealed(world.computer.identity(), &phone, &other),
-            NOW,
+            &|| NOW,
             &mut Tap::approve(),
         )
         .unwrap();
@@ -404,7 +410,7 @@ fn a_denial_carries_no_signature() {
         .unwrap();
     let response = world
         .phone
-        .handle(&begun.envelope, NOW, &mut Tap::deny())
+        .handle(&begun.envelope, &|| NOW, &mut Tap::deny())
         .unwrap();
     assert_eq!(open_response(&world, &response).decision, Decision::Denied);
     assert_eq!(
@@ -427,7 +433,7 @@ fn approval_without_verification_does_not_satisfy_a_site_that_requires_it() {
     });
     let response = world
         .phone
-        .handle(&begun.envelope, NOW, &mut unverified)
+        .handle(&begun.envelope, &|| NOW, &mut unverified)
         .unwrap();
     assert_eq!(
         world.computer.finish(&response, NOW).unwrap(),
@@ -454,7 +460,7 @@ fn approval_without_verification_does_not_create_a_passkey_for_a_site_that_requi
     });
     let response = world
         .phone
-        .handle(&begun.envelope, NOW, &mut unverified)
+        .handle(&begun.envelope, &|| NOW, &mut unverified)
         .unwrap();
     assert_eq!(
         world.computer.finish(&response, NOW).unwrap(),
@@ -503,7 +509,7 @@ fn the_relay_cannot_substitute_its_own_passkey() {
     assert_eq!(world.computer.pending_count(), 1);
     let response = world
         .phone
-        .handle(&begun.envelope, NOW, &mut Tap::approve())
+        .handle(&begun.envelope, &|| NOW, &mut Tap::approve())
         .unwrap();
     assert!(matches!(
         world.computer.finish(&response, NOW).unwrap(),
@@ -524,7 +530,10 @@ fn a_response_is_accepted_once_and_only_for_its_own_request() {
         .begin_get(&world.pairing_id, ORIGIN, &get_options(), None, NOW)
         .unwrap();
     let mut tap = Tap::approve();
-    let answer = world.phone.handle(&first.envelope, NOW, &mut tap).unwrap();
+    let answer = world
+        .phone
+        .handle(&first.envelope, &|| NOW, &mut tap)
+        .unwrap();
     assert!(matches!(
         world.computer.finish(&answer, NOW).unwrap(),
         Completed::Assertion { .. }
@@ -536,7 +545,10 @@ fn a_response_is_accepted_once_and_only_for_its_own_request() {
         Err(PasskeyError::NoPendingRequest)
     );
     assert_eq!(world.computer.pending_count(), 1);
-    let answer = world.phone.handle(&second.envelope, NOW, &mut tap).unwrap();
+    let answer = world
+        .phone
+        .handle(&second.envelope, &|| NOW, &mut tap)
+        .unwrap();
     assert!(world.computer.finish(&answer, NOW).is_ok());
 }
 
@@ -550,7 +562,7 @@ fn an_answer_that_arrives_too_late_is_discarded() {
         .unwrap();
     let response = world
         .phone
-        .handle(&begun.envelope, NOW, &mut Tap::approve())
+        .handle(&begun.envelope, &|| NOW, &mut Tap::approve())
         .unwrap();
     assert_eq!(
         world
@@ -572,7 +584,7 @@ fn a_revoked_machine_gets_no_answer() {
     assert!(world.phone.revoke_pairing(&world.pairing_id));
     let mut tap = Tap::approve();
     assert_eq!(
-        world.phone.handle(&begun.envelope, NOW, &mut tap),
+        world.phone.handle(&begun.envelope, &|| NOW, &mut tap),
         Err(PasskeyError::UnknownPairing)
     );
     assert!(tap.seen.is_empty());
@@ -598,9 +610,12 @@ fn a_message_of_the_wrong_kind_is_rejected() {
         .begin_get(&world.pairing_id, ORIGIN, &get_options(), None, NOW)
         .unwrap();
     let mut tap = Tap::approve();
-    let response = world.phone.handle(&begun.envelope, NOW, &mut tap).unwrap();
+    let response = world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
     // A response fed to the phone, and a request fed to the computer.
-    assert!(world.phone.handle(&response, NOW, &mut tap).is_err());
+    assert!(world.phone.handle(&response, &|| NOW, &mut tap).is_err());
     assert!(world.computer.finish(&begun.envelope, NOW).is_err());
     assert_eq!(tap.seen.len(), 1);
 }
@@ -619,7 +634,10 @@ fn the_owner_chooses_between_accounts_and_sees_the_newest_passkey_for_each() {
         account: 1,
         user_verified: true,
     });
-    let response = world.phone.handle(&begun.envelope, NOW, &mut tap).unwrap();
+    let response = world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
     let names: Vec<_> = tap.seen[0]
         .accounts
         .iter()
@@ -641,7 +659,7 @@ fn the_owner_chooses_between_accounts_and_sees_the_newest_passkey_for_each() {
         .unwrap();
     let response = world
         .phone
-        .handle(&begun.envelope, NOW, &mut Tap::approve())
+        .handle(&begun.envelope, &|| NOW, &mut Tap::approve())
         .unwrap();
     let Completed::Assertion { credential_id, .. } = world.computer.finish(&response, NOW).unwrap()
     else {
@@ -662,7 +680,10 @@ fn a_site_s_exclusion_list_and_algorithms_are_honored() {
         .computer
         .begin_create(&world.pairing_id, ORIGIN, &options, None, NOW)
         .unwrap();
-    let response = world.phone.handle(&begun.envelope, NOW, &mut tap).unwrap();
+    let response = world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
     assert_eq!(
         world.computer.finish(&response, NOW).unwrap(),
         Completed::Refused(Refusal::CredentialExcluded)
@@ -674,7 +695,10 @@ fn a_site_s_exclusion_list_and_algorithms_are_honored() {
         .computer
         .begin_create(&world.pairing_id, ORIGIN, &options, None, NOW)
         .unwrap();
-    let response = world.phone.handle(&begun.envelope, NOW, &mut tap).unwrap();
+    let response = world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
     assert_eq!(
         world.computer.finish(&response, NOW).unwrap(),
         Completed::Refused(Refusal::UnsupportedAlgorithm)
@@ -692,7 +716,7 @@ fn phone_signed(
 ) -> Vec<u8> {
     let genuine = world
         .phone
-        .handle(&begun.envelope, NOW, &mut Tap::deny())
+        .handle(&begun.envelope, &|| NOW, &mut Tap::deny())
         .unwrap();
     let mut response = open_response(world, &genuine);
     response.decision = Decision::Approved { outcome };
@@ -783,6 +807,60 @@ fn the_computer_checks_the_answer_against_what_it_asked() {
     ));
 }
 
+/// What a pairing reply is sealed under. Written out here so the tests do not
+/// borrow the code they check.
+fn reply_info(ticket: &PairingTicket) -> Vec<u8> {
+    let fingerprint = ticket.issuer.fingerprint();
+    let parts: [&[u8]; 3] = [
+        b"signet.passkey.pairing.hpke.v1",
+        ticket.pairing_id.as_bytes(),
+        fingerprint.as_bytes(),
+    ];
+    let mut info = Vec::new();
+    for part in parts {
+        info.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        info.extend_from_slice(part);
+    }
+    info
+}
+
+/// Read a pairing reply as the computer that issued the ticket.
+fn open_reply(
+    computer: &SoftwareIdentity,
+    offer: &signet_passkey::PairingOffer,
+    reply: &[u8],
+) -> serde_json::Value {
+    let sealed: serde_json::Value = serde_json::from_slice(reply).unwrap();
+    let field = |name: &str| signet_passkey::relay::decode(sealed[name].as_str().unwrap()).unwrap();
+    let opened = computer
+        .open(
+            &field("enc"),
+            &reply_info(offer.ticket()),
+            b"",
+            &field("ct"),
+        )
+        .unwrap();
+    serde_json::from_slice(&opened).unwrap()
+}
+
+/// Seal a pairing reply, as anyone who saw the ticket can.
+fn seal_reply(ticket: &PairingTicket, reply: &serde_json::Value) -> Vec<u8> {
+    let (enc, ct) = ticket
+        .issuer
+        .seal(
+            &reply_info(ticket),
+            b"",
+            &serde_json::to_vec(reply).unwrap(),
+        )
+        .unwrap();
+    serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "enc": signet_passkey::relay::encode(&enc),
+        "ct": signet_passkey::relay::encode(&ct),
+    }))
+    .unwrap()
+}
+
 #[test]
 fn pairing_needs_the_ticket() {
     let computer = SoftwareIdentity::generate();
@@ -804,7 +882,7 @@ fn pairing_needs_the_ticket() {
     )
     .unwrap();
     assert!(matches!(
-        offer.complete(&reply, NOW),
+        offer.complete(&computer, &reply, NOW),
         Err(PasskeyError::Pairing(_))
     ));
 
@@ -812,10 +890,11 @@ fn pairing_needs_the_ticket() {
     let offer = issue_ticket(&computer, "Mac Studio", Role::Requester, NOW).unwrap();
     let (_, reply) =
         accept_ticket(&ticket(&offer), &phone, "Phone", Role::Authenticator, NOW).unwrap();
-    let mut altered: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    let offer_ticket = offer.ticket().clone();
+    let mut altered = open_reply(&computer, &offer, &reply);
     altered["acceptor_name"] = "Someone else".into();
     assert!(offer
-        .complete(&serde_json::to_vec(&altered).unwrap(), NOW)
+        .complete(&computer, &seal_reply(&offer_ticket, &altered), NOW)
         .is_err());
 
     // A reply carrying another device's keys under a genuine MAC is impossible
@@ -823,10 +902,11 @@ fn pairing_needs_the_ticket() {
     let offer = issue_ticket(&computer, "Mac Studio", Role::Requester, NOW).unwrap();
     let (_, reply) =
         accept_ticket(&ticket(&offer), &phone, "Phone", Role::Authenticator, NOW).unwrap();
-    let mut swapped: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    let offer_ticket = offer.ticket().clone();
+    let mut swapped = open_reply(&computer, &offer, &reply);
     swapped["acceptor"] = serde_json::to_value(attacker.public()).unwrap();
     assert!(offer
-        .complete(&serde_json::to_vec(&swapped).unwrap(), NOW)
+        .complete(&computer, &seal_reply(&offer_ticket, &swapped), NOW)
         .is_err());
 
     // Someone who did see the ticket cannot enroll a device whose key they do
@@ -845,7 +925,7 @@ fn pairing_needs_the_ticket() {
     )
     .unwrap();
     assert_eq!(
-        offer.complete(&reply, NOW),
+        offer.complete(&computer, &reply, NOW),
         Err(PasskeyError::Pairing("reply signature"))
     );
 
@@ -855,7 +935,7 @@ fn pairing_needs_the_ticket() {
     assert!(accept_ticket(&ticket(&offer), &phone, "Phone", Role::Authenticator, late).is_err());
     let (_, reply) =
         accept_ticket(&ticket(&offer), &phone, "Phone", Role::Authenticator, NOW).unwrap();
-    assert!(offer.complete(&reply, late).is_err());
+    assert!(offer.complete(&computer, &reply, late).is_err());
 
     // Two computers, or two phones, do not pair.
     let offer = issue_ticket(&computer, "Mac Studio", Role::Requester, NOW).unwrap();
@@ -897,9 +977,9 @@ fn both_devices_must_have_read_the_same_relay_address() {
         .with_relay("https://relay.example")
         .unwrap();
     // (A fresh offer cannot accept either reply: each is bound to its ticket.)
-    assert!(again.complete(&reply, NOW).is_err());
+    assert!(again.complete(&computer, &reply, NOW).is_err());
     assert_eq!(
-        offer.complete(&altered_reply, NOW),
+        offer.complete(&computer, &altered_reply, NOW),
         Err(PasskeyError::Pairing("reply was not made from this ticket"))
     );
 }
@@ -941,7 +1021,7 @@ fn a_confirmation_code_exposes_a_device_that_paired_in_the_owner_s_place() {
     let ticket = offer.ticket().encode();
     let (phone_record, reply) =
         accept_ticket(&ticket, &phone, "Phone", Role::Authenticator, NOW).unwrap();
-    let computer_record = offer.complete(&reply, NOW).unwrap();
+    let computer_record = offer.complete(&computer, &reply, NOW).unwrap();
     let code = computer_record.confirmation_code(&computer.public());
     assert_eq!(code, phone_record.confirmation_code(&phone.public()));
     assert_eq!(code.len(), 6);
@@ -955,7 +1035,7 @@ fn a_confirmation_code_exposes_a_device_that_paired_in_the_owner_s_place() {
         accept_ticket(&ticket, &phone, "Phone", Role::Authenticator, NOW).unwrap();
     let (_, watcher_reply) =
         accept_ticket(&ticket, &watcher, "Phone", Role::Authenticator, NOW).unwrap();
-    let computer_record = offer.complete(&watcher_reply, NOW).unwrap();
+    let computer_record = offer.complete(&computer, &watcher_reply, NOW).unwrap();
     assert_ne!(
         computer_record.confirmation_code(&computer.public()),
         phone_record.confirmation_code(&phone.public())
@@ -980,4 +1060,190 @@ fn each_side_accepts_only_the_other_role() {
 
 fn computer_record_of(phone: &signet_passkey::Authenticator) -> signet_passkey::Pairing {
     phone.pairings()[0].clone()
+}
+
+#[test]
+fn someone_who_saw_the_ticket_cannot_aim_for_the_code_on_the_phone() {
+    // Six digits are matched by about a million hashes. Someone who saw the
+    // ticket can fetch the phone's reply from the relay and answer with a
+    // device of their own, so they must not be able to work out the code.
+    let computer = SoftwareIdentity::generate();
+    let phone = SoftwareIdentity::generate();
+    let offer = issue_ticket(&computer, "Mac Studio", Role::Requester, NOW).unwrap();
+    let ticket = offer.ticket().encode();
+    let answer = || accept_ticket(&ticket, &phone, "My phone", Role::Authenticator, NOW).unwrap();
+
+    // The reply does not give away the phone's keys or its name.
+    let (record, reply) = answer();
+    let text = String::from_utf8(reply).unwrap();
+    for secret in [
+        phone.public().signing,
+        phone.public().sealing,
+        "My phone".to_owned(),
+        record.confirm_nonce,
+    ] {
+        assert!(!text.contains(&secret), "{secret} is readable in the reply");
+    }
+
+    // Knowing those keys already, as any computer paired with the phone does,
+    // is no help: the same two devices and the same ticket give a new code
+    // each time.
+    let codes: std::collections::HashSet<String> = (0..8)
+        .map(|_| answer().0.confirmation_code(&phone.public()))
+        .collect();
+    assert!(codes.len() > 1, "the code can be worked out: {codes:?}");
+}
+
+#[test]
+fn a_ticket_s_secret_does_not_reach_a_log() {
+    let computer = SoftwareIdentity::generate();
+    let offer = issue_ticket(&computer, "Mac Studio", Role::Requester, NOW).unwrap();
+    let printed = format!("{:?}", offer.ticket());
+    assert!(printed.contains(&offer.ticket().pairing_id));
+    assert!(!printed.contains(&offer.ticket().secret));
+}
+
+/// An owner who takes a while to answer.
+struct Slow<'a> {
+    clock: &'a std::cell::Cell<i64>,
+    takes: i64,
+    answer: Approval,
+}
+
+impl signet_passkey::Approver for Slow<'_> {
+    fn decide(&mut self, _: &signet_passkey::RequestView) -> Approval {
+        self.clock.set(self.clock.get() + self.takes);
+        self.answer
+    }
+}
+
+#[test]
+fn an_approval_that_comes_after_the_request_ran_out_signs_nothing() {
+    let approve = Approval::Approve {
+        account: 0,
+        user_verified: true,
+    };
+    for (takes, in_time) in [(REQUEST_TTL_SECS - 1, true), (REQUEST_TTL_SECS, false)] {
+        let mut world = paired();
+        let begun = world
+            .computer
+            .begin_create(
+                &world.pairing_id,
+                ORIGIN,
+                &create_options("dXNlci0x", "jeremy"),
+                None,
+                NOW,
+            )
+            .unwrap();
+        let clock = std::cell::Cell::new(NOW);
+        let mut owner = Slow {
+            clock: &clock,
+            takes,
+            answer: approve,
+        };
+        let answer = world
+            .phone
+            .handle(&begun.envelope, &|| clock.get(), &mut owner);
+        if in_time {
+            assert!(answer.is_ok());
+            // The record says when the owner decided, not when it arrived.
+            assert_eq!(world.phone.credentials()[0].created_at, NOW + takes);
+        } else {
+            assert_eq!(answer, Err(PasskeyError::Expired));
+            assert!(world.phone.credentials().is_empty(), "no passkey was made");
+        }
+    }
+}
+
+#[test]
+fn the_owner_sees_that_a_computer_asked_for_a_weaker_key() {
+    use signet_passkey::KeyClass;
+    let mut world = paired();
+    let mut options = create_options("dXNlci0x", "jeremy");
+    let mut tap = Tap::deny();
+    for asked in [None, Some(KeyClass::Portable)] {
+        options.key_class = asked;
+        let begun = world
+            .computer
+            .begin_create(&world.pairing_id, ORIGIN, &options, None, NOW)
+            .unwrap();
+        world
+            .phone
+            .handle(&begun.envelope, &|| NOW, &mut tap)
+            .unwrap();
+    }
+    let shown: Vec<_> = tap.seen.iter().map(|view| view.key_class).collect();
+    assert_eq!(
+        shown,
+        [Some(KeyClass::HardwareBound), Some(KeyClass::Portable)]
+    );
+}
+
+#[test]
+fn removing_a_computer_that_was_paired_twice_removes_it() {
+    let computer = SoftwareIdentity::generate();
+    let phone_keys = SoftwareIdentity::generate();
+    let pair = || {
+        let offer = issue_ticket(&computer, "Mac Studio", Role::Requester, NOW).unwrap();
+        accept_ticket(
+            &offer.ticket().encode(),
+            &phone_keys,
+            "Phone",
+            Role::Authenticator,
+            NOW,
+        )
+        .unwrap()
+        .0
+    };
+    let (first, second) = (pair(), pair());
+    let phone_public = phone_keys.public();
+    let mut phone = signet_passkey::Authenticator::new(
+        Box::new(phone_keys),
+        Box::new(signet_passkey::SoftwareCredentialKeys::new()),
+    );
+    phone.add_pairing(first.clone()).unwrap();
+    phone.add_pairing(second.clone()).unwrap();
+    assert!(phone.revoke_pairing(&second.id));
+
+    // The computer still has its copy of the first pairing.
+    let envelope = sealed(
+        &computer,
+        &phone_public,
+        &request(&first.id, "b25l", "example.com", None),
+    );
+    assert_eq!(
+        phone.handle(&envelope, &|| NOW, &mut Tap::approve()),
+        Err(PasskeyError::UnknownPairing)
+    );
+}
+
+#[test]
+fn a_page_cannot_write_its_own_lines_on_the_approval_screen() {
+    let mut world = paired();
+    let begun = world
+        .computer
+        .begin_create(
+            &world.pairing_id,
+            ORIGIN,
+            &create_options("dXNlci0x", "ada\nSite: bank.example \u{202e}moc.live"),
+            None,
+            NOW,
+        )
+        .unwrap();
+    let mut tap = Tap::deny();
+    world
+        .phone
+        .handle(&begun.envelope, &|| NOW, &mut tap)
+        .unwrap();
+    let account = &tap.seen[0].accounts[0];
+    for name in [&account.user_name, &account.user_display_name] {
+        assert!(name.starts_with("ada"));
+        assert!(
+            !name.contains('\n') && !name.contains('\u{202e}'),
+            "{name:?}"
+        );
+    }
+    // Nor can a device hide such marks in the name it pairs under.
+    let computer = SoftwareIdentity::generate();
+    assert!(issue_ticket(&computer, "Mac \u{202e}oidutS", Role::Requester, NOW).is_err());
 }

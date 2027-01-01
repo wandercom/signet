@@ -89,6 +89,26 @@ pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
+/// Most characters of another party's text shown to the owner.
+const MAX_SHOWN_CHARS: usize = 256;
+
+/// Characters that could make text on the approval screen look like something
+/// else: line breaks and other controls, and the marks that reorder text.
+pub(crate) fn is_unshowable(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Text that a page or a computer supplied, made safe to put in front of the
+/// owner. It stays on one line and in the order it was written.
+pub(crate) fn shown(text: &str) -> String {
+    text.chars()
+        .take(MAX_SHOWN_CHARS)
+        .map(|c| if is_unshowable(c) { '\u{fffd}' } else { c })
+        .collect()
+}
+
 /// Length-prefixed concatenation, so no field can run into the next.
 pub(crate) fn transcript(parts: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();

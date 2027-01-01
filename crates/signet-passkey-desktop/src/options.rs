@@ -9,11 +9,14 @@
 //! browser.
 use signet_passkey::{CreateOptions, GetOptions, UserVerification};
 
-/// Bounds that keep a sealed request well inside the relay's message limit.
+/// Bounds on single fields. The sealed request as a whole is checked against the
+/// relay's limit before it is sent.
 const MAX_LIST: usize = 64;
 const MAX_ID: usize = 1400;
 const MAX_TEXT: usize = 256;
 const MAX_CHALLENGE: usize = 1400;
+/// WebAuthn's limit on a user handle.
+const MAX_USER_HANDLE: usize = 64;
 
 /// Why options could not be used.
 #[derive(Debug, PartialEq, Eq)]
@@ -113,7 +116,12 @@ pub fn parse_create(options: &serde_json::Value) -> Result<ParsedCreate, Options
     let parsed: Creation =
         serde_json::from_value(options.clone()).map_err(|_| OptionsError::Malformed)?;
     bounded(&parsed.challenge, MAX_CHALLENGE)?;
-    bounded(&parsed.user.id, MAX_ID)?;
+    // The browser refuses such a handle at once. The phone would drop the
+    // request unanswered and leave the page waiting.
+    match signet_passkey::relay::decode(&parsed.user.id) {
+        Ok(handle) if (1..=MAX_USER_HANDLE).contains(&handle.len()) => {}
+        _ => return Err(OptionsError::Malformed),
+    }
     for text in [
         &parsed.rp.name,
         &parsed.user.name,

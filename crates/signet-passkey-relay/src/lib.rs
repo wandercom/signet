@@ -29,9 +29,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use signet_passkey::relay::{
     is_id, Caller, DepositReceipt, PollRequest, PollResponse, RelayAuth, RelayMessage,
-    AUTH_WINDOW_SECS, DEFAULT_MESSAGE_TTL_SECS,
+    AUTH_WINDOW_SECS, DEFAULT_MESSAGE_TTL_SECS, MAX_ENVELOPE_BYTES,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -60,6 +61,9 @@ pub struct RelayConfig {
     /// Messages one sender may have waiting in one mailbox.
     pub max_per_sender: usize,
     pub max_per_mailbox: usize,
+    /// Bytes of messages the relay holds for everyone together. Anyone can
+    /// make keys and open mailboxes, so the limits above do not bound memory.
+    pub max_total_bytes: usize,
     /// Senders one device may allow.
     pub max_peers: usize,
     pub max_message_ttl_secs: i64,
@@ -83,9 +87,10 @@ impl RelayConfig {
     pub fn new(audiences: Vec<String>) -> Self {
         Self {
             audiences,
-            max_message_bytes: 16 * 1024,
+            max_message_bytes: MAX_ENVELOPE_BYTES,
             max_per_sender: 8,
             max_per_mailbox: 64,
+            max_total_bytes: 256 * 1024 * 1024,
             max_peers: 32,
             max_message_ttl_secs: 330,
             max_wait_secs: 30,
@@ -101,11 +106,33 @@ impl RelayConfig {
     }
 }
 
+/// A message body counted in the relay's total for as long as it is held.
+struct Body {
+    bytes: Vec<u8>,
+    total: Arc<AtomicUsize>,
+}
+
+impl Body {
+    fn new(bytes: Vec<u8>, total: &Arc<AtomicUsize>) -> Self {
+        total.fetch_add(bytes.len(), Ordering::SeqCst);
+        Self {
+            bytes,
+            total: total.clone(),
+        }
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes.len(), Ordering::SeqCst);
+    }
+}
+
 struct Stored {
     id: String,
     from: String,
     slot: Option<String>,
-    body: Vec<u8>,
+    body: Body,
     expires_at: i64,
 }
 
@@ -121,12 +148,16 @@ struct Mailbox {
 #[derive(Default)]
 struct Inner {
     mailboxes: HashMap<String, Mailbox>,
-    rendezvous: HashMap<String, (Vec<u8>, i64)>,
+    /// Pairing replies with their expiry. A collected one stays as `None`, so
+    /// nobody who read the ticket can leave another in its place.
+    rendezvous: HashMap<String, (Option<Vec<u8>>, i64)>,
     /// `(fingerprint, nonce)` of recent signed requests, with expiry.
     nonces: HashMap<(String, String), i64>,
     /// Per-device request count in the current minute.
     rates: HashMap<String, (i64, u32)>,
     rendezvous_rate: (i64, u32),
+    /// Bytes of messages held. Changed only while the lock is held.
+    message_bytes: Arc<AtomicUsize>,
 }
 
 struct Shared {
@@ -300,6 +331,7 @@ async fn deposit(
         .clamp(1, shared.config.max_message_ttl_secs);
 
     let mut inner = shared.lock();
+    let message_bytes = inner.message_bytes.clone();
     let mailbox = inner
         .mailboxes
         .get_mut(&recipient)
@@ -318,6 +350,9 @@ async fn deposit(
     {
         return Err(Reject::Busy("mailbox_full"));
     }
+    if message_bytes.load(Ordering::SeqCst) + body.len() > shared.config.max_total_bytes {
+        return Err(Reject::Busy("relay_full"));
+    }
     let receipt = DepositReceipt {
         id: random_id(),
         expires_at: now + ttl,
@@ -326,7 +361,7 @@ async fn deposit(
         id: receipt.id.clone(),
         from: caller.fingerprint,
         slot: query.slot,
-        body: body.to_vec(),
+        body: Body::new(body.to_vec(), &message_bytes),
         expires_at: receipt.expires_at,
     });
     mailbox.signal.send_modify(|version| *version += 1);
@@ -397,7 +432,7 @@ async fn poll(
                     id: message.id.clone(),
                     from: message.from.clone(),
                     slot: message.slot.clone(),
-                    body: signet_passkey::relay::encode(&message.body),
+                    body: signet_passkey::relay::encode(&message.body.bytes),
                     expires_at: message.expires_at,
                 })
                 .collect();
@@ -443,9 +478,10 @@ async fn rendezvous_put(
     if inner.rendezvous.len() >= shared.config.max_rendezvous {
         return Err(Reject::Busy("relay_full"));
     }
-    inner
-        .rendezvous
-        .insert(id, (body.to_vec(), now + shared.config.rendezvous_ttl_secs));
+    inner.rendezvous.insert(
+        id,
+        (Some(body.to_vec()), now + shared.config.rendezvous_ttl_secs),
+    );
     drop(inner);
     shared
         .rendezvous_signal
@@ -467,12 +503,12 @@ async fn rendezvous_get(
         let mut wake = {
             let now = shared.now();
             let mut inner = shared.lock();
-            let live = inner
+            let reply = inner
                 .rendezvous
-                .get(&id)
-                .is_some_and(|(_, expires)| *expires > now);
-            if live {
-                let (body, _) = inner.rendezvous.remove(&id).expect("checked above");
+                .get_mut(&id)
+                .filter(|(_, expires)| *expires > now)
+                .and_then(|(body, _)| body.take());
+            if let Some(body) = reply {
                 return Ok((
                     StatusCode::OK,
                     [(header::CONTENT_TYPE, "application/octet-stream")],
@@ -532,7 +568,11 @@ impl Relay {
         Stats {
             mailboxes: inner.mailboxes.len(),
             messages: inner.mailboxes.values().map(|m| m.queue.len()).sum(),
-            rendezvous: inner.rendezvous.len(),
+            rendezvous: inner
+                .rendezvous
+                .values()
+                .filter(|(body, _)| body.is_some())
+                .count(),
         }
     }
 }

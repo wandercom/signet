@@ -6,10 +6,11 @@
 //! what this computer computed, which they do only when the phone in the
 //! person's hand is the device that answered the ticket.
 use crate::{DesktopError, RelayClient, Store};
-use signet_passkey::{issue_ticket, IdentityKeys, Pairing, PairingOffer, Role};
+use signet_passkey::{issue_ticket, IdentityKeys, Pairing, PairingOffer, Role, SoftwareIdentity};
 
 /// A ticket that has been shown and not yet answered.
 pub struct Started {
+    identity: SoftwareIdentity,
     offer: PairingOffer,
     /// The ticket to show the phone.
     pub ticket: String,
@@ -36,6 +37,7 @@ pub fn start(store: &Store, now: i64) -> Result<Started, DesktopError> {
         rendezvous: offer.ticket().rendezvous_id()?,
         relay,
         offer,
+        identity,
     })
 }
 
@@ -53,7 +55,7 @@ impl Started {
                 .get_rendezvous(&self.rendezvous, 25.min(remaining as u64))
                 .await?;
             if let Some(reply) = reply {
-                let pairing = self.offer.complete(&reply, clock())?;
+                let pairing = self.offer.complete(&self.identity, &reply, clock())?;
                 return Ok(Some(Answered { pairing }));
             }
         }

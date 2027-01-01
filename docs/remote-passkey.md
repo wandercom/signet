@@ -1,6 +1,14 @@
 # Remote passkey approval: the phone signs, the computer relays
 
-Status: design plus three tested slices, November 26, 2026. Created by
+**Not usable yet. Do not create a passkey with this for any real account.**
+There is no phone app and no hosted relay. The only "phone" is a test simulator
+that keeps its keys in memory and loses them when it exits, which would lock
+you out. The authenticator model identifier (AAGUID) in the code is provisional,
+and sites record it for good when a passkey is created. Nothing here is part of
+the `signet` program: it is not installed, started or switched on by default.
+
+Status: design plus three tested slices, November 26, 2026; security review and
+fixes, January 1, 2027. Created by
 [Jeremy McEntire](https://perardua.dev). Build resumed **for this subsystem
 only**, at Jeremy's direction; everything else in [open work](open-work.md)
 stays paused.
@@ -16,7 +24,7 @@ with the site's side verified by an independent WebAuthn implementation
 What does not exist: the phone app. In every test a simulator stands in for
 the phone, with keys in ordinary memory. The computer side reaches a relay on
 the same machine only, because its TLS client is not built. Nothing was
-deployed and no real passkey was enrolled.
+deployed and no real passkey was enrolled. No independent review has been done.
 
 ## The problem
 
@@ -95,13 +103,15 @@ using? These checks answer it without distance.
 |---|---|
 | A stranger's computer asks the phone to sign in somewhere | Only paired machines can ask. Pairing is a one-time ceremony the owner performs; every request is signed by the machine's key and the phone rejects any other signer. |
 | A phishing page on a paired machine asks for the real site's passkey | The site identifier must match the page's origin. The browser or OS enforces that in the provider path. In the extension path Signet enforces it itself, using the public-suffix list and the origin reported by the browser, never one supplied by the page. The phone repeats the check when it is given the origin. |
-| The relay, or anyone on the network, reads, alters, replays or swaps messages | Messages are signed, then sealed to the recipient's key (HPKE, RFC 9180). The relay cannot read or forge them. Requests expire in two minutes and are accepted once. A response is bound to the digest of the exact request it answers. |
+| The relay, or anyone on the network, reads, alters, replays or swaps messages | Messages are signed, then sealed to the recipient's key (HPKE, RFC 9180). The relay cannot read or forge them. Requests expire in two minutes and are accepted once, and an approval given after that signs nothing. A response is bound to the digest of the exact request it answers. |
 | The relay substitutes its own key while a new passkey is created | The response must be signed by the paired phone. The computer discards anything else before the site ever sees it. |
 | A stranger fills the phone's mailbox, or reads it | Every relay request is signed by a device key. A mailbox accepts messages only from senders its owner has listed, and only its owner can read it. This limits nuisance; secrecy and authenticity never depend on the relay. |
-| A page floods the phone with prompts | Sign-ins reach the phone only for sites that have a passkey there. Creating one requires that the person has interacted with the page. One page origin may send six requests a minute; the rest fail on the computer. |
+| A page floods the phone with prompts | Sign-ins reach the phone only for sites that have a passkey there. Creating one requires that the person has interacted with the page, which the extension checks outside the page's reach. One page origin may send six requests a minute; the rest fail on the computer. |
+| A page writes its own lines on the approval screen | Account names and notes come from the page or the computer. Line breaks, other controls and marks that reorder text are replaced before the owner sees them. |
+| A computer asks for a weaker key than the phone would choose | The phone tells the owner which key class a new passkey will have. |
 | A page lies about which site it is | In the extension path the origin comes from the browser, through the extension's service worker. The script that runs inside the page is never asked. |
 | A stored passkey is used for a different site | The phone signs only when the request's site identifier equals the one the passkey was created for. |
-| Someone who glimpses a pairing ticket pairs in the owner's place | After pairing, both devices show a six-digit code derived from the two devices' keys. If another device answered the ticket, the codes differ and the owner revokes the pairing. |
+| Someone who glimpses a pairing ticket pairs in the owner's place | After pairing, both devices show a six-digit code derived from the two devices' keys and a random value in the phone's reply. The reply is sealed to the computer, so nobody else can read that value or work out the code, and the relay takes one reply per ticket. If another device answered the ticket, the codes differ and nothing is saved on the computer. |
 
 ## What it does not protect
 
@@ -158,7 +168,10 @@ Mostly yes, with three limits.
 ## Fit with Signet
 
 - A passkey signature is Tier 3: live owner approval, no caching, no delegation.
-  Nothing in this design signs without Face ID.
+  The phone app must ask for Face ID on every signature. The protocol core does
+  not force that: it refuses an unverified approval only when the site requires
+  verification, and otherwise reports to the site that the owner was not
+  verified.
 - It gives one concrete answer to the open "unlock/use" step in
   [client custody](client-asset-custody.md): the trusted client performs the
   approved operation and returns only the result. No key is released.
@@ -191,11 +204,13 @@ asks the owner. The computer rejects a response unless it is signed by the
 paired phone and matches one pending request, which it then consumes.
 
 Pairing uses a one-time ticket carrying a 256-bit secret, the issuer's public
-keys and the relay's address, shown as a QR code or a string. The address is
+keys and the relay's address, shown as a QR code or a string. The reply is
+sealed to the issuer with HPKE and authenticated with the secret. The address is
 part of what the reply authenticates, so both devices must have read the same
 one. It is done once per machine, in person or
 over a channel the owner already trusts, and ends with the owner comparing the
-confirmation code on both devices. Either side can revoke a pairing.
+confirmation code on both devices. Either side can revoke a pairing. Pairing the
+same computer again replaces its earlier pairing on the phone.
 
 The protocol crate keeps pairings, passkey records and the replay window in
 memory. The local program stores the computer's pairings durably. Storing the
@@ -210,7 +225,7 @@ hands each to the device it is addressed to. It keeps everything in memory.
 |---|---|---|
 | `POST /v1/mailbox/{fingerprint}/poll` | The device with that fingerprint | Read its mailbox, acknowledge earlier messages, restate which senders it accepts. Waits up to 30 seconds for a message. |
 | `POST /v1/mailbox/{fingerprint}/messages` | A sender that device has listed | Leave one sealed envelope, optionally in a named slot, for up to 330 seconds. |
-| `PUT` / `GET /v1/rendezvous/{id}` | Anyone who read the pairing ticket | Leave, and collect once, the reply to a ticket. The id is derived from the ticket's secret. |
+| `PUT` / `GET /v1/rendezvous/{id}` | Anyone who read the pairing ticket | Leave, and collect once, the reply to a ticket. A second reply is refused until the first would have expired, collected or not. The id is derived from the ticket's secret. |
 | `GET /v1/health` | Anyone | Liveness. |
 
 - **A device is its key.** A mailbox is named by the fingerprint of a device's
@@ -237,7 +252,9 @@ prefix. A device signs the path below that prefix, and the relay's address,
 prefix included, is the audience in every signature. Whoever hosts it must
 terminate TLS in front and limit requests per network address there: pairing
 replies and first contact from a new device are the two things the relay
-cannot attribute to a known key. Not done yet; see the build order.
+cannot attribute to a known key. The relay bounds its own memory (256 MiB of
+messages in all), but a stranger with many made-up keys can use up its limits,
+and only a limit per network address stops that. Not done yet; see the build order.
 
 ## The computer side
 
@@ -262,7 +279,13 @@ of `navigator.credentials.create` and `.get` in the top-level document. A second
 script, in the extension's isolated world, passes each call to the service
 worker and shows a small notice while the phone is being asked. The service
 worker attaches the page's origin as the browser reports it, starts the local
-program, and returns its answer.
+program, and returns its answer. It runs at most 4 calls for a tab and 16 in
+all.
+
+Any script on a page can send the messages the first script sends, so nothing
+is enforced there. The page receives a credential, a standard error name with a
+fixed text, or "not handled". Why a call failed, and the phone's name, appear
+only in the notice.
 
 For each call the local program decides between the phone and the browser:
 
@@ -274,8 +297,9 @@ For each call the local program decides between the phone and the browser:
   by hand.
 - **Everything else** is handed back, and the extension calls the browser's own
   implementation with the page's original arguments: sign-in through the
-  autofill list, calls inside frames, options it cannot read, a page that has
-  not been interacted with.
+  autofill list, calls that ask for no prompt, calls inside frames, options it
+  cannot read or that are too large for the relay, a page that has not been
+  interacted with.
 
 A denial, a timeout or an unreachable phone reaches the page as the same
 `NotAllowedError` a dismissed browser prompt produces. A sign-in the phone has
@@ -291,6 +315,16 @@ Known limits of this slice:
 - Cancelling on the computer does not reach the phone; the request there simply
   expires. The protocol has no cancel message yet.
 - Requests go to the first paired phone. There is no chooser for several.
+- The limit of six requests a minute is per origin, so a site with many
+  subdomains can ask more often. A tab in the background can ask too, and a
+  page's Permissions-Policy is not applied.
+- Any page can learn that this computer is paired with a phone, and a paired
+  computer can learn that the phone has no passkey for a site, without the
+  owner seeing a request.
+- The phone side remembers which requests it has seen in memory only. A phone
+  app must store them, or a restart reopens a request for the rest of its two
+  minutes.
+- The public-suffix list is compiled in and ages with the release.
 - The browser host is installed for macOS and Linux. Windows uses the registry
   and is not automated. Only Chrome for Testing 153 has been exercised.
 - The extension is loaded unpacked; it is not packaged or published.
@@ -340,7 +374,7 @@ Open:
    Mac.
 4. **The authenticator model identifier (AAGUID).** A provisional value is in
    the code. Sites record it when a passkey is created, so it must be fixed
-   before the first real one.
+   before the first real one. Until then, no real passkey may be made.
 
 One risk to test before relying on the macOS provider: an Apple engineer has
 stated that credentials returned by a provider extension are, by Apple's
@@ -368,8 +402,8 @@ The same author wrote the code and its tests, so four outside checks were added.
   browser's own authenticator. It needs a browser, so it is not part of
   `make check`; run it with `make passkey-e2e`.
 - **Disabled checks must break a test.** `scripts/passkey_mutation_check.py`
-  switches off each of 50 security checks in turn, across the three crates, in
-  a temporary copy of the workspace, and runs the tests. 49 cause a test to
+  switches off each of 63 security checks in turn, across the three crates, in
+  a temporary copy of the workspace, and runs the tests. 62 cause a test to
   fail. The one that does not is the sender fingerprint in the HPKE context, a
   second barrier behind the signature with no test of its own. The script fails
   if a check stops being covered or its pattern stops matching the source.
@@ -385,14 +419,22 @@ The same author wrote the code and its tests, so four outside checks were added.
   recorded, with what was found, in
   `scripts/dependency_provenance_reviewed.json`. None of the packages this work
   added runs code at build time. Three releases under a week old were pinned
-  back to aged ones (hpke 0.15.1, sha2 0.11.1, psl 2.1.252); url 2.5.9 and
+  back to aged ones (hpke 0.15.1, sha2 0.11.1, psl 2.1.252). Merging `main` on
+  January 1, 2027 moved sha2 to 0.11.3, and ecdsa and p521 to 0.17.1 and 0.14.1
+  because the earlier releases were withdrawn. url 2.5.9 and
   form_urlencoded 1.2.3 are kept despite their age because they fix an advisory,
   with the reason recorded in `scripts/dependency_age_exceptions.json`.
 
 None of this replaces an independent review or a separate tester. The
 simulator proves nothing about hardware custody or about what a person will
 approve when tired. `make check` passes, and the workspace tests pass on both
-stable Rust and the 1.88 minimum.
+stable Rust and the minimum version in CI.
+
+On January 1, 2027 the code was reviewed again to prepare it for an independent
+review, which it has still not had. A person who glimpsed the ticket could
+make a device showing the same six digits as the phone; a test program did so in
+about 620,000 tries. That and the other faults found are fixed, and the
+changelog lists them.
 
 ## Sources
 
