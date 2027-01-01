@@ -94,7 +94,13 @@ async function refresh({firstEnrollment=false}={}) {
       session=await api('/api/session');
       // Signed out, so nothing is left to hide, unless another tab hid it while this one asked.
       if(!session.authenticated) {if(hidden()===before) hide(false);}
-      else if(!hidden()) {data=await api('/api/dashboard',{});if(data.time)ahead=Date.now()-data.time*1000;if(data.native_rings&&view==='inbox')view='rings';}
+      else if(!hidden()) {
+        data=await api('/api/dashboard',{});
+        // Pagination can advance the overall cutoff while the group counts stay the same.
+        data.groupNewest=data.newest;
+        if(data.time)ahead=Date.now()-data.time*1000;
+        if(data.native_rings&&view==='inbox')view='rings';
+      }
       if(look && data.requests) {data.requests=[]; data.next=null; if(!await loadMore()) return refresh();}
     } catch(error) {
       opening=false; data={};
@@ -181,14 +187,17 @@ function revealReview() {
 // Add the next requests to the list, and return them. Nothing, if the list has changed.
 async function loadMore() {
   const known=new Set(data.requests.map(p=>p.proposal_id));
-  let added=[];
+  let page, added;
   do {
-    const page=await api(look?'/api/find':'/api/requests',look?{...look,after:data.next}:{before:data.next});
+    page=await api(look?'/api/find':'/api/requests',look?{...look,after:data.next}:{before:data.next});
     if(page.policy_revision!==data.policy_revision || page.list!==data.list) return null;
     added=page.requests.filter(p=>!known.has(p.proposal_id));
-    data.requests.push(...added);
-    if(look) data.next=page.after; else {data.waiting=page.waiting; data.newest=page.newest; data.next=page.next;}
+    data.next=look?page.after:page.next;
   } while(data.next && !added.length);
+  // A page of repeats can count new arrivals. If the next fetch fails, the
+  // old "Decline all" button stays on screen and must keep its cutoff.
+  data.requests.push(...added);
+  if(!look) {data.waiting=page.waiting; data.newest=page.newest;}
   return added;
 }
 async function showMore() {
@@ -538,7 +547,7 @@ function changeAgents(change) {
 const agentActions = {
   'reject-picked': ()=>perform({purpose:'reject_selected',proposal_ids:[...picked]}),
   'pick-shown': async()=>{picked=new Set(data.requests.slice(0,MOST_PICKED).map(p=>p.proposal_id));render();document.getElementById('reject-picked')?.focus();},
-  'reject-group': i=>{const {client_key,topic}=data.groups.groups[i];return perform({purpose:'reject_waiting',client_key,topic,through:data.newest,list:data.list});},
+  'reject-group': i=>{const {client_key,topic}=data.groups.groups[i];return perform({purpose:'reject_waiting',client_key,topic,through:data.groupNewest,list:data.list});},
   look: i=>{const {client_key,topic}=data.groups.groups[i];return lookFor({text:'',client_key,topic,ending:Boolean(look?.ending)});},
   'look-agent': id=>lookFor({text:'',client_key:id,ending:false}),
   'look-everywhere': ()=>lookFor(null),
