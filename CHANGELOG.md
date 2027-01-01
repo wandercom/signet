@@ -49,8 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by the recipient, and nothing is kept on disk. Not deployed.
 - Add `signet-passkey-desktop` and its `signet-passkey` program: setup, pairing
   with a typed confirmation code, per-site routing, and the Chrome
-  native-messaging host. Reaches a relay on the same machine only; TLS is not
-  built.
+  native-messaging host. Reaches a relay over HTTPS, or over plain HTTP on the
+  same machine only.
 - Add `extensions/passkey-chromium`, a Chromium extension that sends a page's
   passkey calls to the phone or hands them back to the browser, and
   `make passkey-e2e`, which exercises the whole chain in Chrome with a phone

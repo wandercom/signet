@@ -107,17 +107,14 @@ impl RelayClient {
                     .and_then(|config| config.into_ssl(&self.host))
                     .and_then(|ssl| SslStream::new(ssl, stream))
                     .map_err(|e| self.unreachable(format_args!("TLS setup: {e}")))?;
-                Pin::new(&mut stream)
-                    .connect()
-                    .await
-                    .map_err(|error| {
-                        let verification = stream.ssl().verify_result();
-                        if verification == X509VerifyResult::OK {
-                            self.unreachable(format_args!("TLS handshake: {error}"))
-                        } else {
-                            self.unreachable(format_args!("TLS certificate: {verification}"))
-                        }
-                    })?;
+                Pin::new(&mut stream).connect().await.map_err(|error| {
+                    let verification = stream.ssl().verify_result();
+                    if verification == X509VerifyResult::OK {
+                        self.unreachable(format_args!("TLS handshake: {error}"))
+                    } else {
+                        self.unreachable(format_args!("TLS certificate: {verification}"))
+                    }
+                })?;
                 self.send_http(stream, prepared).await
             } else {
                 self.send_http(stream, prepared).await
