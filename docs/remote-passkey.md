@@ -273,6 +273,15 @@ signet-passkey new-passkeys off      # leave creation to the browser
 signet-passkey browser install --extension-id <id>
 ```
 
+`init` writes the machine key and the settings in a folder named
+`setup.unfinished`, then puts the settings in place, and the key last. If it is
+cut off, run it again: as long as there is no key in place, it removes what the
+earlier run left and starts over. Once a key is in place the computer is set up,
+and `init` refuses whatever else the folder holds. It also refuses settings
+that are not exactly what the unfinished run wrote, and a folder that is a
+symbolic link, belongs to another account or is open to others. It never changes
+the permissions of a folder that is already there.
+
 Pairing ends with the owner typing the six digits the phone shows. The pairing
 is saved only if they match what the computer computed, so a device that
 answered the ticket in the owner's place is never recorded.
@@ -313,6 +322,7 @@ Known limits of this slice:
 
 - The machine key is a file readable by the owner's account (mode 0600), not a
   key in the operating system's key store.
+- Setup needs a file system with hard links.
 - Cancelling on the computer does not reach the phone; the request there simply
   expires. The protocol has no cancel message yet.
 - Requests go to the first paired phone. There is no chooser for several.
@@ -328,7 +338,10 @@ Known limits of this slice:
 - The public-suffix list is compiled in and ages with the release.
 - The browser host is installed for macOS and Linux. Windows uses the registry
   and is not automated. Only Chrome for Testing 153 has been exercised.
-- The extension is loaded unpacked; it is not packaged or published.
+- The extension is loaded unpacked; it is not packaged or published. It runs on
+  `http://localhost` only, so that it cannot make a passkey for a real site. Its
+  manifest must list `https` pages before the first real passkey, and not before
+  the phone app exists and the AAGUID is settled.
 
 ## Trying it on one machine
 
@@ -405,8 +418,8 @@ The same author wrote the code and its tests, so four outside checks were added.
   2026. The extension changed on January 1, 2027 and has not been through a real
   browser since, only through `scripts/test_passkey_extension.cjs`.
 - **Disabled checks must break a test.** `scripts/passkey_mutation_check.py`
-  switches off each of 63 security checks in turn, across the three crates, in
-  a temporary copy of the workspace, and runs the tests. 62 cause a test to
+  switches off each of 67 security checks in turn, across the three crates, in
+  a temporary copy of the workspace, and runs the tests. 66 cause a test to
   fail. The one that does not is the sender fingerprint in the HPKE context, a
   second barrier behind the signature with no test of its own. The script fails
   if a check stops being covered or its pattern stops matching the source.

@@ -77,6 +77,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The relay had no limit on the memory all messages take together.
   - Setup accepted a computer name that pairing refuses, which left a computer
     that could never be paired.
+  - Setup that was killed partway left a machine key without settings, and every
+    later setup refused. It can now be run again. A key that is in place is
+    still never replaced.
+  - Setup changed the permissions of a folder that was already there. It now
+    refuses one that is open to other accounts, belongs to one, or is a link.
+  - A passkey was registered with a site even when the computer could not record
+    that its sign-ins go to the phone. A sign-in put back a site that had been
+    removed while the phone was being asked.
+  - Calls handed back to the browser used up a page's requests to the phone.
+  - A computer that was already waiting for an answer deleted messages from a
+    phone paired in the meantime. A stopped relay kept its messages in memory.
+  - The extension ran on every `https` page, where it could create a passkey for
+    a real account. It now runs on `http://localhost` only.
+  - The extension ignored extensions that a site insists on, kept listening to a
+    page's abort signal after a call, and noticed pairing and unpairing only
+    after a reload.
+  - On Linux the browser manifest ignored `XDG_CONFIG_HOME`, and a program path
+    that is not UTF-8 caused a panic.
+  - A reviewed source difference hid other findings about the same dependency,
+    and the check and the browser test ignored cargo's configured folders.
   - A program killed while saving settings made calls fail for the next ten
     seconds.
   - A pairing ticket's secret appeared in debug output, and some copies of keys
