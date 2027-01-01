@@ -141,3 +141,5 @@ jobs:
       - name: Owner inbox shows the selected review at desktop and phone sizes
         timeout-minutes: 3
         run: node scripts/test_inbox_viewport.cjs
+      - name: Passkey extension keeps the origin, the device names and its limits from the page
+        run: node scripts/test_passkey_extension.cjs

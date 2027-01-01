@@ -1,0 +1,26 @@
+[package]
+name = "signet-passkey"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Remote passkey approval for Signet: the phone signs, the computer relays"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+p256 = { version = "0.14", default-features = false, features = ["std", "ecdsa", "pkcs8"] }
+hpke = { version = "0.15.1", default-features = false, features = ["alloc", "getrandom", "nistp", "aes"] }
+psl = "2"
+url = "2.5.9"
+
+[dev-dependencies]
+webauthn-rs = { version = "=0.5.5", default-features = false }
