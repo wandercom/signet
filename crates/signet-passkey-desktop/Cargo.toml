@@ -25,6 +25,9 @@ http-body-util = "0.1"
 openssl = "0.10"
 tokio-openssl = "0.6"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
 signet-passkey-relay = { workspace = true }
 axum = { workspace = true }
