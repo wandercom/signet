@@ -309,14 +309,16 @@ For each call the local program decides between the phone and the browser:
   by hand.
 - **Everything else** is handed back, and the extension calls the browser's own
   implementation with the page's original arguments: sign-in through the
-  autofill list, calls that ask for no prompt, calls inside frames, options it
-  cannot read or that are too large for the relay, a page that has not been
-  interacted with.
+  autofill list, calls that ask for no prompt or for an answer at once, calls
+  that also accept a password or another kind of sign-in, calls inside frames,
+  options it cannot read or that are too large for the relay, a page that has
+  not been interacted with.
 
 A denial, a timeout or an unreachable phone reaches the page as the same
 `NotAllowedError` a dismissed browser prompt produces. A sign-in the phone has
 no passkey for is handed back to the browser, so a passkey kept elsewhere still
-works.
+works. If the local program stops while the phone is being asked, the call fails
+and the browser does not ask as well.
 
 Known limits of this slice:
 
@@ -326,6 +328,16 @@ Known limits of this slice:
 - Cancelling on the computer does not reach the phone; the request there simply
   expires. The protocol has no cancel message yet.
 - Requests go to the first paired phone. There is no chooser for several.
+  Pairing a phone again keeps its place.
+- While new passkeys are switched off, a page that asks whether this computer has
+  a built-in authenticator gets the browser's own answer. A site that hides its
+  sign-in option because of that also hides a passkey on the phone. The question
+  has one answer for both uses, and a different answer on sites with a passkey
+  on the phone would tell them so before anyone has used the page.
+- The credential a page receives is an ordinary object with the standard
+  prototype. Reading its properties and calling its methods works. Applying a
+  getter taken from the browser's prototype to it throws, and so does
+  `structuredClone`.
 - The limit of six requests a minute is per origin, so a site with many
   subdomains can ask more often. A tab in the background can ask too, and a
   page's Permissions-Policy is not applied.
@@ -433,7 +445,9 @@ The same author wrote the code and its tests, so four outside checks were added.
   at least 14 days old. Run with `--all` on November 26, 2026: of 348 packages,
   318 matched their source exactly, and the other 30 were examined by hand and
   recorded, with what was found, in
-  `scripts/dependency_provenance_reviewed.json`. None of the packages this work
+  `scripts/dependency_provenance_reviewed.json`. Each record holds the archive's
+  checksum and a hash of the exact differences, so anything else found in the
+  same release still fails the check. None of the packages this work
   added runs code at build time. Three releases under a week old were pinned
   back to aged ones (hpke 0.15.1, sha2 0.11.1, psl 2.1.252). Merging `main` on
   January 1, 2027 moved sha2 to 0.11.3, and ecdsa and p521 to 0.17.1 and 0.14.1

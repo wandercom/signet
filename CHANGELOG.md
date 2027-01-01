@@ -96,11 +96,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - On Linux the browser manifest ignored `XDG_CONFIG_HOME`, and a program path
     that is not UTF-8 caused a panic.
   - A reviewed source difference hid other findings about the same dependency,
-    and the check and the browser test ignored cargo's configured folders.
+    and the check and the browser test ignored cargo's configured folders. A
+    review now covers one archive and the exact differences found in it. The
+    check skipped a dependency that changed its source or checksum and kept its
+    version, and did not find files whose names are not ASCII.
+  - Pairing the first phone again sent requests to the next one, and unpairing by
+    a name that several phones share removed them all.
+  - On Linux the browser host could open other settings than the ones it was
+    installed with when `XDG_CONFIG_HOME` was set. A relative
+    `XDG_CONFIG_HOME` made the settings depend on the working directory. The
+    browser manifest ignored `CHROME_CONFIG_HOME`.
+  - A change to the settings could be lost in a power failure after it was
+    reported as saved.
+  - If the local program stopped while the phone was being asked, the browser
+    asked too. Calls that want an answer at once, or also accept a password or
+    another sign-in, went to the phone, as did options that name an unknown
+    credential type.
+  - A relay set to accept very large messages could take one it could never
+    deliver, which blocked the mailbox.
   - A program killed while saving settings made calls fail for the next ten
     seconds.
   - A pairing ticket's secret appeared in debug output, and some copies of keys
-    were not cleared from memory.
+    were not cleared from memory. The confirmation code was not compared in
+    constant time.
 - Restore cryptographic test execution under the maintainer's production-secret
   prohibition. Gitleaks scans repository content; generated test keys remain
   permitted, and denial probes exercise the local execution gate.
