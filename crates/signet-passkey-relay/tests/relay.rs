@@ -471,6 +471,35 @@ async fn a_sender_taken_off_the_list_loses_its_queued_messages() {
     );
 }
 
+// A program starts one reader for each call. One that was already waiting when
+// the computer was paired with another phone does not know of that phone.
+#[tokio::test]
+async fn an_older_waiting_reader_keeps_what_a_newly_listed_sender_left() {
+    let harness = harness();
+    let (computer, old, new) = (
+        SoftwareIdentity::generate(),
+        SoftwareIdentity::generate(),
+        SoftwareIdentity::generate(),
+    );
+    let mut waiting = poll_request(&[&old]);
+    waiting.slot = Some("ab".repeat(16));
+    waiting.wait_secs = 1;
+    let older = harness.poll_with(&computer, &waiting);
+    let newer = async {
+        while harness.relay.stats().mailboxes == 0 {
+            tokio::task::yield_now().await;
+        }
+        harness.poll(&computer, &[&old, &new]).await;
+        let left = harness.deposit(&new, &computer, None, b"answer").await;
+        assert_eq!(left.status, StatusCode::ACCEPTED);
+    };
+    let (older, ()) = tokio::join!(older, newer);
+    let older: PollResponse = older.json();
+    assert!(older.messages.is_empty(), "it is in another slot");
+    let response = harness.poll(&computer, &[&old, &new]).await;
+    assert_eq!(bodies(&response), vec![b"answer".to_vec()]);
+}
+
 #[tokio::test]
 async fn a_waiting_reader_is_woken_by_a_deposit() {
     let h = Arc::new(harness());
@@ -582,4 +611,26 @@ async fn sweeping_drops_what_has_expired() {
     h.relay.sweep();
     let stats = h.relay.stats();
     assert_eq!((stats.mailboxes, stats.messages), (0, 0));
+}
+
+// Whoever runs a relay as a task stops it by dropping the task. Nothing of it
+// may live on, least of all everyone's messages.
+#[tokio::test]
+async fn a_relay_that_is_stopped_lets_go_of_everything() {
+    let kept = Arc::new(());
+    let held = Arc::downgrade(&kept);
+    let mut config = RelayConfig::new(vec![AUDIENCE.to_owned()]);
+    config.clock = Arc::new(move || {
+        let _ = &kept;
+        START
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = tokio::spawn(signet_passkey_relay::serve(listener, config));
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(held.upgrade().is_some());
+    relay.abort();
+    assert!(relay.await.unwrap_err().is_cancelled());
+    assert!(held.upgrade().is_none());
 }

@@ -421,7 +421,6 @@ async fn poll(
     }
     let wait = Duration::from_secs(request.wait_secs.min(shared.config.max_wait_secs));
     let deadline = tokio::time::Instant::now() + wait;
-    let peers: HashSet<String> = request.peers.iter().cloned().collect();
     let mut first = true;
 
     let page = loop {
@@ -444,16 +443,17 @@ async fn poll(
                 });
             if first {
                 first = false;
-                mailbox.peers = peers.clone();
+                mailbox.peers = request.peers.iter().cloned().collect();
                 mailbox
                     .queue
                     .retain(|message| !request.ack.contains(&message.id));
             }
             mailbox.last_read = now;
-            // A sender taken off the list loses what it had queued.
-            mailbox
-                .queue
-                .retain(|message| message.expires_at > now && peers.contains(&message.from));
+            // A sender taken off the list loses what it had queued. The list is
+            // the mailbox's, which a later read may have changed while this one
+            // waited.
+            let Mailbox { peers, queue, .. } = &mut *mailbox;
+            queue.retain(|message| message.expires_at > now && peers.contains(&message.from));
             let mut eligible = mailbox
                 .queue
                 .iter()
@@ -604,18 +604,21 @@ impl Relay {
     }
 }
 
-/// Run a relay on `listener` until the task is dropped.
+/// Run a relay on `listener` until the returned future is dropped.
 pub async fn serve(listener: tokio::net::TcpListener, config: RelayConfig) -> std::io::Result<()> {
     let relay = Relay::new(config);
-    let sweeper = relay.clone();
-    tokio::spawn(async move {
+    // Part of this future, not a task of its own, so that it ends with it.
+    let sweep = async {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
-            sweeper.sweep();
+            relay.sweep();
         }
-    });
-    axum::serve(listener, relay.router()).await
+    };
+    tokio::select! {
+        ended = axum::serve(listener, relay.router()) => ended,
+        () = sweep => unreachable!("sweeping never ends"),
+    }
 }
 
 /// The names a relay listening on a loopback address answers to when none are
