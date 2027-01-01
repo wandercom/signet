@@ -26,7 +26,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const bin = name => join(root, 'target', 'debug', name);
+// Where cargo puts what it builds, which its settings can change. Otherwise this
+// could test programs left over from an older build.
+const { target_directory: target } = JSON.parse(execFileSync('cargo',
+  ['metadata', '--format-version', '1', '--no-deps', '--locked'],
+  { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }));
+const bin = name => join(target, 'debug', name);
 const extension = join(root, 'extensions', 'passkey-chromium');
 const args = process.argv.slice(2);
 const flag = name => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);

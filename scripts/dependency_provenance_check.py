@@ -208,8 +208,9 @@ def main() -> int:
     print(f"  {len(names)} crate names checked for a malicious-package record")
 
     print((f"All registry packages: {len(changed)}" if args.all else f"Added or changed since {args.base}: {len(changed)} packages"))
-    cache = glob.glob(os.path.expanduser("~/.cargo/registry/cache/*/"))
-    sources = glob.glob(os.path.expanduser("~/.cargo/registry/src/*/"))
+    cargo_home = glob.escape(os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo"))
+    cache = glob.glob(f"{cargo_home}/registry/cache/*/")
+    sources = glob.glob(f"{cargo_home}/registry/src/*/")
     now = datetime.datetime.now(datetime.timezone.utc)
     build_time = []
     with tempfile.TemporaryDirectory(prefix="dependency-provenance-") as scratch:
@@ -237,11 +238,13 @@ def main() -> int:
                 differences = provenance(name, version, source, scratch, recorded)
                 if differences and label in reviewed:
                     # A person looked at exactly this release. Cargo.lock pins
-                    # its checksum, so the finding cannot go stale.
+                    # its checksum, so the finding cannot go stale. Only the
+                    # difference from the source is settled by that; whatever
+                    # else is wrong still needs attention.
                     print(f"  reviewed  {label}: {reviewed[label]}")
                     print(f"            (was: {'; '.join(differences)[:300]})")
-                    continue
-                problems += differences
+                else:
+                    problems += differences
                 manifest = open(os.path.join(source, "Cargo.toml")).read()
                 if os.path.exists(os.path.join(source, "build.rs")) or re.search(r'^build = "', manifest, re.M):
                     build_time.append(label + " (build script)")
